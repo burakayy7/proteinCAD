@@ -722,6 +722,10 @@ pre.job-error {
 .plot-min { fill: var(--muted); }
 .plot-min.deep { fill: var(--warn); }
 .plot-cursor { stroke: var(--text); stroke-width: 1; opacity: 0.5; }
+/* The height the cursor is sitting at. On the unfolding landscape this line is
+   the control: everything below it is coloured as already open in the viewport,
+   so dragging sideways sweeps a free energy through the structure. */
+.plot-threshold { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.7; }
 .plot-dot { fill: var(--text); stroke: var(--bg); stroke-width: 1.5; }
 
 .plot-foot { padding: 2px 10px 6px; }
@@ -736,6 +740,7 @@ pre.job-error {
    molecule than to the axis labels. */
 @media (max-width: 720px) {
   .strip { height: 150px; }
+  .strip.has-rise { height: 262px; }
   .plot-readout { display: none; }
 }
 
@@ -746,3 +751,29 @@ pre.job-error {
 /* The tree's sub-rows are padded for text; a slider wants the full width. */
 .tree-sub .row { margin-bottom: 4px; }
 .tree-sub .row:last-child { margin-bottom: 0; }
+
+/* The second dimension of a landscape scan: one row per height, colour by
+   score. The cell fill is the accent at varying opacity rather than a hue
+   ramp -- see the note on RiseMap in plot.js for why this app does not invent
+   a third colour scale. */
+/* A two-dimensional scan needs the extra room rather than taking it from the
+   curve, which is the view every other scan has. 112px is the rise map's own
+   ceiling (96px of rows plus its caption). */
+.strip.has-rise { height: 298px; }
+.risemap { display: block; width: 100%; }
+.risemap-cell { fill: var(--accent); shape-rendering: crispEdges; }
+.risemap-best {
+  fill: none; stroke: var(--warn); stroke-width: 1.4; stroke-linejoin: round;
+  opacity: 0.9;
+}
+.risemap-area { position: relative; }
+
+/* The scorer's own verdict on the pose it was given -- see readoutSection. */
+.plot-verdict {
+  font-size: 12px; line-height: 1.45; color: var(--muted);
+  border-left: 2px solid var(--line); padding: 2px 0 2px 8px; margin-bottom: 8px;
+}
+.plot-verdict b { color: var(--text); font-weight: 500; margin-right: 4px; }
+.plot-verdict.good { border-left-color: var(--accent); }
+.plot-verdict.fair { border-left-color: var(--accent-dim); }
+.plot-verdict.poor { border-left-color: var(--warn); }

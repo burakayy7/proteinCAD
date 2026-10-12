@@ -16,9 +16,12 @@ import { readCCP4Stream } from './io/ccp4.js';
 import { DensityMap } from './core/density.js';
 import { emdbId, entryUrl, mapUrl, readEbiEntry } from './io/emdb.js';
 import {
-  GeometricScorer, angleList, detectAxis, descriptors, expectedPeriod, riseList,
-  splitComponents,
+  GeometricScorer, angleList, axisForMode, descriptors, detectAxis, expectedPeriod,
+  guessSplit, riseList, rotationalCase, splitComponents,
 } from './core/landscape.js';
+import {
+  OPENING_MODELS, chooseDomain, modelById, packStructure, packedBuffers,
+} from './core/opening.js';
 import { writePDB, chainIdsFor, downloadText } from './io/write.js';
 import {
   compileSelection, countMask, describeSelection, maskForChain, maskForResidue,
@@ -148,7 +151,33 @@ export class App {
     this.scanBackends = null;
     // Set when this deployment has no landscape API at all, with the reason.
     this.scanUnsupported = '';
-    this.motion = { step: 5, backend: 'geometric', rise: 0, riseStep: 1 };
+    this.scanServerless = '';
+    // Which landscape the Motion tab is showing. 'rotation' is one rigid part
+    // turning against another and needs two of them; 'opening' is a single
+    // chain coming apart locally and needs only one, which is why it is the
+    // one that works on an arbitrary PDB entry.
+    // Which landscape is showing. The default follows what is loaded rather
+    // than being fixed -- a ring threaded on an axle opens on the rotational
+    // scan, anything else on unfolding -- and stops following the moment the
+    // choice is made by hand. See #probeLandscapeKind.
+    this.landscapeKind = 'opening';
+    this.landscapeKindPinned = false;
+    this.landscapeKindWhy = '';
+    // One probe per structure: the symmetry measurement behind it costs 60 ms
+    // on a 219-chain motor and nothing on anything smaller, but it is the same
+    // answer every time for a given structure.
+    this.landscapeKindProbe = new WeakMap();
+    this.opening = { model: OPENING_MODELS[0].id, chains: null, partitions: 1, maxUnits: 14 };
+    this.openingScan = null;
+    this.openingWorker = null;
+    // Which point along the sequence the plot cursor is on. Display only, like
+    // the rotor angle.
+    this.openingCursor = 0;
+
+    // `axis` is which rotation to scan. 'auto' measures it from whatever
+    // symmetry the two parts have, which is right for a rotor on an axle and
+    // meaningless for a complex that has none -- so it can be chosen.
+    this.motion = { step: 5, backend: 'geometric', rise: 0, riseStep: 1, axis: 'auto' };
     // Where the rotor has been dragged to, and the matrices it started from.
     // The angle is display only: a scan is always built from zero, so dragging
     // the scrubber cannot change what the next scan measures.
@@ -440,6 +469,11 @@ export class App {
     if (this.activeView === view) {
       this.activeView = this.views[Math.min(index, this.views.length - 1)] || null;
     }
+    // A landscape belongs to the chain it was computed for. Keeping the curve
+    // after that structure has gone would leave the panel reporting dG_open for
+    // residues nothing on screen has.
+    if (this.openingScan) { this.#resetOpening(); this.emit('motion'); }
+    this.#followLandscapeKind();
     this.viewer.updateBounds();
     this.viewer.requestRender();
     this.emit('structures');
@@ -680,6 +714,7 @@ export class App {
     this.activeView = next;
     // Re-point the handle rather than leaving it on the previous structure.
     if (this.gizmo.object) this.attachGizmo(this.gizmo.mode);
+    this.#followLandscapeKind();
     this.emit('structures');
     this.emit('transform');
   }
@@ -1534,22 +1569,40 @@ export class App {
   guessComponents() {
     const view = this.activeView || this.views[0];
     if (!view) return false;
-    const candidates = (view.structure.entities || [])
-      .filter((entity) => entity.kind === Kind.PROTEIN || entity.kind === Kind.NUCLEIC)
-      .filter((entity) => entity.chains.length)
-      .sort((a, b) => b.atoms - a.atoms)
-      .slice(0, 2);
-    if (candidates.length < 2) return false;
+    const split = guessSplit(view.structure);
+    if (!split) return false;
+    const { rotor, axle, how } = split;
 
-    const [first, second] = candidates[0].chains.length >= candidates[1].chains.length
-      ? candidates : [candidates[1], candidates[0]];
     this.setRotorAngle(0);
     this.rotor.clear();
     this.axle.clear();
-    this.rotor.set(view, new Set(first.chains));
-    this.axle.set(view, new Set(second.chains));
+    this.rotor.set(view, new Set(rotor.chains));
+    this.axle.set(view, new Set(axle.chains));
     this.#resetMotion();
-    return { rotor: first.name, axle: second.name };
+    return { rotor: rotor.name, axle: axle.name, how };
+  }
+
+  /**
+   * Why this structure cannot be split into two parts, or '' when it can.
+   *
+   * A single chain is the case worth naming outright: there is no rigid-body
+   * landscape to compute, because there is nothing to move against anything.
+   * Saying "pick some chains" to somebody looking at a monomer is advice they
+   * cannot take.
+   */
+  motionSplitProblem() {
+    const view = this.activeView || this.views[0];
+    if (!view) return 'Nothing is loaded.';
+    const molecules = (view.structure.entities || [])
+      .filter((entity) => entity.kind === Kind.PROTEIN || entity.kind === Kind.NUCLEIC)
+      .filter((entity) => entity.chains.length);
+    const chains = molecules.reduce((sum, entity) => sum + entity.chains.length, 0);
+    if (chains < 2) {
+      return `${view.label} is a single chain. This measures one part turning against `
+        + 'another, so it needs at least two — load a complex, or an assembly, instead. '
+        + 'A lone protein has no rigid-body landscape to scan.';
+    }
+    return '';
   }
 
   updateMotion(patch) {
@@ -1648,6 +1701,19 @@ export class App {
       step: this.motion.step,
       backend: this.motion.backend,
     };
+    if (this.motion.axis && this.motion.axis !== 'auto') {
+      const views = this.#motionViews();
+      if (views.length === 1) {
+        const parts = splitComponents(
+          views[0].structure,
+          [...(this.rotor.get(views[0]) || [])],
+          [...(this.axle.get(views[0]) || [])],
+          views[0].chainMatrices()
+        );
+        const chosen = axisForMode(this.motion.axis, parts.rotor, parts.axle);
+        if (chosen) request.axis = { direction: chosen.direction, point: chosen.point };
+      }
+    }
     const rise = this.#riseRequest();
     if (rise) request.rise = rise;
     return request;
@@ -1702,8 +1768,11 @@ export class App {
       [...(this.axle.get(view) || [])],
       matrices
     );
-    const axis = detectAxis(rotor, axle);
-    const expected = expectedPeriod(axis.rotorFold, axis.axleFold);
+    const axis = detectAxis(rotor, axle, axisForMode(this.motion.axis, rotor, axle));
+    // Symmetry only forces a period when the scan is about the symmetry axis.
+    // Turned about anything else, the two orientations symmetry calls the same
+    // are not the same orientation at all, and the prediction does not apply.
+    const expected = axis.measured ? expectedPeriod(axis.rotorFold, axis.axleFold) : 0;
     const rise = this.#riseRequest();
     const total = angleList(this.motion.step).length * riseList(rise).length;
     const started = performance.now();
@@ -1720,12 +1789,13 @@ export class App {
       where: 'browser',
       request: { name: view.label, rotor: [...(this.rotor.get(view) || [])],
                  axle: [...(this.axle.get(view) || [])], step: this.motion.step,
-                 rise, backend: 'geometric' },
+                 rise, axis: this.motion.axis, backend: 'geometric' },
       backend: { id: 'geometric', label: GeometricScorer.label, unit: GeometricScorer.unit },
       axis: {
         direction: axis.direction,
         point: axis.point,
         source: axis.source,
+        measured: axis.measured,
         rotor_fold: axis.rotorFold,
         axle_fold: axis.axleFold,
         agreement: axis.agreement,
@@ -1905,6 +1975,14 @@ export class App {
     // rather than offered as a second, identical choice.
     const extra = (server || []).filter((backend) => backend.id !== 'geometric')
       .map((backend) => ({ ...backend, where: 'server' }));
+    // Why the menu is short, when it is. A static copy of web/ has no Python
+    // behind it, so every server-side backend is absent rather than merely
+    // unimplemented -- and a menu that silently loses half its entries reads as
+    // a broken feature instead of a deployment without a server.
+    this.scanServerless = server === null
+      ? 'Only the in-browser scan is available here: server-side backends need the Python '
+        + 'server, and this page is being served as static files.'
+      : '';
     this.scanBackends = [...local, ...extra];
     this.emit('motion');
     return this.scanBackends;
@@ -1951,6 +2029,337 @@ export class App {
     }
     return 'This server does not have the landscape API. It was probably started before '
       + 'this tab existed — stop it and run python3 -m proteincad again.';
+  }
+
+  // --------------------------------------- the local unfolding landscape
+  //
+  // One chain, and the question of which parts of it come apart on their own.
+  // The coordinate is position along the sequence and the value is dG_open, the
+  // free energy of opening the local structure at that residue -- which is what
+  // hydrogen-deuterium exchange measures, so the curve is a prediction of
+  // something that gets published rather than a score in arbitrary units.
+  //
+  // This is the landscape that works on an arbitrary PDB entry. The rotational
+  // one needs two rigid parts that share an axis; this one needs a protein.
+
+  setLandscapeKind(kind) {
+    if (kind !== 'rotation' && kind !== 'opening') return;
+    // Chosen by hand, so stop choosing automatically. Having the tab switch
+    // out from under somebody because they loaded a second structure is worse
+    // than defaulting wrongly in the first place.
+    this.landscapeKindPinned = true;
+    this.landscapeKindWhy = '';
+    this.landscapeKind = kind;
+    // Leaving the unfolding colours on while looking at a rotor would be
+    // colouring an assembly by a landscape computed for one of its chains.
+    if (kind === 'rotation') this.#clearOpeningColors();
+    this.emit('motion');
+  }
+
+  /**
+   * Point the tab at whichever landscape this structure actually has.
+   *
+   * Only until somebody chooses for themselves, and only when the answer
+   * changes -- so loading a motor opens on the rotational scan with its rotor
+   * and axle already picked, loading a protein opens on unfolding, and neither
+   * disturbs a choice made by hand.
+   */
+  #followLandscapeKind() {
+    if (this.landscapeKindPinned) return;
+    const view = this.activeView || this.views[0];
+    if (!view || !view.structure) return;
+    const probe = this.#probeLandscapeKind(view);
+    this.landscapeKindWhy = probe.why;
+    if (probe.kind === this.landscapeKind) { this.emit('motion'); return; }
+    this.landscapeKind = probe.kind;
+    if (probe.kind === 'rotation') {
+      // Pick the two parts as well. Being switched to a scan that then says
+      // "no rotor chains chosen" would be half an answer.
+      this.guessComponents();
+    } else {
+      this.#clearOpeningColors();
+    }
+    this.emit('motion');
+  }
+
+  /**
+   * Does this structure have a rotational landscape worth opening on?
+   *
+   * The test is the one the panel already holds a scan to: a *measured* axis,
+   * from a cyclic symmetry of three or more. That is what separates a ring on
+   * an axle from a structure that merely has more than one chain in it.
+   * Hemoglobin's two copies of two subunits are a C2 and not a rotor; barnase
+   * crystallises three to the asymmetric unit and is a monomeric enzyme. Both
+   * come out as unfolding, which is right. Where no ring is measured, a
+   * rotational scan is a choice of axis rather than a property of the
+   * structure -- the readout says so in those words -- and it is not something
+   * to open the tab on by default.
+   */
+  #probeLandscapeKind(view) {
+    if (this.landscapeKindProbe.has(view)) return this.landscapeKindProbe.get(view);
+    const answer = this.#measureRotationalCase(view);
+    this.landscapeKindProbe.set(view, answer);
+    return answer;
+  }
+
+  #measureRotationalCase(view) {
+    return rotationalCase(view.structure, view.chainMatrices());
+  }
+
+  updateOpening(patch) {
+    Object.assign(this.opening, patch);
+    // Any of these changes what would be computed, so what is on screen is no
+    // longer the answer to the question the panel is now asking.
+    if (patch.model !== undefined || patch.chains !== undefined
+        || patch.partitions !== undefined) {
+      this.#resetOpening();
+    }
+    this.emit('motion');
+  }
+
+  openingModels() {
+    return OPENING_MODELS.map((model) => ({
+      id: model.id, label: model.label, unit: model.unit, where: model.where,
+    }));
+  }
+
+  /** The chain the landscape is about, and its residues. */
+  openingDomain() {
+    const view = this.activeView || this.views[0];
+    if (!view || !view.structure) return null;
+    const chosen = chooseDomain(view.structure, this.opening.chains);
+    if (!chosen.residues.length) return null;
+    return { view, residues: chosen.residues, chains: chosen.chains };
+  }
+
+  /** Why the unfolding landscape cannot be computed, or an empty list. */
+  openingBlockers() {
+    const view = this.activeView || this.views[0];
+    if (!view || !view.structure) return ['nothing is loaded'];
+    const domain = this.openingDomain();
+    if (!domain) {
+      return [this.opening.chains && this.opening.chains.length
+        ? 'the chosen chains have no protein in them'
+        : 'this structure has no protein chain — a nucleic acid or a ligand has no '
+          + 'unfolding landscape'];
+    }
+    if (domain.residues.length < 4) return ['that chain is too short to come apart'];
+    const running = this.openingScan && ['queued', 'running'].includes(this.openingScan.status);
+    return running ? ['a landscape is already being computed'] : [];
+  }
+
+  /** Make the selected chains the domain, or clear back to the longest chain. */
+  setOpeningFromSelection() {
+    const chosen = this.#selectedChains();
+    const view = this.activeView || this.views[0];
+    const ids = chosen.get(view);
+    if (!ids || !ids.size) {
+      this.emit('error', 'Select the chain first — alt-click it, or click a molecule in the '
+        + 'Inspect tab. Clearing the choice falls back to the longest protein chain.');
+      return 0;
+    }
+    this.updateOpening({ chains: [...ids] });
+    return ids.size;
+  }
+
+  #resetOpening() {
+    this.openingScan = null;
+    this.openingCursor = 0;
+    if (this.openingWorker) { this.openingWorker.terminate(); this.openingWorker = null; }
+    this.#clearOpeningColors();
+  }
+
+  /**
+   * Compute it.
+   *
+   * The contact model runs here on the main thread because it takes single-
+   * digit milliseconds even on a twelve-hundred residue chain, and a worker for
+   * that would cost more in start-up than the work. The ensemble model is a
+   * second to eleven seconds and goes to a worker. The result is shaped the
+   * same either way so the panel cannot tell which happened.
+   */
+  async runOpening() {
+    const blockers = this.openingBlockers();
+    if (blockers.length) throw new Error(blockers.join('; '));
+    const domain = this.openingDomain();
+    const Model = modelById(this.opening.model);
+    const options = {
+      partitions: Number(this.opening.partitions) || 1,
+      maxUnits: Number(this.opening.maxUnits) || 14,
+    };
+    const started = performance.now();
+
+    this.openingScan = {
+      status: 'running',
+      progress: 0,
+      total: 1,
+      error: '',
+      elapsed: 0,
+      where: Model.where,
+      model: { id: Model.id, label: Model.label, unit: Model.unit },
+      request: { name: domain.view.label, chains: domain.chains,
+                 residues: domain.residues.length, model: Model.id, ...options },
+      // Which structure this is about. A landscape is a statement about one
+      // chain, so loading a second structure must not leave the first one's
+      // curve on screen underneath it.
+      view: domain.view,
+      result: null,
+    };
+    this.openingCursor = 0;
+    this.emit('motion');
+
+    if (Model.id === 'contacts') {
+      try {
+        const result = new Model(options).run(domain.view.structure, domain.residues);
+        this.#finishOpening(result, Math.round(performance.now() - started));
+      } catch (problem) {
+        this.openingScan.status = 'failed';
+        this.openingScan.error = problem.message;
+        this.emit('motion');
+        throw problem;
+      }
+      return this.openingScan;
+    }
+
+    if (this.openingWorker) this.openingWorker.terminate();
+    const worker = new Worker(new URL('./opening-worker.js', import.meta.url), { type: 'module' });
+    this.openingWorker = worker;
+
+    return new Promise((resolve, reject) => {
+      worker.onmessage = (event) => {
+        const { result, error, progress, done } = event.data;
+        if (error) {
+          worker.terminate();
+          this.openingWorker = null;
+          this.openingScan.status = 'failed';
+          this.openingScan.error = error;
+          this.emit('motion');
+          reject(new Error(error));
+          return;
+        }
+        if (progress !== undefined) {
+          this.openingScan.progress = progress;
+          this.openingScan.elapsed = Math.round((performance.now() - started) / 100) / 10;
+          this.emit('motion');
+          return;
+        }
+        if (done) {
+          worker.terminate();
+          this.openingWorker = null;
+          this.#finishOpening(result, Math.round(performance.now() - started));
+          resolve(this.openingScan);
+        }
+      };
+      worker.onerror = (event) => {
+        worker.terminate();
+        this.openingWorker = null;
+        this.openingScan.status = 'failed';
+        this.openingScan.error = event.message || 'the unfolding worker failed to start';
+        this.emit('motion');
+        reject(new Error(this.openingScan.error));
+      };
+      const packed = packStructure(domain.view.structure);
+      worker.postMessage({
+        structure: packed,
+        residues: domain.residues,
+        model: Model.id,
+        options,
+      }, packedBuffers(packed));
+    });
+  }
+
+  #finishOpening(result, elapsed) {
+    this.openingScan.status = 'done';
+    this.openingScan.progress = 1;
+    this.openingScan.result = result;
+    this.openingScan.elapsed = elapsed / 1000;
+    // Put the cursor on the softest part of the molecule rather than at residue
+    // one. That is the answer somebody came for -- which bit gives way first --
+    // and it means the viewport is already showing it.
+    const softest = result.points.reduce((best, point) => (
+      point.score !== null && (best === null || point.score < best.score) ? point : best), null);
+    this.openingCursor = softest ? softest.index : 0;
+    this.#applyOpeningColors();
+    this.emit('motion');
+    this.emit('opening-cursor');
+  }
+
+  async cancelOpening() {
+    if (this.openingWorker) {
+      this.openingWorker.terminate();
+      this.openingWorker = null;
+      if (this.openingScan) this.openingScan.status = 'cancelled';
+      this.emit('motion');
+    }
+  }
+
+  /**
+   * Move the cursor along the sequence.
+   *
+   * Same bargain as the rotor angle: the plot cursor and the viewport are one
+   * control. Here dragging it sweeps a free energy through the structure, so
+   * everything that opens more easily than the residue under the cursor is
+   * coloured as already open, and dragging from left to right melts the
+   * molecule in the order it actually comes apart.
+   */
+  setOpeningCursor(index) {
+    const result = this.openingResult();
+    if (!result) return;
+    const clamped = Math.max(0, Math.min(result.points.length - 1, Math.round(index)));
+    if (clamped === this.openingCursor) return;
+    this.openingCursor = clamped;
+    this.#applyOpeningColors();
+    this.emit('opening-cursor');
+  }
+
+  /**
+   * The finished landscape, but only while it is still about what is on
+   * screen. Every reader goes through here rather than touching openingScan
+   * directly, so there is one place that knows a curve has gone stale.
+   */
+  openingResult() {
+    const scan = this.openingScan;
+    if (!scan || !scan.result) return null;
+    const active = this.activeView || this.views[0];
+    if (scan.view !== active || !this.views.includes(scan.view)) return null;
+    return scan.result;
+  }
+
+  /** The point the cursor is on, or null. */
+  openingPoint() {
+    const result = this.openingResult();
+    if (!result || !result.points.length) return null;
+    return result.points[this.openingCursor] || null;
+  }
+
+  #applyOpeningColors() {
+    const scan = this.openingScan;
+    const result = this.openingResult();
+    if (!result || !scan.view) return;
+    const values = new Map();
+    for (const point of result.points) values.set(point.residue, point.score);
+    const here = result.points[this.openingCursor];
+    scan.view.setOpening(values, here ? here.score : null);
+    // setOpening repaints the colour buffers but nothing in the view knows
+    // about the renderer, so without this the structure keeps the colours it
+    // had until some other interaction happens to trigger a frame.
+    this.viewer.requestRender();
+    // Switch the scene to the landscape the first time there is one. The whole
+    // request was to be able to see it, and leaving it behind a menu nobody has
+    // been told about would be shipping the computation and not the answer.
+    if (scan.view.colorScheme !== 'opening') this.updateSettings({ colorScheme: 'opening' });
+  }
+
+  #clearOpeningColors() {
+    let had = false;
+    for (const view of this.views) {
+      if (view.openingValues) had = true;
+      view.setOpening(null, null);
+    }
+    if (had) this.viewer.requestRender();
+    if (had && this.settings.colorScheme === 'opening') {
+      this.updateSettings({ colorScheme: 'chain' });
+    }
   }
 
   /** The axis the rotor turns about, as the scan measured it, or null. */

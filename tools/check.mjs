@@ -25,9 +25,16 @@ import { Ccp4Reader, Ccp4Error, parseCCP4 } from '../web/src/io/ccp4.js';
 import { DensityMap } from '../web/src/core/density.js';
 import { emdbId, emdbNumber, mapUrl, readEbiEntry } from '../web/src/io/emdb.js';
 import {
-  angleList, detectAxis, expectedPeriod, scan, splitComponents,
+  AXIS_MODES, angleList, axisForMode, centresAxis, detectAxis, expectedPeriod, riseList,
+  scan, splitComponents,
 } from '../web/src/core/landscape.js';
-import { descriptors } from '../web/src/core/landscape-descriptors.js';
+import { descriptors, riseGrid } from '../web/src/core/landscape-descriptors.js';
+import { guessSplit, rotationalCase, RING_FOLD } from '../web/src/core/landscape.js';
+import { SasaCalculator } from '../web/src/core/sasa.js';
+import {
+  ContactModel, EnsembleModel, chooseDomain, foldingUnits, unitLabel,
+  packStructure, unpackStructure, modelById, OPENING_MODELS,
+} from '../web/src/core/opening.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -612,6 +619,41 @@ if (big) {
 
 /* ------------------------------------------------------------- CCP4 maps */
 
+section('a backbone trace, which is all some models have');
+{
+  // Plenty of cryo-EM and hybrid models are deposited as CA and nothing else
+  // -- 3EZK is one. There is no peptide bond to measure, so without a CA-CA
+  // fallback every residue is its own segment: the cartoon finds no run of two
+  // to sweep along and draws nothing at all, and the structure loads to an
+  // empty screen with no error to go on. The nucleic path has always had this
+  // fallback; protein did not.
+  const lines = [];
+  for (let i = 0; i < 12; i++) {
+    // 3.8 A apart along x, which is what a trans peptide gives.
+    const x = (i * 3.8).toFixed(3).padStart(8);
+    lines.push(`ATOM  ${String(i + 1).padStart(5)}  CA  ALA A${String(i + 1).padStart(4)}    ${x}   0.000   0.000  1.00  0.00           C`);
+  }
+  // A real break: the next residue is nowhere near the one before it.
+  lines.push(`ATOM     13  CA  ALA A  40     900.000   0.000   0.000  1.00  0.00           C`);
+  const trace = parseStructure(lines.join('\n') + '\nEND\n', 'trace.pdb');
+
+  check('a CA-only file parses as protein',
+        trace.residues.length === 13 && trace.residues.every((r) => r.kind === Kind.PROTEIN),
+        `${trace.residues.length} residues`);
+  const linked = trace.residues.filter((r) => r.linkNext).length;
+  check('consecutive alpha carbons count as a continuous chain', linked === 11,
+        `${linked} of 12 possible links`);
+  check('and a real break is still a break', !trace.residues[11].linkNext,
+        'residue 12 does not link to the one 900 A away');
+
+  let best = 0, run = 1;
+  for (let i = 0; i < trace.residues.length - 1; i++) {
+    if (trace.residues[i].linkNext) run++; else { best = Math.max(best, run); run = 1; }
+  }
+  check('which gives the cartoon a run to sweep along', Math.max(best, run) >= 2,
+        `longest run ${Math.max(best, run)}`);
+}
+
 section('Density maps');
 
 /**
@@ -952,6 +994,422 @@ section('Rotational landscape');
 
   const flat = descriptors(curve(10, () => 1), 0);
   check('a flat landscape claims no period at all', flat.period === 360, `${flat.period}`);
+}
+
+{
+  // Most of the PDB has no symmetry to measure an axis from, and turning a
+  // complex about an arbitrary one swings it off its own interface within a few
+  // degrees. The line through both centres is the rotation that keeps them in
+  // contact, and is what `Measured` has to fall back to.
+  const pdb = readFileSync(join(root, 'tools/fixtures/landscape-d8c4.pdb'), 'utf8');
+  const fixture = JSON.parse(readFileSync(join(root, 'tools/fixtures/landscape-d8c4.json'), 'utf8'));
+  const structure = parseStructure(pdb, 'landscape-d8c4.pdb');
+  const { rotor, axle } = splitComponents(structure, fixture.rotor, fixture.axle);
+
+  // This one is coaxial, so the two centres coincide and that axis is undefined.
+  check('two parts sharing a centre have no line between them to turn about',
+    centresAxis(rotor, axle) === null, 'ring on an axle');
+  const measured = detectAxis(rotor, axle);
+  check('and a symmetric pair reports its axis as measured',
+    measured.measured === true, measured.source);
+
+  for (const mode of AXIS_MODES.map((m) => m.id)) {
+    const chosen = axisForMode(mode, rotor, axle);
+    if (mode === 'auto') {
+      check('auto asks for no override', chosen === null);
+      continue;
+    }
+    if (mode === 'centres') continue;  // undefined here, checked above
+    const axis = detectAxis(rotor, axle, chosen);
+    check(`the ${mode} axis can be asked for explicitly`,
+      Math.abs(Math.hypot(...axis.direction) - 1) < 1e-9 && axis.measured === false,
+      axis.source);
+  }
+
+  // A chosen axis must not carry a symmetry prediction: the two orientations
+  // symmetry calls the same are not the same orientation about another axis.
+  const offAxis = detectAxis(rotor, axle, axisForMode('x', rotor, axle));
+  check('a chosen axis is never reported as measured', offAxis.measured === false);
+  check('and the folds are still read, for the readout',
+    offAxis.rotorFold === 4 && offAxis.axleFold === 8,
+    `C${offAxis.rotorFold} on C${offAxis.axleFold}`);
+}
+
+{
+  // Two parts that are genuinely offset: the centres axis is defined, points
+  // from one to the other, and is what detectAxis falls back to.
+  const pdb = [
+    'ATOM      1  CA  ALA A   1      -8.000   0.000   0.000  1.00  0.00           C',
+    'ATOM      2  CA  ALA A   2      -8.000   3.000   1.000  1.00  0.00           C',
+    'ATOM      3  CA  ALA A   3      -6.000   1.000  -2.000  1.00  0.00           C',
+    'ATOM      4  CA  ALA A   4      -7.000  -2.000   2.000  1.00  0.00           C',
+    'TER',
+    'ATOM      5  CA  ALA B   1       0.000   0.000   0.000  1.00  0.00           C',
+    'ATOM      6  CA  ALA B   2       0.000   3.000  -1.000  1.00  0.00           C',
+    'ATOM      7  CA  ALA B   3       2.000   1.000   2.000  1.00  0.00           C',
+    'ATOM      8  CA  ALA B   4       1.000  -2.000  -2.000  1.00  0.00           C',
+    'TER', 'END',
+  ].join('\n');
+  const structure = parseStructure(pdb, 'pair.pdb');
+  const { rotor, axle } = splitComponents(structure, ['B'], ['A']);
+  const found = centresAxis(rotor, axle);
+  check('two offset parts do define a line between their centres', found !== null);
+  // The two centroids are 8 Angstroms apart along x and half an Angstrom along
+  // z, so the line between them is nearly but not exactly +x -- which is the
+  // point: it follows the structure rather than snapping to an axis.
+  check('and it points from the axle to the rotor',
+    found && found.direction[0] > 0.99 && Math.abs(Math.hypot(...found.direction) - 1) < 1e-9,
+    found && found.direction.map((v) => v.toFixed(3)).join(', '));
+  const axis = detectAxis(rotor, axle);
+  check('which is what a pair with no symmetry is scanned about',
+    axis.measured === false && /joining the two centres/.test(axis.source), axis.source);
+  check('and no period is predicted for it',
+    expectedPeriod(axis.rotorFold, axis.axleFold) === 0 || axis.measured === false);
+}
+
+{
+  // The rise control, which makes the landscape two-dimensional.
+  check('no rise asked for is a single height', riseList(null).length === 1);
+  check('a rise of two Angstroms either way at one-Angstrom steps is five heights',
+    JSON.stringify(riseList({ min: -2, max: 2, step: 1 })) === JSON.stringify([-2, -1, 0, 1, 2]));
+  let refused = null;
+  try { riseList({ min: -50, max: 50, step: 0.5 }); } catch (error) { refused = error; }
+  check('and a grid that would take all day is refused up front',
+    refused !== null && /too many/.test(refused.message), refused && refused.message);
+
+  const pdb = readFileSync(join(root, 'tools/fixtures/landscape-d8c4.pdb'), 'utf8');
+  const fixture = JSON.parse(readFileSync(join(root, 'tools/fixtures/landscape-d8c4.json'), 'utf8'));
+  const structure = parseStructure(pdb, 'landscape-d8c4.pdb');
+  const { rotor, axle } = splitComponents(structure, fixture.rotor, fixture.axle);
+  const axis = detectAxis(rotor, axle);
+  const angles = angleList(fixture.step);
+  const twoD = scan(rotor, axle, axis, angles, riseList({ min: -1, max: 1, step: 1 }));
+  check('a two-dimensional scan visits every angle at every height',
+    twoD.length === angles.length * 3, `${twoD.length} points`);
+  check('and each point records the height it was scored at',
+    new Set(twoD.map((p) => p.rise)).size === 3,
+    [...new Set(twoD.map((p) => p.rise))].sort((a, b) => a - b).join(', '));
+  const flat = scan(rotor, axle, axis, angles, [0]);
+  const want = new Map(fixture.points.map((p) => [p.angle, p.score]));
+  check('while a scan at zero rise is unchanged from the committed curve',
+    flat.every((p) => Math.abs(p.score - want.get(p.angle)) < 1e-9));
+}
+
+
+// --- surface area ----------------------------------------------------------
+section('solvent accessible surface area');
+{
+  // One carbon alone: the whole sphere at the probe-inflated radius. This is
+  // the one case with a closed-form answer, so it is the one that says whether
+  // the sampling and the radius are right rather than merely consistent.
+  const lone = new SasaCalculator(
+    Float32Array.from([0]), Float32Array.from([0]), Float32Array.from([0]),
+    Uint8Array.from([6]));
+  const area = lone.area(lone.allAtoms());
+  const radius = 1.7 + 1.4;
+  const exact = 4 * Math.PI * radius * radius;
+  const close = (a, b) => Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(b));
+  check('a lone carbon has the area of its own sphere',
+    close(area.total, exact), `${area.total.toFixed(3)} vs ${exact.toFixed(3)} A^2`);
+  check('and carbon is counted as apolar', area.polar === 0 && area.apolar > 0);
+
+  // Two carbons pushed into each other must lose area, and two far apart must
+  // not. Nothing else in the module is checkable without a reference
+  // implementation, but a burial that does not depend on distance would be.
+  const pair = (gap) => new SasaCalculator(
+    Float32Array.from([0, gap]), Float32Array.from([0, 0]), Float32Array.from([0, 0]),
+    Uint8Array.from([6, 6]));
+  const apart = pair(20);
+  const touching = pair(2.5);
+  check('two atoms far apart are each fully exposed',
+    close(apart.area(apart.allAtoms()).total, 2 * exact));
+  check('two overlapping atoms bury each other',
+    touching.area(touching.allAtoms()).total < 2 * exact * 0.8,
+    `${touching.area(touching.allAtoms()).total.toFixed(0)} of ${(2 * exact).toFixed(0)} A^2`);
+
+  // Masking out an atom has to remove it as an occluder too, or "this piece is
+  // unfolded" would still be casting a shadow on the piece that is folded.
+  const mask = Uint8Array.from([1, 0]);
+  check('a masked-out atom neither has area nor occludes',
+    close(touching.area(mask).total, exact));
+}
+
+// --- the unfolding landscape ----------------------------------------------
+section('local unfolding landscape');
+{
+  // Committed rather than pulled from the cache, because this is the check
+  // that says the model works at all: ubiquitin's exchange pattern has been
+  // known for decades, and a clean checkout silently skipping the one test
+  // with an independent right answer would be the worst place to save 50 kB.
+  const ubq = load('tools/fixtures/1ubq.pdb');
+  if (!ubq) {
+    skipped.push('tools/fixtures/1ubq.pdb');
+  } else {
+    assignSecondaryStructure(ubq);
+    const domain = chooseDomain(ubq);
+    check('the longest protein chain is chosen by default',
+      domain.chains.length === 1 && domain.residues.length === 76,
+      `chain ${domain.chains[0]}, ${domain.residues.length} residues`);
+
+    const residues = domain.residues.map((i) => ubq.residues[i]);
+    const units = foldingUnits(residues, { maxUnits: 14 });
+    check('folding units tile the chain exactly once',
+      units[0].first === 0 && units[units.length - 1].last === residues.length - 1
+      && units.every((unit, i) => i === 0 || unit.first === units[i - 1].last + 1),
+      `${units.length} units`);
+    check('and none of them is longer than the cap',
+      units.every((unit) => unit.last - unit.first + 1 <= 24));
+    check('a unit is named after its secondary structure',
+      /^(helix|strand|loop|turn|segment) \d+–\d+$/.test(unitLabel(residues, units[0])),
+      unitLabel(residues, units[0]));
+    check('fewer units are produced when fewer are asked for',
+      foldingUnits(residues, { maxUnits: 6 }).length <= 6);
+
+    // The contact model. Its coefficients are from the exchange literature and
+    // its output is a free energy, so the band it lands in is a real check: a
+    // measured dG_open runs from under 1 to about 10 kcal/mol, and a model
+    // reporting 40 would be counting the wrong thing.
+    const contact = new ContactModel().run(ubq, domain.residues);
+    check('the contact model scores every residue', contact.points.length === 76);
+    check('and lands in the measured dG_open band',
+      contact.lowest > 0 && contact.highest > 4 && contact.highest < 15,
+      `${contact.lowest.toFixed(1)} to ${contact.highest.toFixed(1)} kcal/mol`);
+    check('prolines have no amide and so no measurement',
+      contact.points.filter((p) => p.name === 'PRO').every((p) => p.score === null),
+      `${contact.prolines} prolines`);
+
+    // Ubiquitin is the right test case because the answer is known
+    // independently: its C-terminal tail is the least protected part of the
+    // molecule in every hydrogen-exchange study of it, and its core is the
+    // most. A model that got this backwards would be worthless however
+    // plausible its numbers looked.
+    const ranked = contact.points.filter((p) => p.score !== null)
+      .sort((a, b) => a.score - b.score);
+    const softest = ranked.slice(0, 6).map((p) => p.seq);
+    check('the C-terminal tail is the least protected part of ubiquitin',
+      softest.filter((seq) => seq >= 72).length >= 3, `least protected: ${softest.join(' ')}`);
+    const stiffest = ranked.slice(-8).map((p) => p.name);
+    check('and the most protected residues are buried and hydrophobic',
+      stiffest.filter((name) => ['ILE', 'LEU', 'VAL', 'PHE', 'ALA', 'MET'].includes(name)).length >= 2,
+      `most protected: ${ranked.slice(-8).map((p) => `${p.name}${p.seq}`).join(' ')}`);
+
+    // The ensemble model, whose product is the ordering rather than the
+    // absolute energy.
+    const ensemble = new EnsembleModel().run(ubq, domain.residues);
+    check('the ensemble model agrees that the tail opens first',
+      ensemble.opens_first.from >= 70,
+      `${ensemble.opens_first.label} at ${ensemble.opens_first.open_alone.toFixed(2)} kcal/mol`);
+    check('and that the long helix opens last',
+      /23–34/.test(ensemble.units[ensemble.units.length - 1].label),
+      `last: ${ensemble.units[ensemble.units.length - 1].label}`);
+    check('every unit is accounted for in the opening order',
+      ensemble.units.length === units.length);
+    check('no residue is more protected than the whole chain is stable',
+      ensemble.points.every((p) => p.score <= ensemble.global_dG + 1e-9),
+      `global ${ensemble.global_dG.toFixed(2)} kcal/mol`);
+    check('the fully folded state is the most stable one the model found',
+      ensemble.native_is_minimum === true);
+    check('and it holds nearly all of the population',
+      ensemble.native_fraction > 0.9, `${(ensemble.native_fraction * 100).toFixed(0)}% native`);
+    check('the truncated states carry a negligible share of the ensemble',
+      ensemble.residual < 0.05, `${(ensemble.residual * 100).toFixed(2)}% in the outer shell`);
+    check('a cooperative domain reads as cooperative',
+      ensemble.cooperativity > 0.5, `cooperativity ${ensemble.cooperativity.toFixed(2)}`);
+
+    // Shifting the unit boundaries and averaging has to give residues inside
+    // one unit answers of their own -- that is the entire reason for doing it.
+    // Counting distinct values is the wrong way to see it: dG_open saturates at
+    // the global stability, so most of a cooperative domain sits on one plateau
+    // however finely it is cut, and the resolution shows up as values that
+    // move rather than as more of them.
+    const averaged = new EnsembleModel({ partitions: 3 }).run(ubq, domain.residues);
+    const moved = averaged.points.filter((p, i) =>
+      Math.abs(p.score - ensemble.points[i].score) > 1e-6);
+    check('shifted passes give residues inside a unit their own answer',
+      moved.length > 0, `${moved.length} of 76 residues moved`);
+    check('and the softest segment is resolved more finely, not less',
+      averaged.lowest < ensemble.lowest + 1e-9,
+      `${ensemble.lowest.toFixed(2)} at one pass, ${averaged.lowest.toFixed(2)} at three`);
+
+    // What crosses to the worker has to be enough to reproduce the answer. A
+    // model that quietly scored something different off the packed copy would
+    // make the fast path and the slow path disagree.
+    const packed = unpackStructure(packStructure(ubq));
+    const viaWorker = new ContactModel().run(packed, domain.residues);
+    check('the packed structure reproduces the landscape exactly',
+      viaWorker.points.every((p, i) => p.score === contact.points[i].score));
+    check('the default model is the one that runs anywhere',
+      modelById('nonsense').id === OPENING_MODELS[0].id, OPENING_MODELS[0].id);
+  }
+
+  // A structure with no protein has no unfolding landscape, and has to say so
+  // rather than produce an empty curve.
+  const dna = load('data/cache/1bna.pdb');
+  if (dna) {
+    check('a nucleic acid has no protein domain to open',
+      chooseDomain(dna).residues.length === 0);
+  } else {
+    skipped.push('data/cache/1bna.pdb');
+  }
+}
+
+
+// --- which landscape a structure has --------------------------------------
+section('choosing a landscape for what is loaded');
+{
+  // The Motion tab opens on the rotational scan or on unfolding depending on
+  // the structure, so this decision is user-visible on every load and has to
+  // be right in both directions. The cases that matter are the near misses: a
+  // structure with several chains that is not a rotor must not be treated as
+  // one just for having them.
+  // Built here rather than loaded, so the positive case is covered on a clean
+  // checkout without carrying an assembly around to prove it: n copies of one
+  // chain in a ring, m copies of a different one down the middle.
+  const ring = parseStructure(ringAndAxle(6, 3), 'ring.pdb');
+  const split = guessSplit(ring);
+  check('a two-component assembly splits without being told how',
+    split !== null && split.rotor.chains.length === 6 && split.axle.chains.length === 3,
+    split ? split.how : 'no split');
+  check('the ring is the rotor, because it is the part there is more of',
+    split.rotor.chains.length > split.axle.chains.length);
+  const spun = rotationalCase(ring);
+  check('and a ring on an axle opens on the rotational landscape',
+    spun.kind === 'rotation' && spun.fold === 6, spun.why);
+  const squat = rotationalCase(parseStructure(ringAndAxle(2, 2), 'c2.pdb'));
+  check('two against two is an interface and does not',
+    squat.kind === 'opening' && squat.fold === 2, squat.why);
+
+  // The committed scan fixture is twenty chains of one sequence, so nothing
+  // can tell its C4 rotor from its C16 axle without being told. Declining to
+  // open on a rotational scan there is right: the automatic split would be a
+  // single chain against the other nineteen, which is not the question the
+  // assembly poses.
+  const uniform = load('tools/fixtures/landscape-d8c4.pdb');
+  if (uniform) {
+    const verdict = rotationalCase(uniform);
+    check('an assembly whose parts share one sequence is left to be split by hand',
+      verdict.kind === 'opening', verdict.why);
+  } else {
+    skipped.push('tools/fixtures/landscape-d8c4.pdb');
+  }
+
+  const lone = load('tools/fixtures/1ubq.pdb');
+  if (lone) {
+    check('a single chain cannot be split at all', guessSplit(lone) === null);
+    const verdict = rotationalCase(lone);
+    check('so it opens on the unfolding landscape',
+      verdict.kind === 'opening', verdict.why);
+  }
+
+  // Hemoglobin is two copies each of two subunits. It splits into two parts
+  // happily and its symmetry is real, but a C2 is an interface and not a ring
+  // -- opening the rotational scan on it would be wrong.
+  const dimer = load('data/cache/4hhb.pdb');
+  if (dimer) {
+    const verdict = rotationalCase(dimer);
+    check('a C2 assembly is an interface, not a rotor',
+      verdict.kind === 'opening' && verdict.fold === 2, verdict.why);
+    check('and the threshold is what makes it so', RING_FOLD === 3);
+  } else {
+    skipped.push('data/cache/4hhb.pdb');
+  }
+
+  // Three copies in the asymmetric unit is crystallography, not a rotor.
+  const crystal = load('data/cache/1a2p.cif');
+  if (crystal) {
+    const verdict = rotationalCase(crystal);
+    check('three crystallographic copies of a monomer are not a ring',
+      verdict.kind === 'opening', verdict.why);
+  }
+}
+
+
+/** n copies of one chain in a ring, m copies of a different one on the axis. */
+function ringAndAxle(ringCopies, axleCopies) {
+  const ids = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const lines = [];
+  let serial = 1;
+  let chain = 0;
+  const spin = (x, y, deg) => {
+    const a = (deg * Math.PI) / 180;
+    return [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+  };
+  const put = (res, seq, cid, x, y, z) => {
+    lines.push(`ATOM  ${String(serial++).padStart(5)} CA   ${res} ${cid}${String(seq).padStart(4)}    `
+      + x.toFixed(3).padStart(8) + y.toFixed(3).padStart(8) + z.toFixed(3).padStart(8)
+      + '  1.00  0.00           C');
+  };
+  // Different residue counts give the two parts different sequences, which is
+  // what makes them two entities and therefore splittable without being told.
+  for (let k = 0; k < ringCopies; k++) {
+    const cid = ids[chain++];
+    for (let r = 0; r < 8; r++) {
+      const [x, y] = spin(20 + (r % 2) * 1.5, r * 1.2, (k * 360) / ringCopies);
+      put('ALA', r + 1, cid, x, y, r * 1.4);
+    }
+  }
+  for (let m = 0; m < axleCopies; m++) {
+    const cid = ids[chain++];
+    for (let r = 0; r < 5; r++) {
+      const [x, y] = spin(5 + (r % 2) * 0.8, r * 1.0, (m * 360) / axleCopies);
+      put('GLY', r + 1, cid, x, y, r * 1.5);
+    }
+  }
+  lines.push('END');
+  return lines.join('\n');
+}
+
+// --- the second dimension of a scan ------------------------------------------
+// `rise ±` scores a surface and the curve plots the best height at each angle,
+// so the reduction that turns one into the other is where the two views can
+// silently disagree.
+section('the (angle, rise) grid');
+{
+  check('a rotation-only scan has no grid to draw',
+    riseGrid([{ angle: 0, rise: 0, score: 1 }, { angle: 5, rise: 0, score: 2 }]) === null);
+  check('and neither does an empty scan', riseGrid([]) === null);
+
+  const points = [];
+  for (const angle of [0, 10, 20]) {
+    for (const rise of [-1, 0, 1]) {
+      // A trough at rise 0 for every angle, deepest at 10 degrees.
+      points.push({ angle, rise, score: Math.abs(rise) * 2 + (angle === 10 ? -5 : 0) });
+    }
+  }
+  const grid = riseGrid(points);
+  check('every height becomes a row, ascending',
+    JSON.stringify(grid.rises) === '[-1,0,1]');
+  check('every angle becomes a column, ascending',
+    JSON.stringify(grid.angles) === '[0,10,20]');
+  check('the range spans the whole surface, not one row',
+    grid.low === -5 && grid.high === 2, `${grid.low}..${grid.high}`);
+  check('a cell reads back the score at that pair', grid.cell(10, 0) === -5);
+  check('and a pair nothing was scored at reads null, not zero',
+    grid.cell(10, 7) === null);
+  check('the best track is the height the curve above plots',
+    [...grid.angles].every((a) => grid.best.get(a).rise === 0));
+  check('and carries the score, so the two views cannot disagree',
+    grid.best.get(10).score === -5);
+
+  // A part-finished scan is the normal case: the panel draws while it runs.
+  const partial = riseGrid([
+    { angle: 0, rise: -1, score: 3 }, { angle: 0, rise: 0, score: 1 },
+    { angle: 10, rise: -1, score: 4 },
+  ]);
+  check('a part-finished grid still draws what it has',
+    partial.cell(0, 0) === 1 && partial.cell(10, 0) === null);
+  check('and picks the best of what has arrived, not of what is coming',
+    partial.best.get(10).rise === -1);
+
+  // A score of null is what an unscorable point carries; it must not become
+  // the minimum of a column.
+  const holes = riseGrid([
+    { angle: 0, rise: 0, score: null }, { angle: 0, rise: 1, score: 2 },
+    { angle: 5, rise: 0, score: 1 }, { angle: 5, rise: 1, score: 9 },
+  ]);
+  check('an unscored point is skipped rather than treated as zero',
+    holes.cell(0, 0) === null && holes.best.get(0).rise === 1);
+  check('and the range ignores it too', holes.low === 1 && holes.high === 9);
 }
 
 console.log(`\n${passed} passed, ${failed} failed${skipped.length ? `, skipped: ${skipped.join(', ')}` : ''}`);

@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -471,13 +472,59 @@ def inertia_axis(component: Component):
     return _unit(tuple(vectors[0])), centre
 
 
+AXIS_MODES = ("auto", "centres", "rotor", "x", "y", "z")
+
+
+def centres_axis(rotor: Component, axle: Component):
+    """The axis joining the two components' centres, or None if they share one.
+
+    The one rigid-body rotation that keeps an arbitrary pair of parts in
+    contact: turning one about the line through both centres twists it against
+    the other in place, where turning it about anything else swings it off the
+    interface within a few degrees. For a complex with no symmetry to measure --
+    most of the PDB -- this is the degree of freedom worth scanning.
+
+    None when the centres are closer than a couple of Angstroms, which is the
+    case the symmetric assemblies fall into: a ring threaded on an axle shares
+    its centre with the axle, and the direction is then noise.
+    """
+    between = _sub(rotor.centre, axle.centre)
+    separation = _norm(between)
+    if separation < 2.0:
+        return None
+    return _unit(between), axle.centre, separation
+
+
+def axis_for_mode(mode: str, rotor: Component, axle: Component):
+    """An explicit axis choice as an override, or None for auto."""
+    if not mode or mode == "auto":
+        return None
+    if mode == "centres":
+        found = centres_axis(rotor, axle)
+        return None if found is None else {
+            "direction": list(found[0]), "point": list(found[1]),
+            "source": "the line joining the two centres"}
+    if mode == "rotor":
+        direction, point = inertia_axis(rotor)
+        return {"direction": list(direction), "point": list(point),
+                "source": "the rotor's long axis"}
+    fixed = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}.get(mode)
+    if fixed is None:
+        raise LandscapeError(f"no axis called {mode!r}; have {', '.join(AXIS_MODES)}")
+    return {"direction": list(fixed), "point": list(axle.centre),
+            "source": f"the {mode} axis"}
+
+
 def detect_axis(rotor: Component, axle: Component, override=None) -> dict:
     """The axis the rotor turns about, and how much to believe it."""
     if override:
         direction = _unit(tuple(override.get("direction") or (0.0, 0.0, 1.0)))
         point = tuple(override.get("point") or axle.centre)
-        return {"direction": list(direction), "point": list(point), "source": "given",
-                "rotor_fold": 0, "axle_fold": 0, "agreement": None, "spread": None}
+        return {"direction": list(direction), "point": list(point),
+                "source": override.get("source", "given"), "measured": False,
+                "rotor_fold": _fold_of(rotor, component_axis(rotor)),
+                "axle_fold": _fold_of(axle, component_axis(axle)),
+                "agreement": None, "spread": None}
 
     from_rotor = component_axis(rotor)
     from_axle = component_axis(axle)
@@ -499,13 +546,27 @@ def detect_axis(rotor: Component, axle: Component, override=None) -> dict:
         agreement = None
         source = "the rotor" if from_rotor else "the axle"
     else:
-        direction, point = inertia_axis(axle)
-        agreement, spread, source = None, None, "the axle's long axis (no symmetry found)"
+        # Nothing symmetric to measure, which is most of the PDB. The line
+        # between the two centres is the rotation that keeps them in contact;
+        # only when they are concentric is there nothing better than the long
+        # axis of the part they share a centre with.
+        agreement, spread = None, None
+        centres = centres_axis(rotor, axle)
+        if centres is not None:
+            direction, point, _ = centres
+            source = "the line joining the two centres (no symmetry found)"
+        else:
+            direction, point = inertia_axis(axle)
+            source = "the axle's long axis (no symmetry, and the two share a centre)"
 
     return {
         "direction": list(direction),
         "point": list(point),
         "source": source,
+        # Whether the axis came out of the structure's own symmetry. Everything
+        # is measured about it, so a chosen axis and a measured one deserve
+        # different confidence.
+        "measured": bool(from_rotor or from_axle),
         "rotor_fold": _fold_of(rotor, from_rotor),
         "axle_fold": _fold_of(axle, from_axle),
         "agreement": None if agreement is None else round(agreement, 3),
@@ -671,13 +732,22 @@ class Scorer:
     label = "score"
     unit = ""
 
+    # A scorer that works from the transform rather than from the coordinates it
+    # produced sets this. Only the Rosetta backend does: it carries the rotor on
+    # a fold-tree jump, so handing it rewritten coordinates would throw away the
+    # bookkeeping that makes it fast. The scan loop computes the coordinates
+    # either way -- they cost microseconds against a Rosetta score -- so this
+    # changes which argument is authoritative, not the loop's shape.
+    wants_transform = False
+
     def available(self) -> tuple[bool, str]:
         return True, ""
 
     def prepare(self, rotor: Component, axle: Component, axis: dict) -> None:
         pass
 
-    def score(self, rotor_coords, axle: Component, sphere) -> dict:
+    def score(self, rotor_coords, axle: Component, sphere,
+              angle: float = 0.0, rise: float = 0.0) -> dict:
         raise NotImplementedError
 
 
@@ -752,7 +822,10 @@ class GeometricScorer(Scorer):
                 break
         return kept
 
-    def score(self, rotor_coords, axle: Component, sphere) -> dict:
+    def score(self, rotor_coords, axle: Component, sphere,
+              angle: float = 0.0, rise: float = 0.0) -> dict:
+        # The angle is accepted and ignored: this backend reads the coordinates,
+        # which is what makes it cheap enough to run in a browser.
         radii_r, radii_a = self.rotor.radii, axle.radii
         coords_a = axle.coords
 
@@ -816,44 +889,240 @@ class GeometricScorer(Scorer):
         }
 
 
+# PyRosetta is not on PyPI. `pyrosetta-installer` is a 4 kB shim that fetches the
+# real wheel (about 1.5 GB) from one of two public mirrors; the download needs no
+# credentials -- the installer builds an auth handler with an empty login and
+# password, which is vestigial from when it did.
+#
+# The licence is not vestigial. The Rosetta Software License is free for academic
+# and non-profit use and the wheel is a free download under it, but it is
+# non-commercial: if proteinCAD is ever used commercially this backend needs a
+# paid licence from the University of Washington, and nothing here can tell the
+# difference. That is the user's call to make knowingly, which is why `setup`
+# prints it rather than burying it.
+ROSETTA_INSTALLER = "pyrosetta-installer"
+ROSETTA_LICENCE = "https://www.pyrosetta.org/home/licensing-pyrosetta"
+
+# Rosetta's own convention for the unbound state, and the decision that governs
+# whether a scan is interactive or overnight. See docs/rosetta-backend.md.
+#
+#   False  score the separated partners in the conformation they held each
+#          other in. ~0.5 s per angle. fa_rep dominates wherever the parts
+#          clash, so the curve is largely the same steric wall the geometric
+#          score already reports -- a slower way to learn the same thing.
+#   True   repack side chains in the separated state, which is what makes a
+#          number comparable with a published ddG. 10-60 s per angle, so a
+#          72-angle scan is twenty minutes to an hour.
+ROSETTA_PACK_SEPARATED = False
+
+
+def _pdb_from_components(rotor: Component, axle: Component) -> tuple[str, int]:
+    """The assembly as a PDB string, rotor chains first, and the rotor's length.
+
+    Written from `by_chain` rather than from the original file so this scorer
+    needs nothing the `Scorer` interface does not already hand it. Rotor first
+    because the fold tree below names partners by position: residues 1..n are
+    the rotor, the rest the axle.
+
+    Hydrogens were dropped upstream and Rosetta rebuilds them, so losing them
+    costs nothing. Insertion codes are the real casualty -- `by_chain` keys on
+    the residue number alone -- so a structure that uses them has those residues
+    merged. Rare enough to accept, documented rather than silently wrong.
+    """
+    lines: list[str] = []
+    serial = 1
+    rotor_residues = 0
+    for component in (rotor, axle):
+        for chain in component.chains:
+            atoms = component.by_chain.get(chain) or {}
+            seen = set()
+            for (seq, resname, atom_name), point in atoms.items():
+                if (chain, seq) not in seen:
+                    seen.add((chain, seq))
+                    if component is rotor:
+                        rotor_residues += 1
+                name = atom_name if len(atom_name) >= 4 else f" {atom_name:<3}"
+                element = (atom_name or "C").strip()[:1]
+                # Columns, because a PDB is a fixed-width format and a reader
+                # that finds the chain id one column left of where it belongs
+                # reports a file it was never given. Record 1-6, serial 7-11,
+                # atom 13-16, altLoc 17, resName 18-20, chain 22, resSeq 23-26,
+                # then x at 31 -- the space after `name` is that altLoc column,
+                # and leaving it out shifts everything after it.
+                lines.append(
+                    f"ATOM  {serial:5d} {name:<4} {resname:>3} {chain}{seq:4d}    "
+                    f"{point[0]:8.3f}{point[1]:8.3f}{point[2]:8.3f}  1.00  0.00"
+                    f"          {element:>2}")
+                serial += 1
+            lines.append("TER")
+    return "\n".join(lines) + "\nEND\n", rotor_residues
+
+
 class RosettaScorer(Scorer):
-    """Interface ddG from PyRosetta: bound score minus the two parts apart.
+    """Interface ddG from PyRosetta: the bound score minus the two parts apart.
 
-    **Not implemented.** This is the shape a real energy function plugs into and
-    there is nothing behind it yet. It is kept listed, and listed as
-    unavailable, because a scoring interface with exactly one implementation is
-    an interface nobody has checked is general enough -- and because the panel
-    showing "interface ddG -- unavailable" is a truer account of what this build
-    can do than a menu that quietly offers only shape.
+    The energy function is ref2015 and the number is Rosetta's own
+    `InterfaceAnalyzerMover` interface dG, in Rosetta energy units. What that
+    buys over the geometric backend is depths in physical units, comparable
+    between designs and against a published figure -- which is the whole gap
+    `docs/rosetta-backend.md` describes.
 
-    What it would take is written out in `docs/rosetta-backend.md`: the pose
-    setup, the unbound state, and the choice about repacking that decides
-    whether a scan takes a minute or a week.
+    Three things that document prescribes and this follows:
+
+    **Rigid-body moves, not coordinate rewriting.** The pose is built once and a
+    single jump carries the rotor; each angle is a spin about the measured axis
+    applied to a clean copy. Rebuilding a pose per angle would throw away
+    Rosetta's neighbour bookkeeping, and the scan loop's rotated coordinates are
+    ignored here for the same reason -- this is the one backend that wants the
+    transform rather than the result of it.
+
+    **The unbound state is Rosetta's convention, chosen once.** `set_pack_separated`
+    decides it and is fixed for the whole scan, because a curve whose unbound
+    reference moves between angles is comparing different things.
+
+    **A copy per angle, not an accumulated transform.** Spinning the same pose 72
+    times accumulates floating-point drift, and the symmetry check in
+    tools/check_server.py exists precisely to catch a landscape whose
+    symmetry-equivalent orientations stop scoring the same number.
     """
 
     name = "rosetta"
     label = "interface ddG"
     unit = "REU"
 
-    WHY = (
-        "the Rosetta backend is not implemented -- this is the interface a real energy "
-        "function plugs into, and nothing is behind it yet. Installing PyRosetta will not "
-        "turn it on. The geometric backend is what this build can actually score with; see "
-        "docs/rosetta-backend.md for what implementing this one involves."
+    # This backend wants the angle, not the coordinates the angle produced.
+    wants_transform = True
+
+    NOT_INSTALLED = (
+        "PyRosetta is not installed. It is a free download for academic and non-profit use "
+        "(about 1.5 GB) and needs no credentials: run `python3 -m proteincad.landscape "
+        "setup-rosetta`. The licence is non-commercial -- see " + ROSETTA_LICENCE
     )
 
+    def __init__(self, pack_separated: bool = ROSETTA_PACK_SEPARATED):
+        self.pack_separated = bool(pack_separated)
+        self.pose = None
+        self.clean = None
+        self.analyzer = None
+        self.scorefxn = None
+        self.axis = None
+
+    # ------------------------------------------------------------- availability
+
     def available(self) -> tuple[bool, str]:
-        # Deliberately not conditioned on whether pyrosetta imports. It used to
-        # be, which meant installing PyRosetta made this report itself ready and
-        # then fail with an empty message -- the import was standing in for an
-        # implementation that was never written.
-        return False, self.WHY
+        """Whether this build can actually score with Rosetta.
 
-    def prepare(self, rotor, axle, axis):
-        raise LandscapeError(self.WHY)
+        Now that there is an implementation behind it, answering for the import
+        is the right answer -- the warning in docs/rosetta-backend.md was about
+        the era when the import stood in for code that did not exist. Both are
+        checked: a wheel for the wrong Python imports and then fails at `init`,
+        which would otherwise surface mid-scan.
+        """
+        try:
+            import pyrosetta  # noqa: F401
+        except ImportError:
+            return False, self.NOT_INSTALLED
+        except Exception as error:                        # a broken or partial wheel
+            return False, f"PyRosetta is installed but will not import: {error}"
+        try:
+            from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover  # noqa: F401
+        except Exception as error:
+            return False, (f"PyRosetta is installed but InterfaceAnalyzerMover is missing "
+                           f"({error}) -- this looks like a partial or very old build")
+        return True, ""
 
-    def score(self, rotor_coords, axle, sphere):
-        raise LandscapeError(self.WHY)
+    # ------------------------------------------------------------------- setup
+
+    def prepare(self, rotor: Component, axle: Component, axis: dict) -> None:
+        ready, why = self.available()
+        if not ready:
+            raise LandscapeError(why)
+        import pyrosetta
+        from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover
+        from pyrosetta.rosetta.protocols.docking import setup_foldtree
+        from pyrosetta.rosetta.utility import vector1_int
+
+        # -mute all because a 72-angle scan would otherwise print a few thousand
+        # lines of tracer output into the job log; the rest is what it takes to
+        # accept a deposited structure without editing it first.
+        pyrosetta.init("-mute all -ignore_unrecognized_res -ignore_zero_occupancy false "
+                       "-detect_disulf false", silent=True)
+
+        pdb, _rotor_residues = _pdb_from_components(rotor, axle)
+        try:
+            self.pose = pyrosetta.pose_from_pdbstring(pdb)
+        except Exception as error:
+            raise LandscapeError(f"Rosetta could not read this assembly: {error}") from None
+        if not self.pose.total_residue():
+            raise LandscapeError("Rosetta read this assembly as empty")
+
+        # Partners named by chain, which is what setup_foldtree takes: every
+        # rotor chain, an underscore, every axle chain. One jump, and it is the
+        # degree of freedom this whole feature is about.
+        partners = f"{''.join(rotor.chains)}_{''.join(axle.chains)}"
+        jumps = vector1_int()
+        jumps.append(1)
+        try:
+            setup_foldtree(self.pose, partners, jumps)
+        except Exception as error:
+            raise LandscapeError(
+                f"Rosetta could not put a jump between '{partners}' ({error}). Chain ids "
+                "have to match the ones in the structure.") from None
+
+        self.scorefxn = pyrosetta.get_fa_scorefxn()        # ref2015
+        self.analyzer = InterfaceAnalyzerMover(1)
+        self.analyzer.set_pack_separated(self.pack_separated)
+        self.analyzer.set_compute_packstat(False)
+        self.analyzer.set_scorefunction(self.scorefxn)
+
+        direction, point = _unit(tuple(axis["direction"])), tuple(axis["point"])
+        self.axis = (direction, point)
+        # The pose as loaded, kept to spin a fresh copy from at every angle.
+        self.clean = self.pose.clone()
+
+    # ------------------------------------------------------------------ scoring
+
+    def score_at(self, angle: float, rise: float = 0.0) -> dict:
+        """The interface dG with the rotor turned `angle` degrees and slid `rise`."""
+        import pyrosetta
+        from pyrosetta.rosetta.numeric import xyzVector_double_t
+        from pyrosetta.rosetta.protocols.rigid import (
+            RigidBodyDeterministicSpinMover, RigidBodyTransMover,
+        )
+
+        direction, point = self.axis
+        pose = self.clean.clone()
+
+        if angle:
+            spin = RigidBodyDeterministicSpinMover(
+                1,
+                xyzVector_double_t(*direction),
+                xyzVector_double_t(*point),
+                float(angle),
+            )
+            spin.apply(pose)
+        if rise:
+            slide = RigidBodyTransMover(pose, 1)
+            slide.trans_axis(xyzVector_double_t(*direction))
+            slide.step_size(float(rise))
+            slide.apply(pose)
+
+        self.analyzer.apply(pose)
+        dg = float(self.analyzer.get_interface_dG())
+        out = {"score": round(dg, 4), "total": round(float(self.scorefxn(pose)), 4)}
+        # Rosetta's own measurements of the same interface, which replace this
+        # file's approximations of them where they are available.
+        for key, getter in (("buried_area", "get_interface_delta_sasa"),
+                            ("interface_residues", "get_num_interface_residues")):
+            try:
+                out[key] = round(float(getattr(self.analyzer, getter)()), 2)
+            except Exception:
+                pass
+        return out
+
+    def score(self, rotor_coords, axle: Component, sphere, angle=0.0, rise=0.0) -> dict:
+        # The coordinates are ignored: see the note about rigid-body moves above.
+        return self.score_at(angle, rise)
 
 
 BACKENDS = {"geometric": GeometricScorer, "rosetta": RosettaScorer}
@@ -908,7 +1177,7 @@ def scan(rotor: Component, axle: Component, axis: dict, angles, rises=(0.0,),
                      point[2] + direction[2] * rise)
             moved = [(p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]) for p in turned]
             row = {"angle": round(angle, 4), "rise": round(rise, 4)}
-            row.update(scorer.score(moved, axle, sphere))
+            row.update(scorer.score(moved, axle, sphere, angle=angle, rise=rise))
             yield row
 
 
@@ -1263,12 +1532,20 @@ def run(directory: Path) -> int:
     try:
         parsed = parse(pdb, name=request.get("name") or "assembly")
         rotor, axle = split(parsed, request.get("rotor") or [], request.get("axle") or [])
-        axis = detect_axis(rotor, axle, request.get("axis"))
+        chosen = request.get("axis")
+        if isinstance(chosen, str):
+            chosen = axis_for_mode(chosen, rotor, axle)
+        axis = detect_axis(rotor, axle, chosen)
         angles = angle_list(float(request.get("step") or 5.0))
         rises = rise_list(request.get("rise"))
 
         axis_detail = dict(axis)
-        axis_detail["expected_period"] = expected_period(axis["rotor_fold"], axis["axle_fold"])
+        # Symmetry only forces a period when the scan is about the symmetry
+        # axis. Turned about anything else, the two orientations symmetry calls
+        # the same are not the same orientation, and the prediction does not
+        # apply -- so it is not made.
+        axis_detail["expected_period"] = (
+            expected_period(axis["rotor_fold"], axis["axle_fold"]) if axis.get("measured") else 0.0)
         axis_detail["rotor_atoms"] = rotor.count
         axis_detail["axle_atoms"] = axle.count
         axis_detail["total"] = len(angles) * len(rises)
@@ -1293,11 +1570,75 @@ def run(directory: Path) -> int:
         return 1
 
 
+def setup_rosetta(argv=None) -> int:
+    """Install PyRosetta, so the interface ddG backend can run.
+
+    Separate from `pip install proteincad[rosetta]` because PyRosetta is not on
+    PyPI: the only thing pip can fetch is a 4 kB shim that downloads the real
+    1.5 GB wheel from Rosetta's own mirrors. Two steps, and the second is the
+    one that takes a while.
+
+    The licence is printed rather than assumed. It is free for academic and
+    non-profit use and needs no account, but it is non-commercial, and this is
+    the moment the person running it can still decide not to.
+    """
+    argv = list(argv or [])
+    print("PyRosetta — interface ddG for the Motion tab\n")
+    print("  Licence: free for academic and non-profit use; NOT for commercial use.")
+    print(f"           {ROSETTA_LICENCE}")
+    print("  Download: about 1.5 GB, from Rosetta's public mirrors. No account needed.\n")
+    if "--yes" not in argv and "-y" not in argv:
+        try:
+            if input("Install it? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("Nothing installed.")
+                return 1
+        except EOFError:
+            print("Not a terminal — re-run with --yes to install without asking.")
+            return 1
+
+    ready, _ = RosettaScorer().available()
+    if ready:
+        print("PyRosetta is already installed and importable. Nothing to do.")
+        return 0
+
+    print(f"\n1/2  installing {ROSETTA_INSTALLER}")
+    done = subprocess.run([sys.executable, "-m", "pip", "install", ROSETTA_INSTALLER])
+    if done.returncode != 0:
+        print(f"\ncould not install {ROSETTA_INSTALLER}; nothing else was attempted.")
+        return done.returncode
+
+    print("\n2/2  downloading and installing PyRosetta (this is the slow part)")
+    # Run in a subprocess rather than imported: the installer pip-installs the
+    # wheel it downloads, and a process that has already imported the old state
+    # is not the one that should then try to import the new.
+    done = subprocess.run([sys.executable, "-c",
+                           "import pyrosetta_installer as p; p.install_pyrosetta()"])
+    if done.returncode != 0:
+        print("\nthe PyRosetta download or install failed. The two likeliest reasons are "
+              "no wheel for this Python version or this platform (it builds for Linux "
+              "x86_64, macOS Intel and Apple Silicon only), and a mirror being "
+              "unreachable. The output above says which.")
+        return done.returncode
+
+    ready, why = RosettaScorer().available()
+    print()
+    if ready:
+        print("PyRosetta is installed and the interface ddG backend is now available.")
+        print("Restart the server to pick it up: python3 -m proteincad")
+        return 0
+    print(f"installed, but the backend still reports itself unavailable: {why}")
+    return 1
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "setup-rosetta":
+        return setup_rosetta(argv[1:])
     if len(argv) != 1:
         print(__doc__.strip().splitlines()[0], file=sys.stderr)
         print("usage: python3 -m proteincad.landscape <scan directory>", file=sys.stderr)
+        print("       python3 -m proteincad.landscape setup-rosetta [--yes]",
+              file=sys.stderr)
         return 2
     return run(Path(argv[0]))
 

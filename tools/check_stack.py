@@ -248,9 +248,16 @@ from proteincad import sqs_worker as _worker                        # noqa: E402
 from proteincad import cloud_api as _cloud                          # noqa: E402
 
 def _render(node):
-    """The user data as bash will actually see it, refs stood in for."""
+    """A CloudFormation value flattened to text, refs stood in for.
+
+    Used for the boot script, where the answer is the script bash will run,
+    and for IAM policies, where only the words matter -- which action, which
+    prefix -- so a list is rendered by rendering its parts.
+    """
     if isinstance(node, str):
         return node
+    if isinstance(node, list):
+        return " ".join(_render(part) for part in node)
     if isinstance(node, dict):
         if "Fn::Base64" in node:
             return _render(node["Fn::Base64"])
@@ -291,6 +298,20 @@ check("and it is handed over as a file, not as an escaped argument",
 check("a report that cannot be sent is said out loud, not swallowed",
       "could not report progress" in boot)
 
+# The idle window has to reach both halves: the worker is what counts the
+# minutes and shuts the machine down, and the API is what tells the panel how
+# long it will be. A number set in cdk.json that reaches only one of them is a
+# machine that stops at a time the panel did not promise.
+import re as _re2                                                   # noqa: E402
+
+worker_env = _re2.search(r"PROTEINCAD_IDLE_MINUTES=(\d+)", boot)
+check("the worker is told the idle window", bool(worker_env),
+      "PROTEINCAD_IDLE_MINUTES in the boot script")
+lambda_env = json.dumps(resources)
+check("and the API is told the same number",
+      bool(worker_env) and f'"PROTEINCAD_IDLE_MINUTES": "{worker_env.group(1)}"' in lambda_env,
+      f"worker sees {worker_env.group(1) if worker_env else '?'}")
+
 # The boot beats for its whole length, and hands over rather than leaving a
 # loop that outlives the script and keeps a dead record looking alive.
 check("the boot keeps a heartbeat going while it works", "beat &" in boot)
@@ -318,6 +339,40 @@ check("the worker may schedule and cancel, not only halt now",
 check("the boot script and the worker agree on how long",
       f"+{_worker.DEADMAN_MINUTES} " in user_data.replace("\\", ""),
       f"worker says {_worker.DEADMAN_MINUTES}")
+
+# The bucket grants, held against the table the checks enforce. One table, two
+# readers: tools/check_cloud.py refuses an S3 call the policy would refuse, and
+# this refuses a policy that does not match the table. Neither side can move
+# without the other, which is what was missing when the submit function was
+# given PutObject on specs/ and not GetObject -- every check passed and the
+# `sequence` button returned AccessDenied in production.
+sys.path.insert(0, str(ROOT / "tools"))
+from fake_aws import LAMBDA_S3                                      # noqa: E402
+
+# The construct is `self.read`; CDK names its role after the function's id,
+# which is Api.
+ROLE_OF = {"submit": "SubmitServiceRole", "api": "ApiServiceRole"}
+ACTION = {"get": "s3:GetObject", "put": "s3:PutObject"}
+
+policies = []
+for name, res in resources.items():
+    if res["Type"] == "AWS::IAM::Policy":
+        policies.append((name, _render(res["Properties"])))
+
+for function, allowed in LAMBDA_S3.items():
+    role = ROLE_OF[function]
+    text = "".join(body for name, body in policies if role in body)
+    check(f"the {function} function has a policy at all", bool(text), role)
+    for action, prefixes in allowed.items():
+        for prefix in prefixes:
+            check(f"{function} may {ACTION[action]} on {prefix}*",
+                  ACTION[action] in text and prefix in text,
+                  f"{role}: looked for {ACTION[action]} and {prefix}")
+    # And the other direction, for the prefix this is really about: a function
+    # that may write specs but not read them is the bug, so say it out loud.
+    if function == "submit":
+        check("submit may read the specs it writes, which is what a fold needs",
+              "specs/*" in text and text.count("s3:GetObject") >= 1)
 
 stage = one("AWS::ApiGatewayV2::Stage")
 throttle = stage.get("DefaultRouteSettings") or {}

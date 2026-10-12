@@ -69,7 +69,7 @@ The GPU machine, which exists only while it is working:
     PROTEINCAD_INSTANCE_TYPE       for the message when none of them do
     PROTEINCAD_MACHINE_STARTS      machine starts per user, per UTC day  (5)
     PROTEINCAD_GLOBAL_DAILY_LAUNCHES  launches by everyone, per day     (20)
-    PROTEINCAD_IDLE_MINUTES        idle before it shuts itself down     (30)
+    PROTEINCAD_IDLE_MINUTES        idle before it shuts itself down     (15)
 """
 
 from __future__ import annotations
@@ -407,9 +407,9 @@ def take_start_quota(user_id: str) -> bool:
     """Charge one machine start. Global first, so a refusal costs least to undo.
 
     Starting a machine is not free even when it runs nothing: the idle timeout
-    bounds it, but thirty idle minutes is still sixteen cents, and somebody who
-    can press a button fifty times can spend eight dollars without designing
-    anything. These are the cap on that.
+    bounds it, but fifteen idle minutes is still eight cents on top of the boot
+    it just paid for, and somebody who can press a button fifty times can spend
+    real money without designing anything. These are the cap on that.
     """
     day = today()
     if not _take(MACHINE, "LAUNCHES#" + day, number("GLOBAL_DAILY_LAUNCHES", 20)):
@@ -1096,7 +1096,7 @@ def machine_view(user_id: str = "") -> dict:
         # minutes into its first boot.
         "stale_build": bool(here and status == READY and state.get("build")
                             and state.get("build") != code_version()),
-        "idle_minutes": number("IDLE_MINUTES", 30),
+        "idle_minutes": number("IDLE_MINUTES", 15),
         # Keyed by mode, for the engine that was the only one when this route
         # was written. The two engines have protocols with the same names and
         # different needs, so a single flat map cannot answer for both -- but a

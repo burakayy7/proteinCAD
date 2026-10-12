@@ -1185,7 +1185,12 @@ echo "proteinCAD boot done"
                 conditions={"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}})
 
         # -- submit: the routes that cost money ----------------------------
-        may(self.submit, ["s3:PutObject"], [in_bucket("specs/*")])
+        # Reads specs as well as writing them. Stage two is assembled from what
+        # stage one actually ran -- build_fold_spec() needs the original spec
+        # for its target and the finished backbone from the results -- so the
+        # one route that cannot work without GetObject on specs/ is the
+        # `sequence` button, which is the whole second half of the app.
+        may(self.submit, ["s3:PutObject", "s3:GetObject"], [in_bucket("specs/*")])
         may(self.submit, ["s3:GetObject"], [in_bucket("results/*")])
         self.table.grant(self.submit, "dynamodb:PutItem", "dynamodb:UpdateItem",
                          "dynamodb:GetItem", "dynamodb:Query")

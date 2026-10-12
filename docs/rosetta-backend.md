@@ -1,11 +1,28 @@
-# A real energy backend, and what it would take
+# The Rosetta energy backend
 
-`RosettaScorer` in `proteincad/landscape.py` is an interface with nothing behind
-it. This is what writing the implementation involves, and the decisions it
-forces — written down because the hard parts are not the PyRosetta calls, and
-somebody picking this up should know that before starting.
+`RosettaScorer` in `proteincad/landscape.py` is implemented. It scores an
+interface ddG with PyRosetta's `InterfaceAnalyzerMover` over ref2015, and this
+file is the record of the decisions it embodies — because the hard parts were
+never the PyRosetta calls.
 
-## What is there now, honestly
+Install it with:
+
+```bash
+pip install 'proteincad[rosetta]'
+python3 -m proteincad.landscape setup-rosetta
+```
+
+Two steps because PyRosetta is not on PyPI: pip can only fetch a 4 kB shim that
+downloads the real 1.5 GB wheel from Rosetta's mirrors. No account and no
+credentials — the licence is free for academic and non-profit use, and
+**non-commercial**, which `setup-rosetta` prints before it downloads anything.
+
+It runs on the app's Python server, which has one consequence worth stating
+plainly: **it is not available on a static deployment.** The hosted site has no
+Python behind it, so the Motion tab there offers the in-browser geometric scan
+only, and every server-side backend is absent rather than merely unimplemented.
+
+## What the geometric backend is, honestly
 
 `GeometricScorer` is complete and works. It measures three things off the
 coordinates — buried surface area, atomic overlap and the median interfacial gap
@@ -84,6 +101,30 @@ their own relaxation; ref2015 with a different repack scheme gives a different
 curve with the same shape. The thing to check against is the symmetry-forced
 period — which `tools/check_server.py` already does and which no energy function
 can get wrong — and the rank of the deposited orientation, not the depths.
+
+## What was built
+
+Three choices this document argued for, and what the implementation does:
+
+- **Rigid-body moves.** One pose, built once from the two components, with a
+  single fold-tree jump set up by `setup_foldtree` naming the partners by chain.
+  Each angle applies `RigidBodyDeterministicSpinMover` about the measured axis
+  to a *clean clone* — a clone rather than the previous pose, because spinning
+  one pose 72 times accumulates drift and the symmetry check exists to catch
+  exactly that.
+- **The unbound state is Rosetta's own.** `set_pack_separated` is chosen once in
+  `prepare()` and fixed for the scan, so the reference cannot move between
+  angles. It defaults to `False` (`ROSETTA_PACK_SEPARATED`), which is the fast,
+  largely-steric answer; `True` is the one comparable with a published ddG and
+  costs 10–60 s per angle.
+- **`available()` answers for the import again.** That is now correct, where it
+  was not before: the warning below was about the era when the import stood in
+  for code that did not exist. It distinguishes "not installed" (installable,
+  and says what to run) from "imports and is broken" (not).
+
+The scan loop hands this backend the *transform* rather than the coordinates the
+transform produced — `Scorer.wants_transform`. Everything else reads the
+coordinates, which is what keeps the geometric scan cheap enough for a browser.
 
 ## Where it plugs in
 

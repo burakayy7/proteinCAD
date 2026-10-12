@@ -15,6 +15,7 @@ import gzip
 import json
 import re
 import sys
+import types
 import tempfile
 import threading
 import time
@@ -2822,21 +2823,195 @@ check("a step that does not divide 360 is refused",
 check("and so is a chain claimed by both components",
       "both" in str(_raises(lambda: landscape.split(
           landscape.parse(_text, "x"), _rotor_ids, _rotor_ids))))
-# The Rosetta backend is an interface with nothing behind it. It used to decide
-# that by trying to import pyrosetta, which meant installing PyRosetta made it
-# report itself ready and then fail with an empty message -- an import standing
-# in for an implementation that was never written.
+# The Rosetta backend is implemented now, so `available()` answers for the
+# import again -- which it must do precisely, because the two reasons it can be
+# unavailable have different fixes: no PyRosetta (installable) against a wheel
+# that imports and is broken (not).
 _rosetta = landscape.RosettaScorer()
-check("the Rosetta backend reports itself unimplemented, whatever is installed",
-      _rosetta.available()[0] is False and "not implemented" in _rosetta.available()[1])
-check("and says so again if something calls it anyway, rather than failing blank",
-      "not implemented" in str(_raises(lambda: _rosetta.prepare(None, None, None)))
-      and "not implemented" in str(_raises(lambda: _rosetta.score(None, None, None))))
-check("and does not claim installing PyRosetta would turn it on",
-      "will not turn it on" in _rosetta.available()[1])
+_have_pyrosetta = _rosetta.available()[0]
+if _have_pyrosetta:
+    check("PyRosetta is installed, so the backend reports itself available",
+          _rosetta.available() == (True, ""))
+else:
+    _why = _rosetta.available()[1]
+    check("without PyRosetta the backend is unavailable and says what to run",
+          "setup-rosetta" in _why, _why[:60])
+    check("and names the licence, because it is non-commercial",
+          "non-commercial" in _why and "pyrosetta.org" in _why)
+    check("and prepare refuses with that same reason rather than failing blank",
+          "setup-rosetta" in str(_raises(lambda: _rosetta.prepare(None, None, None))))
 check("the backend catalogue says which can actually run",
       [b["id"] for b in landscape.backend_catalogue()] == ["geometric", "rosetta"]
       and landscape.backend_catalogue()[0]["available"] is True)
+
+# The assembly as Rosetta will read it. A pure function, so it is checkable
+# without PyRosetta -- and worth checking, because a malformed PDB here fails
+# inside Rosetta's reader with a message about a file that was never on disk.
+_rc = landscape.Component("rotor", ["A"])
+_rc.by_chain = {"A": {(1, "GLY", "N"): (0.0, 0.0, 0.0), (1, "GLY", "CA"): (1.0, 0.0, 0.0),
+                      (2, "ALA", "CA"): (4.0, 0.0, 0.0)}}
+_ac = landscape.Component("axle", ["B"])
+_ac.by_chain = {"B": {(7, "LEU", "CA"): (0.0, 9.0, 0.0)}}
+_pdb, _n = landscape._pdb_from_components(_rc, _ac)
+_atoms = [ln for ln in _pdb.splitlines() if ln.startswith("ATOM")]
+check("every atom becomes one record", len(_atoms) == 4, f"{len(_atoms)} records")
+check("the rotor is written first, so residues 1..n are the rotor",
+      _atoms[0][21] == "A" and _atoms[-1][21] == "B")
+check("and its residue count is reported for the fold tree", _n == 2, str(_n))
+check("serials are unique and ordered",
+      [int(ln[6:11]) for ln in _atoms] == [1, 2, 3, 4])
+check("coordinates land in the columns a PDB reader looks in",
+      _atoms[0][30:38].strip() == "0.000" and _atoms[3][38:46].strip() == "9.000")
+check("the chains are separated by TER, so Rosetta sees two partners",
+      _pdb.count("TER") == 2)
+check("every record parses back to the atom it came from",
+      structure.parse(_pdb, "r.pdb").atom_count == 4)
+
+# And the scoring path itself, against a stand-in PyRosetta. The real one is
+# 1.5 GB and platform-specific, so this is the only way the call sequence gets
+# checked at all -- and the call sequence is exactly where this kind of code is
+# wrong: a mover constructed with its arguments in the wrong order still runs.
+_fake = types.ModuleType("pyrosetta")
+_calls = []
+
+
+class _FakePose:
+    def __init__(self):
+        self.moves = []
+
+    def clone(self):
+        twin = _FakePose()
+        twin.moves = list(self.moves)
+        return twin
+
+    def total_residue(self):
+        return 4
+
+
+class _FakeSpin:
+    def __init__(self, jump, axis, centre, angle):
+        _calls.append(("spin", jump, tuple(axis), tuple(centre), angle))
+
+    def apply(self, pose):
+        pose.moves.append("spin")
+
+
+class _FakeTrans:
+    def __init__(self, pose, jump):
+        _calls.append(("trans_init", jump))
+
+    def trans_axis(self, axis):
+        _calls.append(("trans_axis", tuple(axis)))
+
+    def step_size(self, size):
+        _calls.append(("step", size))
+
+    def apply(self, pose):
+        pose.moves.append("trans")
+
+
+class _FakeAnalyzer:
+    def __init__(self, jump):
+        _calls.append(("analyzer", jump))
+        self.packed = None
+
+    def set_pack_separated(self, value):
+        self.packed = value
+        _calls.append(("pack_separated", value))
+
+    def set_compute_packstat(self, value):
+        pass
+
+    def set_scorefunction(self, fn):
+        pass
+
+    def apply(self, pose):
+        _calls.append(("apply", tuple(pose.moves)))
+
+    def get_interface_dG(self):
+        return -12.3456
+
+    def get_interface_delta_sasa(self):
+        return 840.5
+
+    def get_num_interface_residues(self):
+        return 31
+
+
+def _install_fake_pyrosetta():
+    """A stand-in `pyrosetta` package, just deep enough for prepare+score."""
+    def vector(*values):
+        return tuple(values)
+
+    mods = {}
+    _fake.init = lambda *a, **k: _calls.append(("init", a[0] if a else ""))
+    _fake.pose_from_pdbstring = lambda text: _FakePose()
+    _fake.get_fa_scorefxn = lambda: (lambda pose: -555.0)
+    for name, attrs in {
+        "pyrosetta.rosetta": {},
+        "pyrosetta.rosetta.numeric": {"xyzVector_double_t": vector},
+        "pyrosetta.rosetta.protocols": {},
+        "pyrosetta.rosetta.protocols.analysis": {"InterfaceAnalyzerMover": _FakeAnalyzer},
+        "pyrosetta.rosetta.protocols.docking": {
+            "setup_foldtree": lambda pose, partners, jumps: _calls.append(
+                ("foldtree", partners, list(jumps)))},
+        "pyrosetta.rosetta.protocols.rigid": {
+            "RigidBodyDeterministicSpinMover": _FakeSpin,
+            "RigidBodyTransMover": _FakeTrans},
+        "pyrosetta.rosetta.utility": {"vector1_int": list},
+    }.items():
+        mod = types.ModuleType(name)
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        mods[name] = mod
+    mods["pyrosetta"] = _fake
+    return mods
+
+
+_saved_modules = {k: sys.modules.get(k) for k in _install_fake_pyrosetta()}
+sys.modules.update(_install_fake_pyrosetta())
+try:
+    _scorer = landscape.RosettaScorer(pack_separated=True)
+    check("with PyRosetta importable the backend reports itself available",
+          _scorer.available() == (True, ""))
+    _axis = {"direction": (0.0, 0.0, 1.0), "point": (0.0, 0.0, 0.0)}
+    _scorer.prepare(_rc, _ac, _axis)
+    _kinds = [c[0] for c in _calls]
+    check("it mutes Rosetta's tracers, or a 72-angle scan floods the log",
+          any(k == "init" and "-mute all" in c[1] for k, c in zip(_kinds, _calls)))
+    check("the fold tree names the partners by chain, rotor first",
+          ("foldtree", "A_B", [1]) in _calls)
+    check("the unbound state is chosen once, at prepare time",
+          ("pack_separated", True) in _calls)
+    _calls.clear()
+    _row = _scorer.score_at(45.0, 2.0)
+    check("the spin turns about the measured axis, through its own point",
+          ("spin", 1, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0), 45.0) in _calls,
+          str([c for c in _calls if c[0] == "spin"]))
+    check("and the rise slides along that same axis, by the asked-for step",
+          ("trans_axis", (0.0, 0.0, 1.0)) in _calls and ("step", 2.0) in _calls)
+    check("the interface is analysed after both moves, not before",
+          ("apply", ("spin", "trans")) in _calls, str([c for c in _calls if c[0] == "apply"]))
+    check("the score is Rosetta's interface dG", _row["score"] == -12.3456, str(_row))
+    check("and its own measurements of the interface travel with it",
+          _row["buried_area"] == 840.5 and _row["interface_residues"] == 31.0)
+    # Drift is what the symmetry check in this suite exists to catch: spinning
+    # one pose 72 times accumulates it, spinning a fresh copy cannot.
+    _calls.clear()
+    _scorer.score_at(90.0)
+    check("every angle spins a clean copy rather than the previous pose",
+          ("apply", ("spin",)) in _calls, str([c for c in _calls if c[0] == "apply"]))
+    check("zero degrees applies no move at all", (lambda: (
+        _calls.clear(), _scorer.score_at(0.0), ("apply", ()) in _calls)[-1])())
+    check("the scan loop hands it the transform, not just the coordinates",
+          _scorer.wants_transform is True
+          and _scorer.score(None, None, None, angle=45.0, rise=0.0)["score"] == -12.3456)
+finally:
+    for key, value in _saved_modules.items():
+        if value is None:
+            sys.modules.pop(key, None)
+        else:
+            sys.modules[key] = value
 
 print("\nHTTP API")
 config = from_env(port=0, data_dir=ROOT / "data")

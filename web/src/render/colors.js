@@ -56,9 +56,27 @@ export const COLOR_SCHEMES = [
   { id: 'residue', label: 'Residue type' },
   { id: 'hydrophobicity', label: 'Hydrophobicity' },
   { id: 'bfactor', label: 'B-factor / pLDDT' },
+  { id: 'opening', label: 'Unfolding energy', needs: 'opening' },
   { id: 'kind', label: 'Molecule type' },
   { id: 'uniform', label: 'Single colour' },
 ];
+
+/**
+ * Blue (opens only when the whole protein does) -> gold -> red (opens on its
+ * own, cheaply). Deliberately not the B-factor ramp: a B-factor map and a
+ * stability map invite being read as the same statement about floppiness, and
+ * they are not -- one is how well the density was modelled and the other is a
+ * free energy.
+ */
+function openingColor(t) {
+  const clamped = Math.min(1, Math.max(0, t));
+  return clamped < 0.5
+    ? lerpHex(0xd43d3d, 0xf7c744, clamped * 2)
+    : lerpHex(0xf7c744, 0x2f6fd0, (clamped - 0.5) * 2);
+}
+
+/** Grey for a residue with no measurement -- a proline, or an unscored chain. */
+const NO_VALUE = 0x6b7280;
 
 /** sRGB hex -> linear RGB triple. */
 export function hexToLinear(hex, out = [0, 0, 0]) {
@@ -160,6 +178,46 @@ export function computeAtomColors(structure, scheme, ctx = {}) {
     case 'uniform': {
       const hex = ctx.uniformColor === undefined ? 0x9fb4cc : ctx.uniformColor;
       for (let i = 0; i < n; i++) write(i, hex);
+      break;
+    }
+    case 'opening': {
+      // `openingValues` is dG_open per residue index, as a Map, and it covers
+      // only the chain that was scored. Everything else is grey rather than
+      // being given the bottom of the scale: a chain that was not measured is
+      // not a chain that opens easily.
+      const values = ctx.openingValues;
+      // A structure that has no landscape falls back to chain colours rather
+      // than going uniformly grey. The scheme is a global setting, so loading a
+      // second structure while looking at a landscape must not turn it into a
+      // featureless lump.
+      if (!values || !values.size) {
+        out.set(computeAtomColors(structure, 'chain', ctx));
+        break;
+      }
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const value of values.values()) {
+        if (value === null || !Number.isFinite(value)) continue;
+        if (value < lo) lo = value;
+        if (value > hi) hi = value;
+      }
+      if (!Number.isFinite(lo) || hi <= lo) { lo = 0; hi = 1; }
+      // Everything still folded keeps its own colour, so the landscape is
+      // visible in full the moment it is computed. Everything that opens at or
+      // below the cursor's height is held at the hot end instead, which is what
+      // makes dragging the plot read as a front melting through the molecule
+      // rather than as the whole palette sliding at once.
+      const cut = ctx.openingThreshold;
+      for (const res of structure.residues) {
+        const value = values.get(res.index);
+        let hex = NO_VALUE;
+        if (value !== undefined && value !== null && Number.isFinite(value)) {
+          hex = cut !== undefined && cut !== null && value <= cut
+            ? openingColor(0)
+            : openingColor((value - lo) / (hi - lo));
+        }
+        for (let i = res.start; i <= res.end; i++) write(i, hex);
+      }
       break;
     }
     default: {

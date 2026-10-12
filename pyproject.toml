@@ -14,6 +14,15 @@ dependencies = []          # the server is standard library only, on purpose
 # Only needed to start and stop an EC2 GPU on demand; the server itself, the
 # viewer and every other runner stay standard library only.
 aws = ["boto3>=1.26"]
+# The interface ddG backend for the Motion tab. This installs only the 4 kB
+# shim that can fetch PyRosetta -- the wheel itself is 1.5 GB, is not on PyPI,
+# and comes from Rosetta's own mirrors, so it is a second step:
+#
+#   pip install 'proteincad[rosetta]'
+#   python3 -m proteincad.landscape setup-rosetta
+#
+# Free for academic and non-profit use, non-commercial licence, no account.
+rosetta = ["pyrosetta-installer"]
 # Add the scientific stack here when the model work starts:
 #   models = ["numpy", "torch", "biotite"]
 

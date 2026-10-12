@@ -376,12 +376,71 @@ export function inertiaAxis(component) {
   return { direction: unit(jacobiEigen(covariance).vectors[0]), point: centre };
 }
 
+/**
+ * The axis joining the two components' centres.
+ *
+ * The one rigid-body rotation that keeps an arbitrary pair of parts in contact:
+ * turning one about the line through both centres twists it against the other
+ * in place, where turning it about anything else swings it off the interface
+ * within a few degrees. So for a complex with no symmetry to measure -- most of
+ * the PDB -- this is the degree of freedom worth scanning.
+ *
+ * Returns null when the two centres are too close together to define a line,
+ * which is exactly the case the symmetric assemblies fall into: a ring threaded
+ * on an axle shares its centre with the axle, and the direction is then noise.
+ */
+export function centresAxis(rotor, axle) {
+  const from = axle.centre();
+  const to = rotor.centre();
+  const between = sub(to, from);
+  const separation = Math.hypot(...between);
+  // A couple of Angstroms is far below any real offset between two docked
+  // parts, and far above the float noise of two coincident centroids.
+  if (separation < 2) return null;
+  return { direction: unit(between), point: from, separation };
+}
+
+/** The axes a scan can be run about, beyond the measured one. */
+export const AXIS_MODES = [
+  { id: 'auto', label: 'Measured' },
+  { id: 'centres', label: 'Between centres' },
+  { id: 'rotor', label: "Rotor's long axis" },
+  { id: 'x', label: 'X' },
+  { id: 'y', label: 'Y' },
+  { id: 'z', label: 'Z' },
+];
+
+/**
+ * An explicit axis choice, as an override for `detectAxis`, or null for auto.
+ *
+ * Offered because "measured" is only meaningful when there is symmetry to
+ * measure, and because a landscape about an axis nobody chose is a curve that
+ * means nothing while looking fine.
+ */
+export function axisForMode(mode, rotor, axle) {
+  if (!mode || mode === 'auto') return null;
+  if (mode === 'centres') {
+    const found = centresAxis(rotor, axle);
+    return found ? { ...found, source: 'the line joining the two centres' } : null;
+  }
+  if (mode === 'rotor') {
+    const { direction, point } = inertiaAxis(rotor);
+    return { direction, point, source: "the rotor's long axis" };
+  }
+  const fixed = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[mode];
+  if (!fixed) return null;
+  return { direction: fixed, point: axle.centre(), source: `the ${mode} axis` };
+}
+
 /** The axis the rotor turns about, and how much to believe it. */
 export function detectAxis(rotor, axle, override = null) {
   if (override && override.direction) {
     return {
       direction: unit(override.direction), point: override.point || axle.centre(),
-      source: 'given', rotorFold: 0, axleFold: 0, agreement: null, spread: null,
+      source: override.source || 'given', measured: false,
+      rotorFold: foldOf(rotor, componentAxis(rotor)),
+      axleFold: foldOf(axle, componentAxis(axle)),
+      agreement: null, spread: null,
     };
   }
 
@@ -405,12 +464,27 @@ export function detectAxis(rotor, axle, override = null) {
     spread = only.spread;
     source = fromRotor ? 'the rotor' : 'the axle';
   } else {
-    ({ direction, point } = inertiaAxis(axle));
-    source = "the axle's long axis (no symmetry found)";
+    // Nothing symmetric to measure, which is most of the PDB. The line between
+    // the two centres is the rotation that keeps them in contact; only when
+    // they are concentric -- a ring on an axle, where that line is undefined --
+    // is there nothing better than the longer part's own long axis.
+    const centres = centresAxis(rotor, axle);
+    if (centres) {
+      direction = centres.direction;
+      point = centres.point;
+      source = 'the line joining the two centres (no symmetry found)';
+    } else {
+      ({ direction, point } = inertiaAxis(axle));
+      source = "the axle's long axis (no symmetry, and the two share a centre)";
+    }
   }
 
   return {
     direction, point, source,
+    // Whether the axis came out of the structure's own symmetry. Everything is
+    // measured about it, so a chosen axis and a measured one deserve different
+    // confidence and the panel says which it was.
+    measured: Boolean(fromRotor || fromAxle),
     rotorFold: foldOf(rotor, fromRotor),
     axleFold: foldOf(axle, fromAxle),
     agreement: agreement === null ? null : round(agreement, 3),
@@ -854,3 +928,93 @@ export function scan(rotor, axle, axis, angles, rises = [0], onPoint = null) {
 }
 
 export { descriptors } from './landscape-descriptors.js';
+
+/* ------------------------------------------- which landscape a structure has */
+
+// The cyclic order at which an assembly stops being a symmetric interface and
+// starts being a ring something turns inside. Two is a dimer.
+export const RING_FOLD = 3;
+
+/**
+ * Split a structure into two parts, without being told which.
+ *
+ * A deposited two-component assembly is two distinct entities in many copies,
+ * which the structure model already groups -- so the guess is "the two biggest
+ * molecules", and the one with more copies is the rotor, because a ring
+ * threaded on an axle is the part with more of itself. Failing that, a
+ * homo-oligomer is split one subunit against the rest, which is a large part
+ * of the PDB and a question with an answer: how does one chain sit in the ring
+ * it belongs to.
+ *
+ * @returns {{rotor: {name: string, chains: string[]},
+ *            axle: {name: string, chains: string[]}, how: string}|null}
+ */
+export function guessSplit(structure) {
+  const molecules = (structure.entities || [])
+    .filter((entity) => entity.kind === Kind.PROTEIN || entity.kind === Kind.NUCLEIC)
+    .filter((entity) => entity.chains.length)
+    .sort((a, b) => b.atoms - a.atoms);
+
+  if (molecules.length >= 2) {
+    const [a, b] = molecules[0].chains.length >= molecules[1].chains.length
+      ? [molecules[0], molecules[1]] : [molecules[1], molecules[0]];
+    return {
+      rotor: { name: a.name, chains: a.chains },
+      axle: { name: b.name, chains: b.chains },
+      how: 'two different molecules',
+    };
+  }
+  if (molecules.length === 1 && molecules[0].chains.length >= 2) {
+    const [first, ...rest] = molecules[0].chains;
+    return {
+      rotor: { name: `${molecules[0].name} (chain ${first})`, chains: [first] },
+      axle: { name: `${molecules[0].name} (the other ${rest.length})`, chains: rest },
+      how: 'one subunit against the rest',
+    };
+  }
+  return null;
+}
+
+/**
+ * Which landscape this structure actually has, for choosing a default.
+ *
+ * The test is the one a finished scan is already held to: a *measured* axis,
+ * from a cyclic symmetry of three or more. That is what separates a ring on an
+ * axle from a structure that merely has more than one chain in it. Hemoglobin
+ * is two copies of each of two subunits -- a C2, and not a rotor. Barnase
+ * crystallises three to the asymmetric unit and is a monomeric enzyme. Both
+ * come out as unfolding, which is right.
+ *
+ * Where no ring is measured, a rotational scan is a choice of axis rather than
+ * a property of the structure -- the readout says as much in those words -- and
+ * that is not something to open a tab on by default.
+ *
+ * @returns {{kind: 'rotation'|'opening', why: string, fold: number}}
+ */
+export function rotationalCase(structure, chainMatrices = null) {
+  const split = guessSplit(structure);
+  if (!split) {
+    return { kind: 'opening', fold: 0, why: 'a single chain, so there is nothing for it to turn against' };
+  }
+  try {
+    const parts = splitComponents(structure, split.rotor.chains, split.axle.chains, chainMatrices);
+    const axis = detectAxis(parts.rotor, parts.axle);
+    const fold = Math.max(axis.rotorFold || 0, axis.axleFold || 0);
+    if (axis.measured && fold >= RING_FOLD) {
+      const shape = axis.rotorFold > 1 && axis.axleFold > 1
+        ? `C${axis.rotorFold} on C${axis.axleFold}` : `a C${fold} ring`;
+      return { kind: 'rotation', fold, why: `this is ${shape}, so it is a rotor on an axle` };
+    }
+    return {
+      kind: 'opening',
+      fold,
+      why: fold > 1
+        ? `its symmetry is only C${fold}, which is an interface rather than a ring`
+        : 'no ring symmetry here, so a rotation would be about an arbitrary axis',
+    };
+  } catch {
+    // A structure the splitter cannot make two rigid parts of is one the
+    // rotational scan could not have run on either.
+    return { kind: 'opening', fold: 0, why: 'the chains here do not make two rigid parts' };
+  }
+}

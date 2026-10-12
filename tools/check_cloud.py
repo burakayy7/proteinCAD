@@ -72,7 +72,7 @@ ENVIRONMENT = {
     "PROTEINCAD_INSTANCE_TYPE": "g4dn.xlarge",
     "PROTEINCAD_MACHINE_STARTS": "5",
     "PROTEINCAD_GLOBAL_DAILY_LAUNCHES": "20",
-    "PROTEINCAD_IDLE_MINUTES": "30",
+    "PROTEINCAD_IDLE_MINUTES": "15",
 }
 
 
@@ -108,6 +108,10 @@ class World:
     # -- driving the api --------------------------------------------------
 
     def call(self, method, path, body=None, user="user-one", function=None):
+        # Which Lambda is handling *this* request, and only this one. It used
+        # to be left set afterwards, so the worker's own S3 writes were judged
+        # against whichever function had last answered the browser.
+        was = os.environ.get("PROTEINCAD_FUNCTION")
         os.environ["PROTEINCAD_FUNCTION"] = function or ENVIRONMENT["PROTEINCAD_FUNCTION"]
         event = {
             "version": "2.0",
@@ -120,7 +124,13 @@ class World:
             "body": json.dumps(body) if body is not None else None,
             "isBase64Encoded": False,
         }
-        answer = cloud_api.handler(event, None)
+        try:
+            answer = cloud_api.handler(event, None)
+        finally:
+            if was is None:
+                os.environ.pop("PROTEINCAD_FUNCTION", None)
+            else:
+                os.environ["PROTEINCAD_FUNCTION"] = was
         answer["json"] = json.loads(answer["body"])
         return answer
 
@@ -762,7 +772,8 @@ with World() as world:
           view["known"] == sorted(m["id"] for m in cw.MODELS),
           ", ".join(view["known"]))
     check("the idle timeout is reported, because the panel promises it",
-          view["idle_minutes"] == 30)
+          view["idle_minutes"] == int(ENVIRONMENT["PROTEINCAD_IDLE_MINUTES"]),
+          str(view["idle_minutes"]))
 
 section("starting a machine has its own limits")
 with World(PROTEINCAD_MACHINE_STARTS="2") as world:
@@ -877,7 +888,7 @@ from proteincad import sqs_worker  # noqa: E402
 
 WORKER_ENV = {
     "PROTEINCAD_IMAGE": "1234.dkr.ecr.us-east-1.amazonaws.com/proteincad-model@sha256:abc",
-    "PROTEINCAD_IDLE_MINUTES": "30",
+    "PROTEINCAD_IDLE_MINUTES": "15",
     "PROTEINCAD_JOB_TIMEOUT": "3600",
     "PROTEINCAD_JOB_MEMORY": "12g",
 }
@@ -941,6 +952,9 @@ class Box(World):
             shutdown=lambda: self.powered_off.append(True),
             download=self.fetch)
         self.worker.instance = "i-000000000001"
+        # Not a Lambda: it runs on the GPU machine under its own role, which
+        # the stand-in bucket recognises by this not naming one of them.
+        os.environ["PROTEINCAD_FUNCTION"] = "worker"
         self.worker.stop_container = self.stopped_containers.append
 
     def fetch(self, key, path, progress):
@@ -1510,7 +1524,19 @@ with Box() as box:
 
 section("shutting down, which destroys the machine")
 with Box() as box:
-    box.worker.last_worked = box.clock - 40 * 60
+    # Tested at the boundary rather than from a number comfortably past it.
+    # This window is what the machine costs when nobody is using it, so that it
+    # is the *configured* window is the point, not a detail.
+    window = box.worker.idle_seconds
+    check("the worker takes its window from the configuration",
+          window == int(WORKER_ENV["PROTEINCAD_IDLE_MINUTES"]) * 60, f"{window}s")
+
+    box.worker.last_worked = box.clock - (window - 60)
+    box.worker.run(rounds=1)
+    check("a minute inside the window it stays up", box.powered_off == [],
+          str(box.powered_off))
+
+    box.worker.last_worked = box.clock - (window + 60)
     box.worker.run(rounds=1)
     check("an idle worker with an empty queue shuts itself down",
           box.powered_off == [True])
@@ -1558,6 +1584,57 @@ with Box() as box:
     check("a message arriving mid-shutdown cancels it", box.powered_off == [])
     check("and the machine says it is ready again",
           box.machine_record()["state"] == "ready")
+
+section("the container's hand-rolled arguments, against what reads them")
+# The image does not run argparse. model_runner.py builds an Arguments object by
+# hand, so every attribute build_generator reads has to be declared there -- and
+# an attribute that is merely absent does not fail, it silently takes the
+# fallback. That is how ESM3 came to be looked for in the container's main
+# interpreter instead of its own virtualenv, and the symptom was
+# "No module named 'esm'" on a machine where esm was installed.
+#
+# Checked by building the real generator from the real shim, because the bug is
+# the gap between two files and nothing inside either one is wrong.
+_worker_dir = ROOT / "deploy" / "aws" / "worker"
+sys.path.insert(0, str(_worker_dir))
+sys.path.insert(0, str(ROOT / "proteincad"))      # `import colab_worker`, as /app does
+_saved_env = dict(os.environ)
+os.environ["PROTEINCAD_ESM3_PYTHON"] = "/opt/esm3/bin/python"
+os.environ["PROTEINCAD_ESM3_HOME"] = "/models/esm3"
+try:
+    import model_runner  # noqa: E402
+
+    shim = model_runner.Arguments()
+    built = cw.build_generator(shim)
+    check("the image serves both backbone engines and stage two",
+          sorted(built.stages) == ["binder", "esm3", "fold"], str(sorted(built.stages)))
+    check("and ESM3 is run with its own interpreter, not the container's",
+          built.stages["esm3"].python == "/opt/esm3/bin/python",
+          built.stages["esm3"].python)
+    check("which is where the image actually installed it",
+          "/opt/esm3" in built.stages["esm3"].python)
+
+    # The general form: whatever build_generator reaches for on the arguments
+    # object, the shim has to carry. Derived from the source so a new setting
+    # added to one file and not the other shows up here.
+    import inspect
+    import re
+    reads = set(re.findall(r'getattr\(args, "(\w+)"', inspect.getsource(cw.build_generator)))
+    reads |= set(re.findall(r'args\.(\w+)', inspect.getsource(cw.build_generator)))
+    missing = sorted(r for r in reads if not hasattr(shim, r))
+    check("the shim declares every argument build_generator reads",
+          not missing, ", ".join(missing) or f"{len(reads)} read, all present")
+
+    # And the weights check in the same file has to agree about the engine.
+    check("an ESM3 job with no weights mounted is refused by name",
+          "ESM3" in model_runner.check_weights(
+              {"kind": "binder", "engine": "esm3", "run": {}}),
+          model_runner.check_weights({"kind": "binder", "engine": "esm3", "run": {}})[:70])
+    check("and a stage-two job is not asked about backbone weights at all",
+          model_runner.check_weights({"kind": "fold"}) == "")
+finally:
+    os.environ.clear()
+    os.environ.update(_saved_env)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

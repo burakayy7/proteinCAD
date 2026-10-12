@@ -455,7 +455,7 @@ expire.
 
 There the GPU goes further than stopped: it **does not exist**. A launch
 template rather than an instance, weights in S3 rather than on a disk, and a
-machine that terminates itself after thirty idle minutes — about a dollar a
+machine that terminates itself after fifteen idle minutes — about a dollar a
 month when nobody is designing, against seventeen for a stopped one. Since a
 start is then a real wait, it is a thing the user drives and watches: a Start
 button, a Download button per model with the megabytes counting up, and a Run
@@ -556,24 +556,144 @@ files on a CDN can read a map with nothing behind it.
 | `GET /api/map/{id}` | the map, still gzipped, cached under `data/cache/` |
 | `GET /api/map/{id}/meta` | title, recommended contour level, fitted models |
 
+## Energy landscapes
+
+The Motion tab computes two different landscapes, and the difference between
+them is the coordinate rather than the energy function. Pick one at the top of
+the panel.
+
+| | coordinate | needs | what it answers |
+|---|---|---|---|
+| **Local unfolding** | position along the chain | one protein chain | which parts of this protein come apart on their own |
+| **Rigid-body rotation** | an angle | two rigid parts | how one part sits in another as it turns |
+
+**The tab opens on whichever one your structure has.** Load a motor and it
+opens on the rotational scan with the rotor and axle already picked; load a
+protein and it opens on unfolding. It says which it chose and why, and it stops
+choosing the moment you pick one yourself.
+
+The test is the same one a finished scan is held to: a *measured* symmetry axis
+with a cyclic fold of three or more. That is what separates a ring on an axle
+from a structure that merely has several chains in it — 7CGO is C30 on C26 and
+ATP synthase is C3 on C3, while haemoglobin's two copies of two subunits are a
+C2 interface and barnase's three crystallographic copies are not a ring at all.
+Where no ring is measured a rotational scan is a choice of axis rather than a
+property of the structure, which is not something to open a tab on. The probe
+costs 61 ms on the 219-chain flagellar motor and under 10 ms on anything
+smaller.
+
+## Local unfolding landscapes
+
+Every folded protein spends some of its time partly open, and which parts open
+first is not a property you can read off the fold. The quantity is **dG_open**:
+the free energy of opening the local structure around one residue while the rest
+of the molecule stays folded. It is measurable — it is what hydrogen-deuterium
+exchange reports, as RT·ln(protection factor) — so the curve here is a
+prediction of a published number rather than a score in arbitrary units. Ferrari
+*et al.* measured exactly this for 5,778 domains at once by multiplexed HDX-MS
+([Nature 2026](https://www.nature.com/articles/s41586-026-10465-z)).
+
+Load anything with a protein chain, open **Motion**, press **Compute**. The
+viewport is recoloured by the result — red opens easily, blue only when the
+whole chain does — and dragging the plot cursor sweeps a free energy through the
+structure, so everything that opens more readily than the residue under the
+cursor goes red. Dragging from left to right melts the molecule in the order it
+actually comes apart.
+
+### Two models
+
+| | what it is | cost | what it is good for |
+|---|---|---|---|
+| **Contacts and hydrogen bonds** *(default)* | ln PF = 0.35·N<sub>c</sub> + 2.0·N<sub>h</sub>, counted at each backbone amide | 2–8 ms, any size | per-residue protection |
+| **Partial unfolding ensemble** | COREX-style: cut the chain into folding units, enumerate open/closed combinations, score each from its buried surface | 1–11 s, in a worker | which segment gives way first, and whether the domain is cooperative |
+
+The contact model's two coefficients are from the exchange literature and were
+not fitted here. The ensemble model follows Hilser & Freire (*JMB* 1996): the
+chain is cut at its secondary structure boundaries, each microstate gets a free
+energy from its apolar and polar solvent accessible surface area plus the
+conformational entropy it has gained, and each segment's opening energy comes
+out of the Boltzmann weights.
+
+### How much to believe it
+
+Measured on ubiquitin, where the answer is known independently from decades of
+hydrogen exchange:
+
+| | predicted | known |
+|---|---|---|
+| least protected | C-terminal tail 73–76, then loops 51–55 and 18–22 | the C-terminal tail, then those loops |
+| most protected | the 23–34 helix, strands 1–9 and 64–72 | the long helix and the β-sheet core |
+| dG_open range | 0.6 to 9.7 kcal/mol | HDX values run from under 1 to about 10 |
+
+Both models get the ordering right, and `tools/check.mjs` asserts it so a change
+that breaks it fails the suite rather than quietly producing a plausible curve.
+
+The ensemble model's **absolute global stability is its weak number**, and the
+panel says so. `tools/calibrate_opening.mjs` fits its one free coefficient
+against ubiquitin alone and then tests the result on nine proteins that did not
+inform the fit; the deviation is about 9 kcal/mol RMS, and several come out
+negative. That is not a bug so much as what a surface-area model is: a protein's
+stability is a few kcal/mol left over after two terms of ninety cancel, so a ten
+percent error in either swamps it. Within one protein those two large terms
+cancel the same way for every segment, which is why the ordering survives and
+the absolute number does not. **Read the ordering.**
+
+Three further honesties, all surfaced in the panel rather than buried here:
+
+- **dG_open saturates at the global stability.** A segment cannot be more
+  protected than the whole molecule is stable, because unfolding the whole
+  molecule is always an available route. Most of a cooperative domain therefore
+  sits on one plateau — which is what a measured HDX profile of a cooperative
+  domain looks like.
+- **The ensemble is truncated**, not fully enumerated: states with up to three
+  open units plus the globally unfolded one. The share of the Boltzmann weight
+  in the outermost shell is measured and reported, and the panel warns above 5%.
+- **Prolines have no amide hydrogen**, so they have no dG_open. They are a gap
+  in the curve, not a zero.
+
+### Running it
+
+Both models run **in the browser**, like the geometric rotational scan and for
+the same reason: the coordinates are already in memory, and a round trip to a
+server to be re-parsed would cost more than the arithmetic. Nothing is uploaded
+and no account is needed. The ensemble model runs in a worker so the viewport
+stays live.
+
+`detail` repeats the whole calculation with the unit boundaries shifted and
+averages, which gives a residue an answer of its own rather than its segment's.
+Each pass costs as much as the first.
+
 ## Rotational landscapes
 
-A two-component assembly that shares a symmetry axis — a Cn ring threaded on a
-Dn or Cn axle, the shape Courbet *et al.* designed in [Science
-2022](https://www.science.org/doi/10.1126/science.abm1183) — has one degree of
-freedom worth asking about: the angle. The **Motion** tab turns the rotor about
-the shared axis in fixed steps and measures the interface at each one. What
-comes out is a curve, drawn in a strip under the viewport.
+Take any structure with two parts, turn one against the other through a whole
+revolution, and measure the interface at every step. What comes out is a curve,
+drawn in a strip under the viewport.
+
+**What this is, and is not.** It is a *rigid-body interface landscape*: one
+rotational degree of freedom between two rigid parts, optionally two with
+`rise`. It is not a conformational or folding energy landscape — nothing here
+samples backbone conformations, and a lone protein has no landscape of this kind
+at all, because there is nothing to turn against anything. The panel says so
+rather than scanning something meaningless.
+
+The shape it was built for is a Cn ring threaded on a Dn or Cn axle — the
+assemblies Courbet *et al.* designed in [Science
+2022](https://www.science.org/doi/10.1126/science.abm1183) — where the axis is
+forced by symmetry and the curve has a predicted period. It works on any
+multi-chain entry; what changes is how much of the answer is measured and how
+much is chosen.
 
 The curve is the point. A flat one means the rotor diffuses freely. Wells mean
 it has preferred orientations and has to climb out of them. Wells whose two
 sides differ in height mean it is easier to leave one way than the other, which
 is what a ratchet is.
 
-1. **Say which part is which.** `Guess from molecules` takes the two largest
-   molecules in the active structure and makes the one with more copies the
-   rotor — usually right for a deposited assembly, and one button instead of
-   forty alt-clicks. Otherwise select chains and press `From selection`.
+1. **Say which part is which.** `Guess from molecules` splits the active
+   structure two ways, depending on what is in it: two different molecules where
+   there are two (haemoglobin → αα against ββ), and otherwise one subunit
+   against the rest of its own ring (a homo-tetramer → chain A against B, C, D).
+   That second case is most of the PDB and the entity split cannot express it.
+   Otherwise select chains and press `From selection`.
 2. **Scan.** 5° is the default (72 points); two components of a few thousand
    atoms take well under a minute. The curve draws itself as the angles arrive.
 3. **Drag it.** The plot cursor and the assembly are the same control: dragging
@@ -583,7 +703,28 @@ is what a ratchet is.
    pose the scan was computed from, so returning to zero returns the exact
    coordinates.
 
-### The axis is measured, not assumed
+### Which axis, and how much to believe it
+
+The **axis** control decides what is actually scanned, and it is the setting
+that matters most:
+
+| | |
+|---|---|
+| `Measured` | read off whatever symmetry the two parts have. The default, and the only one that lets symmetry predict a period |
+| `Between centres` | the line through both centroids — the turn that keeps an arbitrary pair in contact. What `Measured` falls back to when there is no symmetry |
+| `Rotor's long axis`, `X`, `Y`, `Z` | explicit, for when none of the above is the question |
+
+The readout names the axis every scan used and whether it was **measured or
+chosen**, and when it was chosen the panel says outright that the curve is a
+real measurement of a real degree of freedom but that the degree of freedom was
+picked rather than found — and that symmetry therefore forces no period, so
+there is nothing to check the curve against.
+
+That distinction is the whole reason the control exists. Turning a complex about
+an arbitrary axis swings it off its own interface within a few degrees, and the
+resulting curve is a steric wall that looks exactly like a landscape.
+
+### Where symmetry exists, the axis is measured, not assumed
 
 Symmetric assemblies are usually deposited with their axis on z, but a scan
 about the wrong axis is a curve that means nothing while looking perfectly
@@ -655,19 +796,38 @@ second, which is faster than the server computes it — 33× faster than the
 Python, before the upload and the poll loop. That is what makes the tool work on
 a static deployment, where there is no Python at all.
 
-`rosetta` is **not implemented**. It is the shape a real energy function plugs
-into — `available()`, `prepare()`, `score()` — and there is nothing behind it,
-so the panel lists it as unavailable and says why. It is kept listed because an
-interface with one implementation is one nobody has checked is general enough,
-and because a menu showing "interface ddG — unavailable" is a truer account of
-what this build can do than one that quietly offers only shape.
+`rosetta` is **interface ddG from PyRosetta**, over ref2015, via Rosetta's own
+`InterfaceAnalyzerMover`. That is the backend that answers in physical units:
+depths comparable between designs and against a published figure, which the
+packing score cannot give you. It runs on the Python server.
 
-So what this tool measures today is **packing, not energy**. It finds the
-orientations that fit and the barriers between them, which is most of what sets
-the shape of a landscape for these interfaces; it cannot tell you a well is four
-kcal/mol deep. [`docs/rosetta-backend.md`](docs/rosetta-backend.md) is what
-implementing a real one involves, including the repacking decision that is the
-difference between a scan that takes a minute and one that takes a day.
+```bash
+pip install 'proteincad[rosetta]'
+python3 -m proteincad.landscape setup-rosetta
+```
+
+Two steps because PyRosetta is not on PyPI — pip fetches a 4 kB shim that
+downloads the real 1.5 GB wheel from Rosetta's mirrors. No account and no
+credentials. The licence is free for academic and non-profit use and is
+**non-commercial**, which `setup-rosetta` prints before it downloads anything.
+
+The pose is built once with a single fold-tree jump carrying the rotor, and each
+angle spins a clean clone about the measured axis — a clone rather than the
+previous pose, because 72 accumulated spins drift and the symmetry check exists
+to catch exactly that. The unbound state is Rosetta's own convention and is
+chosen once per scan, never per angle: `ROSETTA_PACK_SEPARATED` defaults to off,
+which is fast and largely steric, and on is the number comparable with a
+published ddG at 10–60 s per angle.
+
+Two things this does not change. A scan still cannot run server-side on a
+**static deployment** — the hosted site has no Python, so the Motion tab there
+offers the in-browser geometric scan only, and the panel now says so rather than
+quietly showing a one-entry menu. And a Rosetta curve **will not reproduce a
+published landscape exactly**: ref2015 with a different repack scheme gives a
+different curve with the same shape, so the things to check against remain the
+symmetry-forced period and the rank of the deposited pose, not the depths.
+[`docs/rosetta-backend.md`](docs/rosetta-backend.md) has the reasoning and the
+cost table.
 
 So the scan exists twice, in `web/src/core/landscape.js` and in
 `proteincad/landscape.py`. Two implementations of one piece of arithmetic drift,
@@ -709,8 +869,15 @@ still running, which is why a partial curve appears rather than a spinner.
 **`rise ±`** adds translation along the axis and makes the output a 2D grid: an
 assembly can be free to turn only if it is also at the right height, and a scan
 that holds the height fixed misses that. Each step multiplies the work by one
-more whole turn, so it starts at zero. The plot shows the best height at each
-angle, and each minimum reports the height it was found at.
+more whole turn, so it starts at zero.
+
+The surface is drawn, not just summarised. A strip under the curve shows every
+height at every angle — one row per height, bright where the packing is good —
+with the best-height track marked over it, which is the line the curve above
+plots. That is the view that answers the question the curve cannot: whether the
+rotor is free to turn at any height or only at one, which for a ring on an axle
+is the difference between a bearing and a latch. It runs in the browser like the
+rest of the geometric scan.
 
 ## The Python side
 
@@ -811,21 +978,28 @@ a real one in front.
 ```
 python3 tools/preview_hosted.py # not a test: the hosted app on localhost, with
                                 #   stand-in AWS. Ctrl-C tidies up after itself
-node tools/check.mjs            # 168 checks: core model, parsers, selection,
-                                #   specs, CCP4 maps, EMDB ids, and the
-                                #   in-browser landscape against the same
+node tools/check.mjs            # 242 checks: core model, parsers, selection,
+                                #   specs, CCP4 maps, EMDB ids, surface area,
+                                #   the unfolding landscape against ubiquitin's
+                                #   known exchange pattern, and the in-browser
+                                #   rotational landscape against the same
                                 #   fixture curve the Python is held to
-python3 tools/check_server.py   # 547 checks: reader, analysis, API, design jobs,
+python3 tools/check_server.py   # 566 checks: reader, analysis, API, design jobs,
                                 #   the option catalogue, the EC2 lifecycle, the
                                 #   EMDB cache, and rotational landscapes against
                                 #   assemblies whose symmetry fixes the answer
                                 #   in advance
-python3 tools/check_cloud.py    # 309 checks: the Lambda API, quotas, ownership,
+python3 tools/check_cloud.py    # 317 checks: the Lambda API, quotas, ownership,
                                 #   the launch lock, zone fallback, on-demand
                                 #   weights and the queue worker — against
                                 #   stand-in AWS
-python3 tools/check_stack.py    # 125 checks: the rendered CloudFormation, once
+python3 tools/check_stack.py    # 138 checks: the rendered CloudFormation, once
                                 #   `cdk synth` has made one. Skips if it has not
+
+node tools/calibrate_opening.mjs # not a test: fits the unfolding model's one
+                                #   free coefficient on ubiquitin and prints
+                                #   what it then predicts for nine proteins it
+                                #   was not fitted to, with the error
 ```
 
 No AWS account and no boto3 is needed for any of them. The stand-ins live in
@@ -892,6 +1066,18 @@ the Design tab needs the server, and says so.
   longer than one character are renumbered and remapped on the way out.
 - Surfaces are Gaussian, not solvent-excluded, and coarsen automatically on
   large structures.
+- The unfolding landscape's absolute free energies are worth less than its
+  ordering, and its global stability is worth least of all — about 9 kcal/mol
+  RMS against proteins it was not calibrated on. Both models also assume the
+  structure as deposited is the folded state and that nothing is holding it
+  together but itself: disulfides, bound ligands, metals and membrane
+  insertion are all invisible to them, so a disulfide-stapled loop or a
+  Zn-clamped finger will read as floppier than it is.
+- The ensemble model's folding units are cut at secondary structure boundaries
+  and capped in number, so on a chain of more than a few hundred residues each
+  unit is large and the per-residue resolution is correspondingly coarse. Its
+  global-unfolding reference also stops meaning much on a multi-domain chain,
+  which does not unfold as one thing.
 - The folding check predicts the binder on its own and superposes it onto the
   backbone. It reports self-consistency, not an interface score, so it tells you
   whether the sequence folds — not whether it binds.

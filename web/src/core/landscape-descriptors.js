@@ -220,3 +220,64 @@ function round(value, digits) {
   const scale = 10 ** digits;
   return Math.round(value * scale) / scale;
 }
+
+/**
+ * The (angle, rise) grid a two-dimensional scan produces, reduced for drawing.
+ *
+ * A scan with `rise ±` set scores a surface, not a curve -- every angle at
+ * several heights -- and the curve above the plot shows only the best height at
+ * each angle. That is the right summary and it throws away the finding that
+ * matters most for a rotor: an assembly can be free to turn *only* at one
+ * height, and a curve that takes the minimum per angle cannot show you that.
+ *
+ * Pure, and here rather than in the plot, so it is testable in node like the
+ * rest of `core/`. Returns null for a one-dimensional scan, which is the signal
+ * to draw nothing rather than a strip one cell tall.
+ *
+ *   rises        every distinct height, ascending
+ *   angles       every distinct angle, ascending
+ *   cell(a, r)   the score at that pair, or null where nothing was scored yet
+ *   best         the rise with the lowest score at each angle -- the track the
+ *                curve above is actually plotting
+ *   low, high    the score range over the whole grid, for the colour scale
+ */
+export function riseGrid(points) {
+  const rises = [...new Set((points || []).map((p) => Number(p.rise) || 0))].sort((a, b) => a - b);
+  if (rises.length < 2) return null;
+  const angles = [...new Set(points.map((p) => Number(p.angle) || 0))].sort((a, b) => a - b);
+
+  const at = new Map();
+  let low = Infinity;
+  let high = -Infinity;
+  for (const point of points) {
+    const score = point.score;
+    if (score === null || !Number.isFinite(score)) continue;
+    at.set(`${Number(point.angle) || 0}|${Number(point.rise) || 0}`, score);
+    if (score < low) low = score;
+    if (score > high) high = score;
+  }
+  if (!at.size) return null;
+
+  const best = new Map();
+  for (const angle of angles) {
+    let pick = null;
+    for (const rise of rises) {
+      const score = at.get(`${angle}|${rise}`);
+      if (score === undefined) continue;
+      if (pick === null || score < pick.score) pick = { rise, score };
+    }
+    if (pick) best.set(angle, pick);
+  }
+
+  return {
+    rises,
+    angles,
+    low,
+    high: high - low < 1e-9 ? low + 1 : high,
+    cell: (angle, rise) => {
+      const score = at.get(`${angle}|${rise}`);
+      return score === undefined ? null : score;
+    },
+    best,
+  };
+}

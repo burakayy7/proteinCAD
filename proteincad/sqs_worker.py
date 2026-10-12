@@ -68,7 +68,7 @@ there is nothing.
     PROTEINCAD_WEIGHTS         where models land        (/mnt/fast/weights)
     PROTEINCAD_JOB_TIMEOUT     seconds per job                        (3600)
     PROTEINCAD_JOB_MEMORY      container memory limit                 (12g)
-    PROTEINCAD_IDLE_MINUTES    idle before shutting down; 0 never       (30)
+    PROTEINCAD_IDLE_MINUTES    idle before shutting down; 0 never       (15)
 """
 
 from __future__ import annotations
@@ -213,7 +213,7 @@ class Worker:
         self.weights = Path(setting("WEIGHTS", "/mnt/fast/weights"))
         self.timeout = number("JOB_TIMEOUT", 3600)
         self.memory = setting("JOB_MEMORY", "12g")
-        self.idle_seconds = number("IDLE_MINUTES", 30) * 60
+        self.idle_seconds = number("IDLE_MINUTES", 15) * 60
 
         # Injected so the checks can drive a whole job -- and a whole machine
         # lifetime -- without Docker, an instance, an hour to wait in, or the

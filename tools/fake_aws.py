@@ -17,6 +17,7 @@ would stop being a check on what the code writes.
 
 from __future__ import annotations
 
+import os
 import re
 
 from proteincad import cloud_api
@@ -209,15 +210,52 @@ class FakeDynamo:
         return {"Items": [dict(item) for item in found[:Limit]]}
 
 
+# What each Lambda may do to the bucket, mirroring the IAM in
+# deploy/aws/cdk/proteincad_stack.py. Enforced below, and held against the
+# rendered policy by tools/check_stack.py, so the two cannot drift.
+#
+# Worth enforcing because the stand-ins otherwise have no permissions at all:
+# every route works here no matter what its role is allowed, and an IAM gap is
+# invisible until somebody presses the button in production. The submit
+# function writing a spec it could not read back was exactly that -- the fold
+# route is covered by a check that passed throughout.
+LAMBDA_S3 = {
+    "submit": {"get": ("specs/", "results/"), "put": ("specs/",)},
+    "api": {"get": ("results/",), "put": ()},
+}
+
+
+class Denied(Exception):
+    """What S3 says when the caller's role does not allow the action."""
+
+    def __init__(self, action, key, function):
+        super().__init__(
+            f"AccessDenied: the {function} function is not authorized to perform "
+            f"{action} on {key} -- see LAMBDA_S3 in tools/fake_aws.py and the "
+            f"grants in deploy/aws/cdk/proteincad_stack.py")
+        self.response = {"Error": {"Code": "AccessDenied"}}
+
+
 class FakeS3:
     def __init__(self):
         self.objects: dict = {}
         self.signed: list = []
 
+    def _allowed(self, action, key):
+        """Refuse what the running function's role would refuse."""
+        rules = LAMBDA_S3.get(os.environ.get("PROTEINCAD_FUNCTION", ""))
+        if rules is None:                       # the worker, or a direct test
+            return
+        if not key.startswith(tuple(rules[action]) or ("\0",)):
+            raise Denied(f"s3:{action.title()}Object", key,
+                         os.environ.get("PROTEINCAD_FUNCTION"))
+
     def put_object(self, Bucket, Key, Body, **_):
+        self._allowed("put", Key)
         self.objects[(Bucket, Key)] = Body if isinstance(Body, bytes) else str(Body).encode()
 
     def get_object(self, Bucket, Key, **_):
+        self._allowed("get", Key)
         if (Bucket, Key) not in self.objects:
             raise Boom(f"NoSuchKey: {Key}")
         return {"Body": self.objects[(Bucket, Key)]}

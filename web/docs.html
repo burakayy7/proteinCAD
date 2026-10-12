@@ -145,6 +145,10 @@ footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px;
   <a href="#measure">Measuring</a>
   <a href="#transform">Moving parts around</a>
   <a href="#export">Saving your work</a>
+  <a href="#unfolding">Which parts come apart</a>
+  <a href="#unfold-run" class="sub">Running it</a>
+  <a href="#unfold-models" class="sub">The two models</a>
+  <a href="#unfold-trust" class="sub">How much to believe it</a>
   <a href="#motion">Turning an assembly</a>
   <a href="#parts" class="sub">1. Rotor and axle</a>
   <a href="#scan" class="sub">2. Scan</a>
@@ -498,12 +502,106 @@ cannot hold one. And it does not undo a turn made in the Motion tab: a rotor
 left at 140° is written at 140°. Press <b>Reset</b> on the landscape first if
 you want the pose as loaded.</p>
 
+<h2 id="unfolding">Which parts come apart</h2>
+
+<p>A folded protein is not a rigid object. It spends some of its time partly
+open, and which parts open first is not something you can see by looking at the
+fold. The <b>Motion</b> tab computes it for any protein, as a free energy per
+residue called <b>dG_open</b>: the cost of the structure around that residue
+coming apart while the rest of the molecule stays folded. Low means that piece
+breathes on its own. High means it only moves when the whole protein
+unfolds.</p>
+
+<p>This is a real, measurable quantity — it is what hydrogen-deuterium exchange
+experiments report — so the numbers are in kcal/mol and can be compared with
+published measurements, rather than being a score in arbitrary units.</p>
+
+<h3 id="unfold-run">Running it</h3>
+
+<p>Load anything with a protein chain, open <b>Motion</b>, and press
+<b>Compute</b>. The tab picks this landscape by itself for an ordinary protein
+&mdash; it switches to the rotational scan only for an assembly that really is
+a ring on an axle, and tells you which it chose and why. Choosing one from the
+menu yourself stops it changing. That is the whole procedure; the default model takes a few
+milliseconds even on a very large chain, and it runs in your browser with
+nothing uploaded.</p>
+
+<p>Two things happen. A curve appears in the strip under the viewport, running
+along the sequence, and the structure itself is recoloured by it:
+<b style="color:#d43d3d">red</b> for the parts that open easily,
+<b style="color:#2f6fd0">blue</b> for the parts that only open when the whole
+chain does. Grey means no measurement — a proline has no backbone amide
+hydrogen, so it has nothing to exchange.</p>
+
+<p>Then drag the cursor along the curve. A dashed line follows it at the height
+of the residue you are on, and everything that opens more easily than that goes
+red in the viewport. Dragging from left to right melts the molecule in the order
+it actually comes apart. The <b>&#10216;&#10216;</b> and <b>&#10217;&#10217;</b>
+buttons jump between segment boundaries.</p>
+
+<p>By default the longest protein chain is used. <b>From selection</b> picks a
+different one — alt-click a chain first. The rest of the structure is still
+there as far as the calculation is concerned: a chain packed against its
+neighbours is protected by them, which is part of the measurement rather than
+something to remove.</p>
+
+<h3 id="unfold-models">The two models</h3>
+
+<table>
+  <tr><th>Model</th><th>Speed</th><th>Use it for</th></tr>
+  <tr><td><b>Contacts and hydrogen bonds</b> (default)</td><td>milliseconds</td>
+      <td>How protected each residue is. Counts the packing and the hydrogen
+      bonding at every backbone amide. Works on anything, at any size.</td></tr>
+  <tr><td><b>Partial unfolding ensemble</b></td><td>a second to ten</td>
+      <td>Which segment gives way <i>first</i>, and whether the protein comes
+      apart all at once or in stages. Cuts the chain into pieces at its
+      secondary structure boundaries and works out the free energy of every
+      combination of open and closed.</td></tr>
+</table>
+
+<p>Only the ensemble model can tell you about cooperativity, because only it
+knows about whole segments opening together. It is the slower one, so it runs in
+the background with the viewport still live. <b>detail</b> repeats it with the
+segment boundaries shifted and averages, which gives each residue an answer of
+its own instead of its segment's; each pass costs as much as the first.</p>
+
+<h3 id="unfold-trust">How much to believe it</h3>
+
+<p>The honest summary: <b>trust the ordering well before the absolute
+numbers.</b></p>
+
+<p>On ubiquitin, where the answer has been known for decades, both models put
+the C-terminal tail as the least protected part of the molecule and the long
+helix and the central sheet as the most, and the predicted energies land in the
+0.6&ndash;9.7 kcal/mol band that real measurements occupy. That ordering is
+checked by the test suite so it cannot quietly break.</p>
+
+<p>The ensemble model also reports a <b>global dG</b> for unfolding the whole
+chain, and that one is weak: tested against nine proteins it was not calibrated
+on, it is out by about 9 kcal/mol, and sometimes comes out negative. The reason
+is structural rather than fixable here — a protein's stability is a few kcal/mol
+left over after two much larger terms cancel, so a small error in either swamps
+the answer. Within one protein those large terms cancel the same way for every
+segment, which is why the ordering survives.</p>
+
+<p>Some things neither model knows about: disulfide bonds, bound metals and
+ligands, and membrane insertion. A loop stapled by a disulfide or clamped by a
+zinc will read as floppier than it really is. Both also assume the structure you
+loaded is the folded state.</p>
+
+<p>Finally, dG_open cannot exceed the stability of the whole chain, because
+unfolding the whole chain is always an available route. That is why most of a
+cooperative protein sits on one flat plateau in the curve — which is also what a
+measured profile of a cooperative protein looks like.</p>
+
 <h2 id="motion">Turning an assembly</h2>
 
 <p>Some assemblies are two parts on one axis: a ring threaded on an axle, a
 rotor inside a stator. The question worth asking about one of those is what the
 interface does as one part turns against the other. The <b>Motion</b> tab
-answers it. It rotates one component about the shared symmetry axis in fixed
+answers it, under <b>Landscape &rarr; Rigid-body rotation</b> &mdash; which it
+selects for you when the structure you load is one of these, with the rotor and
+the axle already picked. It rotates one component about the shared symmetry axis in fixed
 steps, scores how the two parts pack at each angle, and draws the result as a
 curve in a strip under the viewport.</p>
 
@@ -809,7 +907,7 @@ because it explains a wait you'll otherwise find puzzling.</p>
 point: a GPU costs about fifty cents an hour whether or not it's computing, and
 one sitting idle overnight for nobody is the most expensive thing a project like
 this can do. So the machine is <em>created</em> when somebody wants it and
-destroyed thirty minutes after the last job.</p>
+destroyed fifteen minutes after the last job.</p>
 
 <p>Which means the first design of a session has real steps to get through, and
 the <b>GPU machine</b> section shows them happening rather than hiding them:</p>
@@ -846,7 +944,7 @@ get the waiting out of the way while you're still setting a design up.</p>
   somebody else's run, and nothing in the account has the permission to do it.
   <b>Retire</b> asks instead: the machine finishes anything running or queued,
   then shuts itself down, and the next design starts a fresh one. Press it twice,
-  because everyone shares the machine. It also goes on its own after thirty idle
+  because everyone shares the machine. It also goes on its own after fifteen idle
   minutes.</li>
   <li><b>Starting it again is a fresh download.</b> Nothing survives, because
   nothing exists. That's the trade for it costing about a dollar a month rather

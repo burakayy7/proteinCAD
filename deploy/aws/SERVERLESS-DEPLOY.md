@@ -43,7 +43,7 @@ docker run --network=none --read-only --cap-drop=ALL
   ▼
 results → private S3 → presigned link, five minutes → browser
   │
-30 idle minutes ──► `shutdown -h now` ──► terminate ──► nothing exists again
+15 idle minutes ──► `shutdown -h now` ──► terminate ──► nothing exists again
 ```
 
 **Nothing in the account may stop or terminate an instance.** The machine ends
@@ -730,7 +730,7 @@ nvidia-smi                                  # the card
 
 Remember it is a machine that does not exist most of the time: there is nothing
 to get a shell on unless somebody has started one, and it will shut itself down
-under you after thirty idle minutes. Your session going dead is that working.
+under you after fifteen idle minutes. Your session going dead is that working.
 
 Useful things to have to hand:
 

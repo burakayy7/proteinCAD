@@ -4081,7 +4081,14 @@ def build_generator(args) -> Generator:
             # Making them share an environment makes one engine's install a
             # chance to break the other; defaulting to the same interpreter
             # keeps the simple case simple, where they do happen to coexist.
-            python=getattr(args, "esm3_python", None) or args.python,
+            # The environment is consulted before falling back to the main
+            # interpreter, because the callers are not all argparse: the
+            # container builds an Arguments object by hand, and an attribute
+            # missing there used to mean ESM3 was looked for in the wrong
+            # environment rather than anything saying so.
+            python=(getattr(args, "esm3_python", None)
+                    or os.environ.get("PROTEINCAD_ESM3_PYTHON", "")
+                    or args.python),
             model=getattr(args, "esm3_model", None) or ESM3_MODEL,
         )
     # Stage two serves whichever engine drew the backbone, so it is here as soon

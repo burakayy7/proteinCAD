@@ -544,6 +544,19 @@ function linkPolymer(s) {
     if (a.chainIndex !== b.chainIndex || a.kind !== b.kind) continue;
     if (a.kind === Kind.PROTEIN && a.c >= 0 && b.n >= 0) {
       a.linkNext = dist2(s, a.c, b.n) < 2.6 * 2.6;
+    } else if (a.kind === Kind.PROTEIN && a.ca >= 0 && b.ca >= 0) {
+      // A backbone trace: CA and nothing else, which is how plenty of
+      // cryo-EM and hybrid models are deposited (3EZK, for one). The peptide
+      // bond cannot be measured because there is no C and no N, so the
+      // consecutive CA distance stands in for it -- 3.8 A trans, 2.9 A cis,
+      // and anything past this is a chain break rather than a bond.
+      //
+      // Without it every residue in such a file is its own segment: the
+      // cartoon has no run of two to sweep along and draws nothing, DSSP
+      // assigns nothing, and the structure loads to an empty screen with no
+      // error anywhere. The nucleic branch below has had this fallback all
+      // along; protein simply never got one.
+      a.linkNext = dist2(s, a.ca, b.ca) < 4.5 * 4.5;
     } else if (a.kind === Kind.NUCLEIC && a.o3 >= 0 && b.p >= 0) {
       a.linkNext = dist2(s, a.o3, b.p) < 2.6 * 2.6;
     } else if (a.kind === Kind.NUCLEIC && a.c3 >= 0 && b.c3 >= 0) {

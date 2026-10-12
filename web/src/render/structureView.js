@@ -112,6 +112,11 @@ export class StructureView {
     this.quality = 'auto';
     this.visible = true;
     this.selection = null;
+    // dG_open per residue index, when an unfolding landscape has been computed
+    // for this structure, plus the height the plot cursor is sitting at. Both
+    // only ever feed the 'opening' colour scheme.
+    this.openingValues = null;
+    this.openingThreshold = null;
 
     this.material = createMaterial({ vertexColors: true });
     this.instanceMaterial = createMaterial({ vertexColors: false });
@@ -127,6 +132,8 @@ export class StructureView {
       structureIndex: this.index,
       uniformColor: this.uniformColor,
       chainOverrides: this.chainColorOverrides,
+      openingValues: this.openingValues,
+      openingThreshold: this.openingThreshold,
     });
   }
 
@@ -154,6 +161,13 @@ export class StructureView {
     this.colorScheme = id;
     if (uniformColor !== undefined) this.uniformColor = uniformColor;
     this.refreshColors();
+  }
+
+  /** Hand the view a landscape to colour by, or null to forget it. */
+  setOpening(values, threshold = null) {
+    this.openingValues = values;
+    this.openingThreshold = threshold;
+    if (this.colorScheme === 'opening') this.refreshColors();
   }
 
   setChainColor(chainIndex, hex) {

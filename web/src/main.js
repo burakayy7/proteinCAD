@@ -43,6 +43,17 @@ const colorSelect = options($('#color-scheme'), COLOR_SCHEMES, app.settings.colo
 colorSelect.addEventListener('change', (event) => {
   app.updateSettings({ colorScheme: event.target.value });
 });
+// The app changes the scheme itself when an unfolding landscape finishes -- the
+// point of computing one is to see it -- so the menu has to follow rather than
+// keep claiming the scene is coloured by chain.
+app.on('settings', () => {
+  if (colorSelect.value !== app.settings.colorScheme) {
+    colorSelect.value = app.settings.colorScheme;
+  }
+  if (representationSelect.value !== app.settings.representation) {
+    representationSelect.value = app.settings.representation;
+  }
+});
 
 $('#btn-open').addEventListener('click', () => $('#file-input').click());
 $('#file-input').addEventListener('change', async (event) => {

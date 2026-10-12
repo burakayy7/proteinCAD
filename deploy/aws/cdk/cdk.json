@@ -18,7 +18,7 @@
     "proteincad:dailyJobs": 20,
     "proteincad:concurrentJobs": 2,
     "proteincad:globalDailyJobs": 100,
-    "proteincad:idleMinutes": 30,
+    "proteincad:idleMinutes": 15,
     "proteincad:jobTimeout": 3600,
     "proteincad:budgetUsd": 120,
     "proteincad:budgetEmail": "",

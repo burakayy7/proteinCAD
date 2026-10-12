@@ -10,6 +10,7 @@
     -1.1696992580872186e-15
   ],
   "source": "both components",
+  "measured": true,
   "rotor_fold": 4,
   "axle_fold": 8,
   "agreement": 0.001,

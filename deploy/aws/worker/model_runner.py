@@ -68,6 +68,11 @@ class Arguments:
     python = sys.executable
     esmfold_model = os.environ.get("PROTEINCAD_ESMFOLD_MODEL", colab_worker.ESMFOLD_MODEL)
     esm3_model = os.environ.get("PROTEINCAD_ESM3_MODEL", colab_worker.ESM3_MODEL)
+    # ESM3 lives in its own virtualenv, so this is not sys.executable and
+    # leaving it out is not harmless: build_generator falls back to the main
+    # interpreter, which has never heard of `esm`, and every ESM3 job fails
+    # with ModuleNotFoundError as though nothing were installed at all.
+    esm3_python = os.environ.get("PROTEINCAD_ESM3_PYTHON", "")
     rfdiffusion = colab_worker.DEFAULT_RFDIFFUSION
     proteinmpnn = colab_worker.DEFAULT_PROTEINMPNN
     extra: list = []
