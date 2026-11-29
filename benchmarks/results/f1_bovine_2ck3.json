@@ -1,0 +1,177 @@
+{
+  "benchmark": {
+    "id": "f1_bovine_2ck3",
+    "class": "positive",
+    "pdb_id": "2CK3",
+    "provenance": "https://www.rcsb.org/structure/2CK3",
+    "control_rule": null,
+    "fold_source": "annotated",
+    "rotor_fold": 3,
+    "axle_fold": 1,
+    "expected_period": 120.0,
+    "period_counts": true,
+    "period_matches": false,
+    "expected_period_power": 0.0159,
+    "rotor_spread_deg": 8.266,
+    "deposited_rank": 1,
+    "deposited_of": 72,
+    "deposited_is_minimum": true,
+    "barrier_mean": 1019.8731,
+    "clash_free_fraction": 0.0139,
+    "range": 4483.0352,
+    "fit": null,
+    "seconds": 0.0,
+    "scanned_now": 0,
+    "slow": false
+  },
+  "scan": {
+    "step": 5.0,
+    "angles": 72,
+    "rises": [
+      0.0
+    ],
+    "backend": "geometric",
+    "rotor_chains": [
+      "A",
+      "B",
+      "C",
+      "D",
+      "E",
+      "F"
+    ],
+    "rotor_atoms": 21818,
+    "axle_chains": [
+      "G"
+    ],
+    "axle_atoms": 1397
+  },
+  "axis": {
+    "direction": [
+      -0.997502572031802,
+      -0.03313251453728151,
+      0.062376720580490055
+    ],
+    "point": [
+      103.15105206710065,
+      31.572428911907465,
+      60.38806178384846
+    ],
+    "source": "the rotor",
+    "measured": true,
+    "rotor_fold": 3,
+    "axle_fold": 1,
+    "agreement": null,
+    "spread": 8.266
+  },
+  "descriptors": {
+    "complete": true,
+    "samples": 72,
+    "step": 5.0,
+    "minima": [
+      {
+        "angle": 0.0,
+        "score": -44.8176,
+        "bsa": 4481.8,
+        "clashes": 0,
+        "rise": 0.0,
+        "forward_barrier": 2783.3144,
+        "reverse_barrier": 4483.0352,
+        "prominence": 2783.3144,
+        "deep": true
+      },
+      {
+        "angle": 90.0,
+        "score": 2693.1679,
+        "bsa": 5010.3,
+        "clashes": 667,
+        "rise": 0.0,
+        "forward_barrier": 287.3739,
+        "reverse_barrier": 45.3289,
+        "prominence": 45.3289,
+        "deep": false
+      },
+      {
+        "angle": 115.0,
+        "score": 2511.1124,
+        "bsa": 5471.2,
+        "clashes": 713,
+        "rise": 0.0,
+        "forward_barrier": 1887.2641,
+        "reverse_barrier": 469.4294,
+        "prominence": 469.4294,
+        "deep": true
+      },
+      {
+        "angle": 160.0,
+        "score": 3729.5859,
+        "bsa": 5673.8,
+        "clashes": 939,
+        "rise": 0.0,
+        "forward_barrier": 185.6081,
+        "reverse_barrier": 668.7906,
+        "prominence": 185.6081,
+        "deep": false
+      },
+      {
+        "angle": 180.0,
+        "score": 3888.9465,
+        "bsa": 5524.6,
+        "clashes": 944,
+        "rise": 0.0,
+        "forward_barrier": 481.7505,
+        "reverse_barrier": 26.2475,
+        "prominence": 26.2475,
+        "deep": false
+      },
+      {
+        "angle": 230.0,
+        "score": 3052.7364,
+        "bsa": 5388.3,
+        "clashes": 860,
+        "rise": 0.0,
+        "forward_barrier": 715.225,
+        "reverse_barrier": 1317.9606,
+        "prominence": 715.225,
+        "deep": true
+      },
+      {
+        "angle": 255.0,
+        "score": 3639.6417,
+        "bsa": 5168.6,
+        "clashes": 956,
+        "rise": 0.0,
+        "forward_barrier": 798.5759,
+        "reverse_barrier": 128.3197,
+        "prominence": 128.3197,
+        "deep": false
+      }
+    ],
+    "deposited": {
+      "score": -44.8176,
+      "rank": 1,
+      "of": 72,
+      "is_minimum": true
+    },
+    "clash_free_fraction": 0.0139,
+    "deep_count": 3,
+    "lesser_count": 4,
+    "prominence_threshold": 448.3035,
+    "range": 4483.0352,
+    "best": 0.0,
+    "period_order": 1,
+    "period": 360.0,
+    "dominant_order": 1,
+    "dominant_power": 0.8745,
+    "period_power": 1.0,
+    "expected_period": 120.0,
+    "expected_period_power": 0.0159,
+    "period_resolvable": true,
+    "period_matches_symmetry": false,
+    "period_note": "",
+    "barrier_mean": 1019.8731,
+    "barrier_max": 2783.3144,
+    "minima_per_period": 7.0,
+    "asymmetry": 0.2647,
+    "asymmetry_note": ""
+  }
+}

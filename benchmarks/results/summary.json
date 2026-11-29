@@ -1,0 +1,41 @@
+{
+  "entries": 30,
+  "positives": 20,
+  "controls": 10,
+  "period_match": {
+    "rate": 0.0667,
+    "matched": 1,
+    "counted": 15,
+    "excluded_unverified_fold": 0,
+    "excluded_not_resolvable_at_step": 5,
+    "note": "entries whose folds are unverified, or whose expected period is not a whole number of scan steps, are excluded rather than counted as failures"
+  },
+  "power_at_forced_order": {
+    "median": 0.0416,
+    "n": 20,
+    "definition": "descriptors()['expected_period_power']: the fraction of the mean-removed curve's power at order 360/expected_period"
+  },
+  "deposited_rank_percentile": {
+    "median": 0.0,
+    "n": 20,
+    "at_global_minimum": 18,
+    "definition": "100 * (rank - 1) / (samples - 1); 0 is the best angle on the turn"
+  },
+  "separation": {
+    "barrier_mean": {
+      "positive_median": 726.0757,
+      "control_median": 325.5068,
+      "positive_n": 20,
+      "control_n": 10,
+      "auc_positive_over_control": 0.64
+    },
+    "clash_free_fraction": {
+      "positive_median": 0.0,
+      "control_median": 0.0,
+      "positive_n": 20,
+      "control_n": 10,
+      "auc_positive_over_control": 0.7
+    }
+  },
+  "missing_results": []
+}

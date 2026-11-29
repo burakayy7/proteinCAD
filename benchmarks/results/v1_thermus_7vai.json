@@ -1,0 +1,166 @@
+{
+  "benchmark": {
+    "id": "v1_thermus_7vai",
+    "class": "positive",
+    "pdb_id": "7VAI",
+    "provenance": "https://www.rcsb.org/structure/7VAI",
+    "control_rule": null,
+    "fold_source": "annotated",
+    "rotor_fold": 3,
+    "axle_fold": 1,
+    "expected_period": 120.0,
+    "period_counts": true,
+    "period_matches": false,
+    "expected_period_power": 0.0301,
+    "rotor_spread_deg": 7.721,
+    "deposited_rank": 1,
+    "deposited_of": 72,
+    "deposited_is_minimum": true,
+    "barrier_mean": 745.759,
+    "clash_free_fraction": 0.0,
+    "range": 3074.3128,
+    "fit": null,
+    "seconds": 0.0,
+    "scanned_now": 0,
+    "slow": false
+  },
+  "scan": {
+    "step": 5.0,
+    "angles": 72,
+    "rises": [
+      0.0
+    ],
+    "backend": "geometric",
+    "rotor_chains": [
+      "A",
+      "B",
+      "C",
+      "D",
+      "E",
+      "F"
+    ],
+    "rotor_atoms": 24469,
+    "axle_chains": [
+      "G"
+    ],
+    "axle_atoms": 1619
+  },
+  "axis": {
+    "direction": [
+      -0.22603272472464986,
+      0.039086132422669034,
+      0.973335235982849
+    ],
+    "point": [
+      200.38746528260288,
+      200.62812166414898,
+      199.2467941885637
+    ],
+    "source": "the rotor",
+    "measured": true,
+    "rotor_fold": 0,
+    "axle_fold": 1,
+    "agreement": null,
+    "spread": 7.721
+  },
+  "descriptors": {
+    "complete": true,
+    "samples": 72,
+    "step": 5.0,
+    "minima": [
+      {
+        "angle": 0.0,
+        "score": -44.1897,
+        "bsa": 4471.4,
+        "clashes": 2,
+        "rise": 0.0,
+        "forward_barrier": 1196.8297,
+        "reverse_barrier": 949.6243,
+        "prominence": 949.6243,
+        "deep": true
+      },
+      {
+        "angle": 80.0,
+        "score": 846.7229,
+        "bsa": 5321.8,
+        "clashes": 285,
+        "rise": 0.0,
+        "forward_barrier": 724.9487,
+        "reverse_barrier": 305.9171,
+        "prominence": 305.9171,
+        "deep": false
+      },
+      {
+        "angle": 125.0,
+        "score": 1522.9258,
+        "bsa": 5817.2,
+        "clashes": 388,
+        "rise": 0.0,
+        "forward_barrier": 1507.1973,
+        "reverse_barrier": 48.7458,
+        "prominence": 48.7458,
+        "deep": false
+      },
+      {
+        "angle": 195.0,
+        "score": 2008.7237,
+        "bsa": 5707.3,
+        "clashes": 510,
+        "rise": 0.0,
+        "forward_barrier": 267.362,
+        "reverse_barrier": 1021.3994,
+        "prominence": 267.362,
+        "deep": false
+      },
+      {
+        "angle": 275.0,
+        "score": 243.9352,
+        "bsa": 4632.9,
+        "clashes": 105,
+        "rise": 0.0,
+        "forward_barrier": 413.4072,
+        "reverse_barrier": 2032.1505,
+        "prominence": 413.4072,
+        "deep": true
+      },
+      {
+        "angle": 300.0,
+        "score": 540.6258,
+        "bsa": 4238.4,
+        "clashes": 188,
+        "rise": 0.0,
+        "forward_barrier": 364.8088,
+        "reverse_barrier": 116.7166,
+        "prominence": 116.7166,
+        "deep": false
+      }
+    ],
+    "deposited": {
+      "score": -44.1897,
+      "rank": 1,
+      "of": 72,
+      "is_minimum": true
+    },
+    "clash_free_fraction": 0.0,
+    "deep_count": 2,
+    "lesser_count": 4,
+    "prominence_threshold": 307.4313,
+    "range": 3074.3128,
+    "best": 0.0,
+    "period_order": 1,
+    "period": 360.0,
+    "dominant_order": 1,
+    "dominant_power": 0.8276,
+    "period_power": 1.0,
+    "expected_period": 120.0,
+    "expected_period_power": 0.0301,
+    "period_resolvable": true,
+    "period_matches_symmetry": false,
+    "period_note": "",
+    "barrier_mean": 745.759,
+    "barrier_max": 1507.1973,
+    "minima_per_period": 6.0,
+    "asymmetry": 0.1212,
+    "asymmetry_note": ""
+  }
+}

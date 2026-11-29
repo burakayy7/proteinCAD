@@ -1,0 +1,132 @@
+{
+  "benchmark": {
+    "id": "t4_puncture_1k28",
+    "class": "positive",
+    "pdb_id": "1K28",
+    "provenance": "https://www.rcsb.org/structure/1K28",
+    "control_rule": null,
+    "fold_source": "annotated",
+    "rotor_fold": 3,
+    "axle_fold": 3,
+    "expected_period": 120.0,
+    "period_counts": true,
+    "period_matches": true,
+    "expected_period_power": 0.9639,
+    "rotor_spread_deg": 0.0,
+    "deposited_rank": 2,
+    "deposited_of": 72,
+    "deposited_is_minimum": true,
+    "barrier_mean": 16660.3313,
+    "clash_free_fraction": 0.0,
+    "range": 16660.3502,
+    "fit": null,
+    "seconds": 0.0,
+    "scanned_now": 0,
+    "slow": false
+  },
+  "scan": {
+    "step": 5.0,
+    "angles": 72,
+    "rises": [
+      0.0
+    ],
+    "backend": "geometric",
+    "rotor_chains": [
+      "D",
+      "D-2",
+      "D-3"
+    ],
+    "rotor_atoms": 8736,
+    "axle_chains": [
+      "A",
+      "A-2",
+      "A-3"
+    ],
+    "axle_atoms": 12939
+  },
+  "axis": {
+    "direction": [
+      -3.165451247125022e-08,
+      -1.9900129339591458e-08,
+      0.9999999999999993
+    ],
+    "point": [
+      -5.181281033880914e-15,
+      -2.4444598649656024e-16,
+      84.58223324831914
+    ],
+    "source": "both components",
+    "measured": true,
+    "rotor_fold": 3,
+    "axle_fold": 3,
+    "agreement": 0.0,
+    "spread": 0.0
+  },
+  "descriptors": {
+    "complete": true,
+    "samples": 72,
+    "step": 5.0,
+    "minima": [
+      {
+        "angle": 0.0,
+        "score": -88.7911,
+        "bsa": 8910.9,
+        "clashes": 3,
+        "rise": 0.0,
+        "forward_barrier": 16660.3481,
+        "reverse_barrier": 16660.3313,
+        "prominence": 16660.3313,
+        "deep": true
+      },
+      {
+        "angle": 120.0,
+        "score": -88.7932,
+        "bsa": 8911.1,
+        "clashes": 3,
+        "rise": 0.0,
+        "forward_barrier": 16660.3334,
+        "reverse_barrier": 16660.3502,
+        "prominence": 16660.3334,
+        "deep": true
+      },
+      {
+        "angle": 240.0,
+        "score": -88.7722,
+        "bsa": 8909.0,
+        "clashes": 3,
+        "rise": 0.0,
+        "forward_barrier": 16660.3124,
+        "reverse_barrier": 16660.3124,
+        "prominence": 16660.3124,
+        "deep": true
+      }
+    ],
+    "deposited": {
+      "score": -88.7911,
+      "rank": 2,
+      "of": 72,
+      "is_minimum": true
+    },
+    "clash_free_fraction": 0.0,
+    "deep_count": 3,
+    "lesser_count": 0,
+    "prominence_threshold": 1666.035,
+    "range": 16660.3502,
+    "best": 120.0,
+    "period_order": 3,
+    "period": 120.0,
+    "dominant_order": 3,
+    "dominant_power": 0.9639,
+    "period_power": 1.0,
+    "expected_period": 120.0,
+    "expected_period_power": 0.9639,
+    "period_resolvable": true,
+    "period_matches_symmetry": true,
+    "period_note": "",
+    "barrier_mean": 16660.3313,
+    "barrier_max": 16660.3481,
+    "minima_per_period": 1.0,
+    "asymmetry": null,
+    "asymmetry_note": "one minimum per period: forward and reverse barriers are the same peak, so the measure is zero by construction rather than by measurement"
+  }
+}

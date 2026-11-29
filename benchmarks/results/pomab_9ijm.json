@@ -1,0 +1,232 @@
+{
+  "benchmark": {
+    "id": "pomab_9ijm",
+    "class": "positive",
+    "pdb_id": "9IJM",
+    "provenance": "https://www.rcsb.org/structure/9IJM",
+    "control_rule": null,
+    "fold_source": "annotated",
+    "rotor_fold": 5,
+    "axle_fold": 1,
+    "expected_period": 72.0,
+    "period_counts": false,
+    "period_matches": false,
+    "expected_period_power": 0.1019,
+    "rotor_spread_deg": 9.618,
+    "deposited_rank": 1,
+    "deposited_of": 72,
+    "deposited_is_minimum": true,
+    "barrier_mean": 894.333,
+    "clash_free_fraction": 0.0139,
+    "range": 3770.4442,
+    "fit": null,
+    "seconds": 0.0,
+    "scanned_now": 0,
+    "slow": false
+  },
+  "scan": {
+    "step": 5.0,
+    "angles": 72,
+    "rises": [
+      0.0
+    ],
+    "backend": "geometric",
+    "rotor_chains": [
+      "C",
+      "D",
+      "E",
+      "F",
+      "G"
+    ],
+    "rotor_atoms": 7961,
+    "axle_chains": [
+      "A",
+      "B"
+    ],
+    "axle_atoms": 751
+  },
+  "axis": {
+    "direction": [
+      0.015283321429678427,
+      -0.11540146237455173,
+      0.9932013504662043
+    ],
+    "point": [
+      100.72585619174444,
+      97.08194007989341,
+      128.79498268974697
+    ],
+    "source": "both components",
+    "measured": true,
+    "rotor_fold": 5,
+    "axle_fold": 0,
+    "agreement": 0.858,
+    "spread": 9.618
+  },
+  "descriptors": {
+    "complete": true,
+    "samples": 72,
+    "step": 5.0,
+    "minima": [
+      {
+        "angle": 0.0,
+        "score": -73.738,
+        "bsa": 7373.8,
+        "clashes": 0,
+        "rise": 0.0,
+        "forward_barrier": 3069.3949,
+        "reverse_barrier": 3404.295,
+        "prominence": 3069.3949,
+        "deep": true
+      },
+      {
+        "angle": 40.0,
+        "score": 2345.1534,
+        "bsa": 6007.5,
+        "clashes": 624,
+        "rise": 0.0,
+        "forward_barrier": 767.5602,
+        "reverse_barrier": 650.5035,
+        "prominence": 650.5035,
+        "deep": true
+      },
+      {
+        "angle": 65.0,
+        "score": 2478.0603,
+        "bsa": 5648.9,
+        "clashes": 552,
+        "rise": 0.0,
+        "forward_barrier": 88.8479,
+        "reverse_barrier": 634.6533,
+        "prominence": 88.8479,
+        "deep": false
+      },
+      {
+        "angle": 80.0,
+        "score": 2325.5845,
+        "bsa": 5745.1,
+        "clashes": 574,
+        "rise": 0.0,
+        "forward_barrier": 1332.0645,
+        "reverse_barrier": 241.3237,
+        "prominence": 241.3237,
+        "deep": false
+      },
+      {
+        "angle": 125.0,
+        "score": 3455.0549,
+        "bsa": 5904.3,
+        "clashes": 877,
+        "rise": 0.0,
+        "forward_barrier": 241.6513,
+        "reverse_barrier": 202.5941,
+        "prominence": 202.5941,
+        "deep": false
+      },
+      {
+        "angle": 165.0,
+        "score": 1506.4792,
+        "bsa": 6162.9,
+        "clashes": 424,
+        "rise": 0.0,
+        "forward_barrier": 1631.7012,
+        "reverse_barrier": 2190.227,
+        "prominence": 1631.7012,
+        "deep": true
+      },
+      {
+        "angle": 200.0,
+        "score": 1641.9026,
+        "bsa": 6330.7,
+        "clashes": 446,
+        "rise": 0.0,
+        "forward_barrier": 1250.4939,
+        "reverse_barrier": 1496.2778,
+        "prominence": 1250.4939,
+        "deep": true
+      },
+      {
+        "angle": 245.0,
+        "score": 2092.8672,
+        "bsa": 5819.9,
+        "clashes": 632,
+        "rise": 0.0,
+        "forward_barrier": 65.5283,
+        "reverse_barrier": 799.5293,
+        "prominence": 65.5283,
+        "deep": false
+      },
+      {
+        "angle": 255.0,
+        "score": 2087.3004,
+        "bsa": 5633.4,
+        "clashes": 621,
+        "rise": 0.0,
+        "forward_barrier": 1041.3719,
+        "reverse_barrier": 71.0951,
+        "prominence": 71.0951,
+        "deep": false
+      },
+      {
+        "angle": 290.0,
+        "score": 2647.5101,
+        "bsa": 6101.9,
+        "clashes": 675,
+        "rise": 0.0,
+        "forward_barrier": 279.7932,
+        "reverse_barrier": 481.1622,
+        "prominence": 279.7932,
+        "deep": false
+      },
+      {
+        "angle": 305.0,
+        "score": 2818.2264,
+        "bsa": 6075.8,
+        "clashes": 727,
+        "rise": 0.0,
+        "forward_barrier": 67.2339,
+        "reverse_barrier": 109.0769,
+        "prominence": 67.2339,
+        "deep": false
+      },
+      {
+        "angle": 320.0,
+        "score": 2434.2017,
+        "bsa": 6254.9,
+        "clashes": 631,
+        "rise": 0.0,
+        "forward_barrier": 896.3553,
+        "reverse_barrier": 451.2586,
+        "prominence": 451.2586,
+        "deep": true
+      }
+    ],
+    "deposited": {
+      "score": -73.738,
+      "rank": 1,
+      "of": 72,
+      "is_minimum": true
+    },
+    "clash_free_fraction": 0.0139,
+    "deep_count": 5,
+    "lesser_count": 7,
+    "prominence_threshold": 377.0444,
+    "range": 3770.4442,
+    "best": 0.0,
+    "period_order": 1,
+    "period": 360.0,
+    "dominant_order": 2,
+    "dominant_power": 0.2465,
+    "period_power": 1.0,
+    "expected_period": 72.0,
+    "expected_period_power": 0.1019,
+    "period_resolvable": false,
+    "period_matches_symmetry": false,
+    "period_note": "a period of 72\u00b0 is not a whole number of 5\u00b0 steps, so this scan never compares the curve with itself a period apart \u2014 scan at 2\u00b0 to check it",
+    "barrier_mean": 894.333,
+    "barrier_max": 3069.3949,
+    "minima_per_period": 12.0,
+    "asymmetry": -0.0272,
+    "asymmetry_note": ""
+  }
+}

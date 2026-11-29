@@ -1,0 +1,283 @@
+{
+  "benchmark": {
+    "id": "ctrl_coax_frac_gamma",
+    "class": "control",
+    "pdb_id": null,
+    "provenance": "https://www.rcsb.org/structure/9GKL + https://www.rcsb.org/structure/2CK3",
+    "control_rule": "coaxial-unrelated",
+    "fold_source": "annotated",
+    "rotor_fold": 8,
+    "axle_fold": 1,
+    "expected_period": 45.0,
+    "period_counts": true,
+    "period_matches": false,
+    "expected_period_power": 0.7137,
+    "rotor_spread_deg": 0.867,
+    "deposited_rank": null,
+    "deposited_of": null,
+    "deposited_is_minimum": null,
+    "barrier_mean": 469.3927,
+    "clash_free_fraction": 0.0,
+    "range": 721.0309,
+    "fit": {
+      "ring_bore_radius": 12.86,
+      "axle_radius": 16.84,
+      "fits": false,
+      "clearance": -3.98
+    },
+    "seconds": 0.0,
+    "scanned_now": 0,
+    "slow": false
+  },
+  "scan": {
+    "step": 5.0,
+    "angles": 72,
+    "rises": [
+      0.0
+    ],
+    "backend": "geometric",
+    "rotor_chains": [
+      "R1",
+      "R2",
+      "R3",
+      "R4",
+      "R5",
+      "R6",
+      "R7",
+      "R8"
+    ],
+    "rotor_atoms": 14424,
+    "axle_chains": [
+      "X1"
+    ],
+    "axle_atoms": 1397
+  },
+  "axis": {
+    "direction": [
+      0.001854254524416477,
+      0.002766521647153383,
+      0.9999944540336885
+    ],
+    "point": [
+      131.39999029395528,
+      131.4001878813087,
+      148.0975149750413
+    ],
+    "source": "the rotor",
+    "measured": true,
+    "rotor_fold": 8,
+    "axle_fold": 1,
+    "agreement": null,
+    "spread": 0.867
+  },
+  "descriptors": {
+    "complete": true,
+    "samples": 72,
+    "step": 5.0,
+    "minima": [
+      {
+        "angle": 15.0,
+        "score": 2786.5573,
+        "bsa": 6042.4,
+        "clashes": 741,
+        "rise": 0.0,
+        "forward_barrier": 634.585,
+        "reverse_barrier": 680.0533,
+        "prominence": 634.585,
+        "deep": true
+      },
+      {
+        "angle": 35.0,
+        "score": 3159.0151,
+        "bsa": 6111.8,
+        "clashes": 808,
+        "rise": 0.0,
+        "forward_barrier": 300.6821,
+        "reverse_barrier": 262.1272,
+        "prominence": 262.1272,
+        "deep": true
+      },
+      {
+        "angle": 60.0,
+        "score": 2795.9944,
+        "bsa": 6059.9,
+        "clashes": 741,
+        "rise": 0.0,
+        "forward_barrier": 642.7332,
+        "reverse_barrier": 663.7028,
+        "prominence": 642.7332,
+        "deep": true
+      },
+      {
+        "angle": 80.0,
+        "score": 3167.2787,
+        "bsa": 6108.6,
+        "clashes": 794,
+        "rise": 0.0,
+        "forward_barrier": 296.8293,
+        "reverse_barrier": 271.4489,
+        "prominence": 271.4489,
+        "deep": true
+      },
+      {
+        "angle": 105.0,
+        "score": 2789.1418,
+        "bsa": 6029.0,
+        "clashes": 747,
+        "rise": 0.0,
+        "forward_barrier": 677.6264,
+        "reverse_barrier": 674.9662,
+        "prominence": 674.9662,
+        "deep": true
+      },
+      {
+        "angle": 125.0,
+        "score": 3181.0264,
+        "bsa": 6112.2,
+        "clashes": 799,
+        "rise": 0.0,
+        "forward_barrier": 280.7058,
+        "reverse_barrier": 285.7418,
+        "prominence": 280.7058,
+        "deep": true
+      },
+      {
+        "angle": 150.0,
+        "score": 2809.3569,
+        "bsa": 6076.4,
+        "clashes": 742,
+        "rise": 0.0,
+        "forward_barrier": 682.0394,
+        "reverse_barrier": 652.3753,
+        "prominence": 652.3753,
+        "deep": true
+      },
+      {
+        "angle": 170.0,
+        "score": 3207.6722,
+        "bsa": 6133.0,
+        "clashes": 798,
+        "rise": 0.0,
+        "forward_barrier": 270.0816,
+        "reverse_barrier": 283.7241,
+        "prominence": 270.0816,
+        "deep": true
+      },
+      {
+        "angle": 190.0,
+        "score": 2832.724,
+        "bsa": 6100.6,
+        "clashes": 750,
+        "rise": 0.0,
+        "forward_barrier": 667.5465,
+        "reverse_barrier": 645.0298,
+        "prominence": 645.0298,
+        "deep": true
+      },
+      {
+        "angle": 215.0,
+        "score": 3235.1507,
+        "bsa": 6144.8,
+        "clashes": 795,
+        "rise": 0.0,
+        "forward_barrier": 238.4912,
+        "reverse_barrier": 265.1198,
+        "prominence": 238.4912,
+        "deep": true
+      },
+      {
+        "angle": 235.0,
+        "score": 2825.8782,
+        "bsa": 6101.0,
+        "clashes": 754,
+        "rise": 0.0,
+        "forward_barrier": 681.71,
+        "reverse_barrier": 647.7637,
+        "prominence": 647.7637,
+        "deep": true
+      },
+      {
+        "angle": 260.0,
+        "score": 3222.9371,
+        "bsa": 6067.0,
+        "clashes": 800,
+        "rise": 0.0,
+        "forward_barrier": 261.1818,
+        "reverse_barrier": 284.6511,
+        "prominence": 261.1818,
+        "deep": true
+      },
+      {
+        "angle": 285.0,
+        "score": 2818.5051,
+        "bsa": 6068.6,
+        "clashes": 736,
+        "rise": 0.0,
+        "forward_barrier": 655.9279,
+        "reverse_barrier": 665.6138,
+        "prominence": 655.9279,
+        "deep": true
+      },
+      {
+        "angle": 305.0,
+        "score": 3208.2615,
+        "bsa": 6159.5,
+        "clashes": 801,
+        "rise": 0.0,
+        "forward_barrier": 265.0964,
+        "reverse_barrier": 266.1715,
+        "prominence": 265.0964,
+        "deep": true
+      },
+      {
+        "angle": 330.0,
+        "score": 2788.8276,
+        "bsa": 6026.4,
+        "clashes": 741,
+        "rise": 0.0,
+        "forward_barrier": 647.9902,
+        "reverse_barrier": 684.5303,
+        "prominence": 647.9902,
+        "deep": true
+      },
+      {
+        "angle": 350.0,
+        "score": 3159.555,
+        "bsa": 6090.9,
+        "clashes": 805,
+        "rise": 0.0,
+        "forward_barrier": 307.0556,
+        "reverse_barrier": 277.2628,
+        "prominence": 277.2628,
+        "deep": true
+      }
+    ],
+    "deposited": {
+      "score": 3466.6106,
+      "rank": 63,
+      "of": 72,
+      "is_minimum": false
+    },
+    "clash_free_fraction": 0.0,
+    "deep_count": 16,
+    "lesser_count": 0,
+    "prominence_threshold": 72.1031,
+    "range": 721.0309,
+    "best": 15.0,
+    "period_order": 1,
+    "period": 360.0,
+    "dominant_order": 8,
+    "dominant_power": 0.7137,
+    "period_power": 1.0,
+    "expected_period": 45.0,
+    "expected_period_power": 0.7137,
+    "period_resolvable": true,
+    "period_matches_symmetry": false,
+    "period_note": "",
+    "barrier_mean": 469.3927,
+    "barrier_max": 682.0394,
+    "minima_per_period": 16.0,
+    "asymmetry": 0.0009,
+    "asymmetry_note": ""
+  }
+}
