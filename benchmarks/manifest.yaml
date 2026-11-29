@@ -1,0 +1,571 @@
+# Rotational energy landscapes: the benchmark set.
+#
+# 20 positives and 10 controls. A positive is a two-component assembly that
+# really does have a rotational degree of freedom about a shared axis, taken
+# from the PDB as the BIOLOGICAL ASSEMBLY and scanned in the pose it was
+# deposited in. A control is two real parts put on a common axis by a stated
+# rule; it has no deposited pose, so its deposited rank is null.
+#
+# EVERY accession below was re-verified against the RCSB APIs on 2026-11-29:
+# struct.title, exptl.method, resolution, pdbx_struct_assembly, the
+# rcsb_struct_symmetry annotations quoted in the *_fold_evidence fields, the
+# entity -> auth chain map, and the chain inventory of the assembly file
+# itself. `expect_chains` is the chain count of that file, asserted by
+# fetch.py before anything is scanned.
+#
+# THE FOLDS DO NOT COME FROM THIS CODEBASE. rotor_fold and axle_fold are read
+# off RCSB's own symmetry annotation, quoted verbatim in the evidence field,
+# and the expected period is computed from those. proteinCAD's axis detector
+# also reports folds; they are recorded in each result under `axis` and are
+# never used for the period test, which would otherwise be checking the
+# detector against itself.
+#
+# Three seed systems named in the brief are absent, and deliberately:
+# the Courbet et al. 2022 designed axle-rotors (D8-C4, D3-C5, C3-C3) are
+# EMDB maps with NO fitted atomic model — EMD-25575, EMD-25576, EMD-25580 —
+# so there are no coordinates to scan. See REPORT.md.
+
+# ============================================================ POSITIVES
+# ---- F-type F1: alpha3beta3 ring (C3) on the gamma central stalk (C1).
+# Expected period 120 degrees, which a 5-degree scan can resolve.
+
+- id: f1_bovine_2ck3
+  source: RCSB
+  pdb_id: 2CK3
+  assembly_id: 1
+  class: positive
+  system: F1-ATPase, bovine mitochondrial
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G]
+  expect_chains: 9
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3'] = alpha3 (A,B,C) + beta3 (D,E,F)"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 2CK3_3, auth G) is a single copy: Global Symmetry C1 Asymmetric Hetero 9-mer ['A3','B3','C1','D1','E1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/2CK3
+
+- id: f1_human_8h9i
+  source: RCSB
+  pdb_id: 8H9I
+  assembly_id: 1
+  class: positive
+  system: F1-ATPase, human mitochondrial, state 2
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G]
+  expect_chains: 8
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 8H9I_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 8-mer ['A3','B3','C1','D1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/8H9I
+
+- id: f1_yeast_8f2k
+  source: RCSB
+  pdb_id: 8F2K
+  assembly_id: 1
+  class: positive
+  system: F1-ATPase, yeast
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G]
+  expect_chains: 7
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 8F2K_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 7-mer ['A3','B3','C1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/8F2K
+
+- id: f1_ps3_7l1r
+  source: RCSB
+  pdb_id: 7L1R
+  assembly_id: 1
+  class: positive
+  system: F1-ATPase, Bacillus PS3, hydrolysis dwell
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G]
+  expect_chains: 7
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 7L1R_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 7-mer ['A3','B3','C1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/7L1R
+
+- id: f1_abaumannii_7yry
+  source: RCSB
+  pdb_id: 7YRY
+  assembly_id: 1
+  class: positive
+  system: F1-ATPase, Acinetobacter baumannii
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [g]
+  expect_chains: 8
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 7YRY_4, auth g) single copy; Global Symmetry C1 Asymmetric Hetero 8-mer ['A3','B3','C1','D1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/7YRY
+
+# ---- V-type V1: A3B3 ring (C3) on the subunit D central stalk (C1).
+
+- id: v1_ehirae_3vr4
+  source: RCSB
+  pdb_id: 3VR4
+  assembly_id: 1
+  class: positive
+  system: V1-ATPase, Enterococcus hirae
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G]
+  expect_chains: 8
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3'] = subunit A (A,B,C) + subunit B (D,E,F)"
+  axle_fold: 1
+  axle_fold_evidence: "subunit D (entity 3VR4_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 8-mer ['A3','B3','C1','D1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/3VR4
+
+- id: v1_thermus_7vai
+  source: RCSB
+  pdb_id: 7VAI
+  assembly_id: 1
+  class: positive
+  system: V/A-ATPase V1EG, Thermus thermophilus, state 1-1
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G]
+  expect_chains: 12
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']"
+  axle_fold: 1
+  axle_fold_evidence: "subunit D (entity 7VAI_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 12-mer ['A3','B3','C2','D2','E1','F1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/7VAI
+
+# ---- Membrane rotor rings on their on-axis socket subunit.
+
+- id: vo_thermus_8yxz
+  source: RCSB
+  pdb_id: 8YXZ
+  assembly_id: 1
+  class: positive
+  system: V/A-ATPase Vo domain, Thermus thermophilus, state 1
+  rotor_chains: [O, P, Q, R, S, T, U, V, W, X, Y, Z]
+  axle_chains: [M]
+  expect_chains: 14
+  rotor_fold: 12
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C12 Cyclic Homo 12-mer ['A12'] = subunit K, auth O-Z"
+  axle_fold: 1
+  axle_fold_evidence: "subunit C (entity 8YXZ_3, auth M) single copy; Global Symmetry C1 Asymmetric Hetero 14-mer ['A12','B1','C1']. Subunit I (auth N) is the lateral a-subunit and is excluded."
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/8YXZ
+
+- id: vo_human_6wlw
+  source: RCSB
+  pdb_id: 6WLW
+  assembly_id: 1
+  class: positive
+  system: V-ATPase Vo region, human, state 1
+  rotor_chains: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  axle_chains: [Q]
+  expect_chains: 24
+  rotor_fold: 9
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C9 Cyclic Homo 9-mer ['A9'] = 16 kDa proteolipid subunit, auth 1-9"
+  axle_fold: 1
+  axle_fold_evidence: "subunit d1 (entity 6WLW_3, auth Q) single copy; Global Symmetry C1 Asymmetric Hetero 16-mer ['A9','B1','C1','D1','E1','F1','G1','H1']. Chain 0 (c'' subunit) is outside the annotated C9 and is excluded; chain R (subunit a) is lateral."
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/6WLW
+
+- id: f1c8_bovine_2xnd
+  source: RCSB
+  pdb_id: 2XND
+  assembly_id: 1
+  class: positive
+  system: F1-c8 sub-complex, bovine ATP synthase; c-ring against gamma
+  rotor_chains: [J, K, L, M, N, O, P, Q]
+  axle_chains: [G]
+  expect_chains: 17
+  rotor_fold: 8
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C8 Cyclic Homo 8-mer ['A8'] = lipid-binding protein (c subunit), auth J-Q"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 2XND_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 17-mer ['A8','B3','C3','D1','E1','F1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/2XND
+
+- id: atpsyn_bovine_6zqm
+  source: RCSB
+  pdb_id: 6ZQM
+  assembly_id: 1
+  class: positive
+  system: bovine ATP synthase monomer state 2; c8 ring against gamma
+  rotor_chains: [K, L, M, N, O, P, Q, R]
+  axle_chains: [G]
+  expect_chains: 29
+  rotor_fold: 8
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C8 Cyclic Homo 8-mer ['A8'] = subunit C2, auth K-R"
+  axle_fold: 1
+  axle_fold_evidence: "gamma (entity 6ZQM_3, auth G) single copy; Global Symmetry C1 Asymmetric Hetero 29-mer with ['A8','B3','C3'] then singletons"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/6ZQM
+
+- id: va_thermus_6qum
+  source: RCSB
+  pdb_id: 6QUM
+  assembly_id: 1
+  class: positive
+  system: V/A-ATPase, Thermus thermophilus, rotational state 1; K-ring against subunit C
+  rotor_chains: [O, P, Q, R, S, T, U, V, W, X, Y, Z]
+  axle_chains: [M]
+  expect_chains: 26
+  rotor_fold: 12
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C12 Cyclic Homo 12-mer ['A12'] = subunit K, auth O-Z"
+  axle_fold: 1
+  axle_fold_evidence: "subunit C (entity 6QUM_7, auth M) single copy; Global Symmetry C1 Asymmetric Hetero 26-mer ['A12','B3','C3','D2','E2','F1','G1','H1','I1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/6QUM
+
+# ---- Ring threaded on a shaft, outside the rotary ATPases.
+
+- id: t4_puncture_1k28
+  source: RCSB
+  pdb_id: 1K28
+  assembly_id: 1
+  class: positive
+  system: bacteriophage T4 cell-puncturing device; gp27 collar on the gp5 needle
+  rotor_chains: [D, D-2, D-3]
+  axle_chains: [A, A-2, A-3]
+  expect_chains: 6
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Global Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']; gp27 (entity 1K28_2) is the B3 term, deposited chain D, expanded to D, D-2, D-3"
+  axle_fold: 3
+  axle_fold_evidence: "gp5 tail-associated lysozyme (entity 1K28_1) is the A3 term of the same Global C3, deposited chain A, expanded to A, A-2, A-3"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/1K28
+
+- id: t6ss_hcp_8gra
+  source: RCSB
+  pdb_id: 8GRA
+  assembly_id: 1
+  class: positive
+  system: T6SS Hcp-VgrG-PAAR; Hcp hexamer on the VgrG trimeric spike
+  rotor_chains: [A, B, C, D, E, F]
+  axle_chains: [G, H, I]
+  expect_chains: 12
+  rotor_fold: 6
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C6 Cyclic Homo 6-mer ['A6'] = TssD/Hcp, auth A-F"
+  axle_fold: 3
+  axle_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Hetero 9-mer ['A6','B3']; VgrG (entity 8GRA_3, auth G,H,I) is the B3 term"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/8GRA
+
+- id: clamp_rfc_pcna_1sxj
+  source: RCSB
+  pdb_id: 1SXJ
+  assembly_id: 1
+  class: positive
+  system: RFC clamp loader on the PCNA sliding clamp
+  rotor_chains: [F, G, H]
+  axle_chains: [A, B, C, D, E]
+  expect_chains: 8
+  rotor_fold: 3
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C3 Cyclic Homo 3-mer ['A3'] = PCNA, auth F,G,H"
+  axle_fold: 1
+  axle_fold_evidence: "the five RFC subunits are five distinct entities, one copy each: Global Symmetry C1 Asymmetric Hetero 8-mer ['A3','B1','C1','D1','E1','F1']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/1SXJ
+
+# ---- Ion-driven stator units: a C5 ring on a 2-chain axle. Genuine
+# positives, but their expected period (36 or 72 degrees) is not a whole
+# number of 5-degree steps, so the period test cannot run on them. They are
+# excluded from that statistic by `period_resolvable`, not counted as
+# failures.
+
+- id: motab_cjejuni_6ykp
+  source: RCSB
+  pdb_id: 6YKP
+  assembly_id: 1
+  class: positive
+  system: MotAB stator, Campylobacter jejuni, unplugged
+  rotor_chains: [A, B, C, D, E]
+  axle_chains: [F, G]
+  expect_chains: 7
+  rotor_fold: 5
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C5 Cyclic Homo 5-mer ['A5'] = MotA, auth A-E"
+  axle_fold: 2
+  axle_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2'] = MotB, auth F,G"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/6YKP
+
+- id: motab_csporogenes_6ysf
+  source: RCSB
+  pdb_id: 6YSF
+  assembly_id: 1
+  class: positive
+  system: MotAB stator, Clostridium sporogenes
+  rotor_chains: [C, D, E, F, G]
+  axle_chains: [A, B]
+  expect_chains: 7
+  rotor_fold: 5
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C5 Cyclic Homo 5-mer ['A5'] = MotA, auth C-G"
+  axle_fold: 2
+  axle_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2'] = MotB, auth A,B"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/6YSF
+
+- id: exbbd_ecoli_6tyi
+  source: RCSB
+  pdb_id: 6TYI
+  assembly_id: 1
+  class: positive
+  system: ExbB-ExbD in a nanodisc
+  rotor_chains: [A, B, C, D, E]
+  axle_chains: [Y, Z]
+  expect_chains: 7
+  rotor_fold: 5
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C5 Cyclic Homo 5-mer ['A5'] = ExbB, auth A-E"
+  axle_fold: 2
+  axle_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2'] = ExbD, auth Y,Z"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/6TYI
+
+- id: pomab_8zz0
+  source: RCSB
+  pdb_id: 8ZZ0
+  assembly_id: 1
+  class: positive
+  system: PomA5PomB2 sodium-driven stator (D24N), 100 mM KCl
+  rotor_chains: [C, D, E, F, G]
+  axle_chains: [A, B]
+  expect_chains: 7
+  rotor_fold: 5
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C5 Cyclic Homo 5-mer ['A5'] = PomA, auth C-G; title states PomA5PomB2"
+  axle_fold: 1
+  axle_fold_evidence: "Global Symmetry C1 Asymmetric Hetero 7-mer ['A5','B2']; unlike the MotAB and ExbBD entries NO Local C2 is annotated for the PomB pair, so the axle is taken as C1"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/8ZZ0
+
+- id: pomab_9ijm
+  source: RCSB
+  pdb_id: 9IJM
+  assembly_id: 1
+  class: positive
+  system: PomA5PomB2 sodium-driven stator with phenamil
+  rotor_chains: [C, D, E, F, G]
+  axle_chains: [A, B]
+  expect_chains: 7
+  rotor_fold: 5
+  rotor_fold_evidence: "rcsb_struct_symmetry: Local Symmetry C5 Cyclic Homo 5-mer ['A5'] = PomA, auth C-G"
+  axle_fold: 1
+  axle_fold_evidence: "Global Symmetry C1 Asymmetric Hetero 7-mer ['A5','B2']; no Local C2 annotated for the PomB pair"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/9IJM
+
+# ============================================================ CONTROLS
+#
+# Two rules, applied mechanically. Nothing below is optimised, docked or
+# relieved of clashes: the foreign part is moved by the single rigid
+# transform that puts its own axis on the target axis and its centroid on the
+# target centroid, and wherever that leaves it is where it is scanned.
+#
+#   ring-substitution  the real axle stays exactly where it was deposited and
+#                      a ring of the SAME annotated fold, from an unrelated
+#                      complex, is put where the real ring was.
+#   coaxial-unrelated  a ring from one complex and an axle from another,
+#                      placed on a common axis.
+#
+# A control has no deposited pose, so run.py writes deposited_rank null.
+
+- id: ctrl_sub_ctxb_into_motab
+  source: constructed
+  class: control
+  control_rule: ring-substitution
+  system: cholera toxin B pentamer (C5) on the real MotB2 axle of 6YKP
+  built_from:
+    host_pdb: 6YKP
+    host_ring_chains: [A, B, C, D, E]
+    host_axle_chains: [F, G]
+    ring_pdb: 3CHB
+    ring_chains: [D, E, F, G, H]
+  rotor_chains: [R1, R2, R3, R4, R5]
+  axle_chains: [X1, X2]
+  rotor_fold: 5
+  rotor_fold_evidence: "3CHB rcsb_struct_symmetry: Global Symmetry C5 Cyclic Homo 5-mer ['A5']"
+  axle_fold: 2
+  axle_fold_evidence: "6YKP rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/3CHB + https://www.rcsb.org/structure/6YKP
+
+- id: ctrl_sub_nlp_into_pomab
+  source: constructed
+  class: control
+  control_rule: ring-substitution
+  system: Drosophila nucleoplasmin core pentamer (C5) on the real PomB2 axle of 8ZZ0
+  built_from:
+    host_pdb: 8ZZ0
+    host_ring_chains: [C, D, E, F, G]
+    host_axle_chains: [A, B]
+    ring_pdb: 1NLQ
+    ring_chains: [A, B, C, D, E]
+  rotor_chains: [R1, R2, R3, R4, R5]
+  axle_chains: [X1, X2]
+  rotor_fold: 5
+  rotor_fold_evidence: "1NLQ rcsb_struct_symmetry: Global Symmetry C5 Cyclic Homo 5-mer ['A5']"
+  axle_fold: 1
+  axle_fold_evidence: "8ZZ0 Global Symmetry C1; no Local C2 annotated for the PomB pair"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/1NLQ + https://www.rcsb.org/structure/8ZZ0
+
+- id: ctrl_sub_lumazine_into_motab
+  source: constructed
+  class: control
+  control_rule: ring-substitution
+  system: lumazine synthase pentamer (C5) on the real MotB2 axle of 6YSF
+  built_from:
+    host_pdb: 6YSF
+    host_ring_chains: [C, D, E, F, G]
+    host_axle_chains: [A, B]
+    ring_pdb: 2C92
+    ring_chains: [A, B, C, D, E]
+  rotor_chains: [R1, R2, R3, R4, R5]
+  axle_chains: [X1, X2]
+  rotor_fold: 5
+  rotor_fold_evidence: "2C92 rcsb_struct_symmetry: Global Symmetry C5 Cyclic Homo 5-mer ['A5']"
+  axle_fold: 2
+  axle_fold_evidence: "6YSF rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/2C92 + https://www.rcsb.org/structure/6YSF
+
+- id: ctrl_sub_lumazine_into_exbbd
+  source: constructed
+  class: control
+  control_rule: ring-substitution
+  system: lumazine synthase pentamer (C5) on the real ExbD2 axle of 6TYI
+  built_from:
+    host_pdb: 6TYI
+    host_ring_chains: [A, B, C, D, E]
+    host_axle_chains: [Y, Z]
+    ring_pdb: 2C92
+    ring_chains: [A, B, C, D, E]
+  rotor_chains: [R1, R2, R3, R4, R5]
+  axle_chains: [X1, X2]
+  rotor_fold: 5
+  rotor_fold_evidence: "2C92 rcsb_struct_symmetry: Global Symmetry C5 Cyclic Homo 5-mer ['A5']"
+  axle_fold: 2
+  axle_fold_evidence: "6TYI rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/2C92 + https://www.rcsb.org/structure/6TYI
+
+- id: ctrl_coax_hemolysin_motb
+  source: constructed
+  class: control
+  control_rule: coaxial-unrelated
+  system: staphylococcal alpha-hemolysin heptamer (C7) with the MotB2 axle of 6YKP
+  built_from:
+    ring_pdb: 7AHL
+    ring_chains: [A, B, C, D, E, F, G]
+    axle_pdb: 6YKP
+    axle_chains: [F, G]
+  rotor_chains: [R1, R2, R3, R4, R5, R6, R7]
+  axle_chains: [X1, X2]
+  rotor_fold: 7
+  rotor_fold_evidence: "7AHL rcsb_struct_symmetry: Global Symmetry C7 Cyclic Homo 7-mer ['A7']"
+  axle_fold: 2
+  axle_fold_evidence: "6YKP rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/7AHL + https://www.rcsb.org/structure/6YKP
+
+- id: ctrl_coax_hcp_t4needle
+  source: constructed
+  class: control
+  control_rule: coaxial-unrelated
+  system: Hcp3 hexamer (C6) with the gp5 needle of 1K28
+  built_from:
+    ring_pdb: 3HE1
+    ring_chains: [A, A-2, A-3, B, B-2, B-3]
+    axle_pdb: 1K28
+    axle_chains: [A, A-2, A-3]
+  rotor_chains: [R1, R2, R3, R4, R5, R6]
+  axle_chains: [X1, X2, X3]
+  rotor_fold: 6
+  rotor_fold_evidence: "3HE1 rcsb_struct_symmetry: Global Symmetry C6 Cyclic Homo 6-mer ['A6']"
+  axle_fold: 3
+  axle_fold_evidence: "1K28 Global Symmetry C3 Cyclic Hetero 6-mer ['A3','B3']; gp5 is the A3 term"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/3HE1 + https://www.rcsb.org/structure/1K28
+
+- id: ctrl_coax_frac_gamma
+  source: constructed
+  class: control
+  control_rule: coaxial-unrelated
+  system: FraC octameric pore (C8) with the gamma stalk of 2CK3
+  built_from:
+    ring_pdb: 9GKL
+    ring_chains: [A, B, C, D, E, F, G, U]
+    axle_pdb: 2CK3
+    axle_chains: [G]
+  rotor_chains: [R1, R2, R3, R4, R5, R6, R7, R8]
+  axle_chains: [X1]
+  rotor_fold: 8
+  rotor_fold_evidence: "9GKL rcsb_struct_symmetry: Global Symmetry C8 Cyclic Homo 8-mer ['A8']"
+  axle_fold: 1
+  axle_fold_evidence: "2CK3 gamma is a single copy (Global C1 term 'C1')"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/9GKL + https://www.rcsb.org/structure/2CK3
+
+- id: ctrl_coax_sppa_gamma
+  source: constructed
+  class: control
+  control_rule: coaxial-unrelated
+  system: signal peptide peptidase A octamer (C8) with the gamma stalk of 7L1R
+  built_from:
+    ring_pdb: 3RST
+    ring_chains: [A, B, C, D, E, F, G, H]
+    axle_pdb: 7L1R
+    axle_chains: [G]
+  rotor_chains: [R1, R2, R3, R4, R5, R6, R7, R8]
+  axle_chains: [X1]
+  rotor_fold: 8
+  rotor_fold_evidence: "3RST rcsb_struct_symmetry: Global Symmetry C8 Cyclic Homo 8-mer ['A8']"
+  axle_fold: 1
+  axle_fold_evidence: "7L1R gamma is a single copy (Global C1 term 'C1')"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/3RST + https://www.rcsb.org/structure/7L1R
+
+- id: ctrl_coax_hfq_exbd
+  source: constructed
+  class: control
+  control_rule: coaxial-unrelated
+  system: Hfq hexamer (C6) with the ExbD2 axle of 6TYI
+  built_from:
+    ring_pdb: 2YLB
+    ring_chains: [A, B, C, D, E, F]
+    axle_pdb: 6TYI
+    axle_chains: [Y, Z]
+  rotor_chains: [R1, R2, R3, R4, R5, R6]
+  axle_chains: [X1, X2]
+  rotor_fold: 6
+  rotor_fold_evidence: "2YLB rcsb_struct_symmetry: Global Symmetry C6 Cyclic Homo 6-mer ['A6']"
+  axle_fold: 2
+  axle_fold_evidence: "6TYI rcsb_struct_symmetry: Local Symmetry C2 Cyclic Homo 2-mer ['B2']"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/2YLB + https://www.rcsb.org/structure/6TYI
+
+- id: ctrl_coax_hemolysin_rfc
+  source: constructed
+  class: control
+  control_rule: coaxial-unrelated
+  system: alpha-hemolysin heptamer (C7) with the RFC clamp-loader spiral of 1SXJ
+  built_from:
+    ring_pdb: 7AHL
+    ring_chains: [A, B, C, D, E, F, G]
+    axle_pdb: 1SXJ
+    axle_chains: [A, B, C, D, E]
+  rotor_chains: [R1, R2, R3, R4, R5, R6, R7]
+  axle_chains: [X1, X2, X3, X4, X5]
+  rotor_fold: 7
+  rotor_fold_evidence: "7AHL rcsb_struct_symmetry: Global Symmetry C7 Cyclic Homo 7-mer ['A7']"
+  axle_fold: 1
+  axle_fold_evidence: "1SXJ RFC is five distinct one-copy entities (Global C1)"
+  fold_source: annotated
+  provenance: https://www.rcsb.org/structure/7AHL + https://www.rcsb.org/structure/1SXJ
