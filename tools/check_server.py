@@ -252,7 +252,8 @@ check("and a GPU-less deployment is told the GPU-free option exists",
 
 print("\nthe RFdiffusion option catalogue")
 from proteincad.colab_worker import (  # noqa: E402
-    DEFAULT_MODE, MODES_BY_ID, OPTIONS_BY_KEY, OWNED_FLAGS, POTENTIAL_EXAMPLES,
+    DEFAULT_MODE, GROUP_POTENTIALS, MODES_BY_ID, OPTIONS_BY_KEY, OWNED_FLAGS,
+    POTENTIAL_EXAMPLES,
     RFDIFFUSION_GROUPS, RFDIFFUSION_MODES, RFDIFFUSION_OPTIONS, WEIGHTS,
     checkpoint_for, describe_options, hydra_overrides, option_problems,
     weights_wanted,
@@ -561,11 +562,78 @@ check("setup fetches the two a binder run picks between",
 check("and can be asked for all of them", set(weights_wanted("all")) == set(WEIGHTS))
 check("an unknown name is refused rather than silently skipped",
       _raises(lambda: weights_wanted("Nonesuch.pt")) is not None)
-check("the potentials offered are the ones RFdiffusion implements",
-      {p.split(",")[0].removeprefix("type:") for p in POTENTIAL_EXAMPLES}
-      == {"monomer_ROG", "binder_ROG", "dimer_ROG", "binder_ncontacts",
-          "interface_ncontacts", "monomer_contacts", "olig_contacts",
-          "substrate_contacts"})
+_UPSTREAM_POTENTIALS = {"monomer_ROG", "binder_ROG", "dimer_ROG", "binder_ncontacts",
+                        "interface_ncontacts", "monomer_contacts", "olig_contacts",
+                        "substrate_contacts"}
+# Ours, patched into RFdiffusion's own module inside the model image. Kept as a
+# separate set rather than folded into the one above, because the difference
+# between "upstream implements this" and "we patch this in" is the difference
+# between a job that runs anywhere and a job that needs a rebuilt image.
+_OURS = set(GROUP_POTENTIALS)
+_offered = {p.split(",")[0].removeprefix("type:") for p in POTENTIAL_EXAMPLES}
+check("the potentials offered are RFdiffusion's, plus the two this build patches in",
+      _offered == _UPSTREAM_POTENTIALS | _OURS,
+      str(sorted(_offered ^ (_UPSTREAM_POTENTIALS | _OURS))))
+check("and ours are exactly group_distance and group_rotation",
+      _OURS == {"group_distance", "group_rotation"}, str(sorted(_OURS)))
+check("each of ours is installed by a patch that is in the tree",
+      (ROOT / "deploy/aws/worker/patches/rfdiffusion-group-potentials.patch").is_file()
+      and all(name in (ROOT / "deploy/aws/worker/patches"
+                       / "rfdiffusion-group-potentials.patch").read_text()
+              for name in _OURS))
+check("and the Dockerfile applies that patch, or they are not in the image at all",
+      "rfdiffusion-group-potentials.patch"
+      in (ROOT / "deploy/aws/worker/Dockerfile").read_text())
+
+# Directed sampling: the two potentials this build patches into RFdiffusion.
+# Every one of these is refused HERE because the alternative is a GPU that
+# loads the model, starts sampling and dies in a constructor -- the same reason
+# olig_contacts is checked for its contact lists.
+def _pot(text):
+    return option_problems({"guidingPotentials": [text], "guideScale": 2})
+
+_good_d = "type:group_distance,weight:1,group_a:1-75,group_b:76-148,target:30"
+_good_r = ("type:group_rotation,weight:1,group_a:1-75,group_b:76-148,target:40,"
+           "origin_x:0,origin_y:0,origin_z:0")
+check("a well-formed group_distance passes", _pot(_good_d) == [], str(_pot(_good_d)))
+check("and a well-formed group_rotation, whose axis may be left at its default",
+      _pot(_good_r) == [], str(_pot(_good_r)))
+check("a group_distance missing a group is refused by name",
+      "needs group_b" in " ".join(_pot("type:group_distance,weight:1,group_a:1-75,target:30")),
+      str(_pot("type:group_distance,weight:1,group_a:1-75,target:30")))
+check("a residue range that does not parse is refused, not sent",
+      "does not name residues" in " ".join(
+          _pot("type:group_distance,weight:1,group_a:one,group_b:76-148,target:30")))
+check("a backwards range is refused too",
+      "does not name residues" in " ".join(
+          _pot("type:group_distance,weight:1,group_a:75-1,group_b:76-148,target:30")))
+check("a non-numeric target is refused",
+      "is not a number" in " ".join(
+          _pot("type:group_distance,weight:1,group_a:1-75,group_b:76-148,target:far")))
+check("two groups naming the same residues is refused as the coordinate it is not",
+      "distance from a thing to itself" in " ".join(
+          _pot("type:group_distance,weight:1,group_a:1-75,group_b:1-75,target:30")))
+# The degenerate origin, which is the one that fails silently rather than loudly.
+_noorigin = _pot("type:group_rotation,weight:1,group_a:1-75,group_b:76-148,target:40")
+check("group_rotation without an origin is refused, because there is no safe default",
+      "needs origin_x, origin_y, origin_z" in " ".join(_noorigin), str(_noorigin))
+check("and the refusal says why the obvious default is wrong, and where to get one",
+      "gradient zero" in " ".join(_noorigin) and "normal_modes" in " ".join(_noorigin),
+      " ".join(_noorigin)[-150:])
+check("an axis of zero length is refused when one was actually named",
+      "nothing to turn about" in " ".join(_pot(_good_r + ",axis_x:0,axis_y:0,axis_z:0")))
+check("upstream potentials are untouched by any of this",
+      _pot("type:monomer_ROG,weight:1,min_dist:15") == []
+      and _pot("type:substrate_contacts,weight:1,r_0:8,d_0:2,s:1") == [])
+# Partial diffusion is where these are for, and it already allows potentials.
+check("partial diffusion offers the potentials group, which is where these belong",
+      "potentials" in MODES_BY_ID["partial"]["groups"],
+      str(MODES_BY_ID["partial"]["groups"]))
+check("and a partial run carrying one is not refused for carrying it",
+      option_problems({"mode": "partial", "partialT": 10, "steps": 50,
+                       "guidingPotentials": [_good_d], "guideScale": 2}) == [],
+      str(option_problems({"mode": "partial", "partialT": 10, "steps": 50,
+                           "guidingPotentials": [_good_d], "guideScale": 2})))
 
 print("\nspec validation across the protocols")
 mono = {"mode": "monomer", "binder": {"lengthMin": 80, "lengthMax": 80}}

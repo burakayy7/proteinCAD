@@ -4227,6 +4227,12 @@ POTENTIAL_EXAMPLES = (
     "type:monomer_contacts,weight:1,r_0:8,d_0:2",
     "type:olig_contacts,weight_intra:1,weight_inter:0.1",
     "type:substrate_contacts,weight:1,r_0:8,d_0:2,s:1",
+    # Ours, not upstream's: installed into the image by
+    # deploy/aws/worker/patches/rfdiffusion-group-potentials.patch, so a
+    # deployment on an older image will not have them.
+    "type:group_distance,weight:1,group_a:1-75,group_b:76-148,target:30",
+    ("type:group_rotation,weight:1,group_a:1-75,group_b:76-148,target:40,"
+     "origin_x:0,origin_y:0,origin_z:0,axis_x:0,axis_y:0,axis_z:1"),
 )
 
 RFDIFFUSION_GROUPS = (
@@ -4785,6 +4791,105 @@ def _table_problems(run: dict, by_key: dict, lenient=()) -> list:
     return problems
 
 
+# The two potentials this build adds to RFdiffusion, with the arguments each
+# one needs. They live in the model image, installed by
+# deploy/aws/worker/patches/rfdiffusion-group-potentials.patch, so a deployment
+# on an older image rejects them with RFdiffusion's own "not one of the
+# implemented potentials" -- see that patch's README.
+GROUP_POTENTIALS = {
+    "group_distance": ("group_a", "group_b", "target"),
+    "group_rotation": ("group_a", "group_b", "target",
+                       "origin_x", "origin_y", "origin_z"),
+}
+
+
+def _residues_parse(spec: str) -> bool:
+    """Whether `1-75` or `1-75,90` names residues. The patch's own rule."""
+    pieces = [piece.strip() for piece in str(spec).split(",")]
+    if not any(pieces):
+        return False
+    for piece in pieces:
+        if not piece:
+            return False
+        try:
+            if "-" in piece[1:]:
+                low, high = piece.split("-", 1)
+                if int(low) > int(high):
+                    return False
+            else:
+                int(piece)
+        except ValueError:
+            return False
+    return True
+
+
+def _group_potential_problems(given) -> list:
+    """Everything wrong with a `group_distance` or `group_rotation` string.
+
+    Refused here because the alternative is a GPU run that loads the model,
+    starts sampling and dies in a constructor -- the same reason
+    `olig_contacts` is checked for its contact lists. A potential that names a
+    residue range the parser cannot read is forty seconds and a card.
+    """
+    problems = []
+    for entry in _as_list(given or []):
+        fields = {}
+        for part in str(entry).split(","):
+            if ":" not in part:
+                continue
+            key, value = part.split(":", 1)
+            fields[key.strip()] = value.strip()
+        kind = fields.get("type")
+        if kind not in GROUP_POTENTIALS:
+            continue
+        missing = [key for key in GROUP_POTENTIALS[kind] if key not in fields]
+        if missing:
+            problems.append(
+                f"a {kind} potential needs {', '.join(missing)} and does not have "
+                + ("them" if len(missing) > 1 else "it")
+                + (". `origin` is the hinge and there is no sensible default: "
+                   "the centroid of the two groups lies on the line between them, "
+                   "which makes the angle 180 degrees always and the gradient zero "
+                   "always. `normal_modes` returns the pivoting residues as `hinges`; "
+                   "their centroid is the origin to pass"
+                   if kind == "group_rotation" and any(m.startswith("origin") for m in missing)
+                   else ""))
+        for key in ("group_a", "group_b"):
+            if key in fields and not _residues_parse(fields[key]):
+                problems.append(
+                    f"{kind}'s {key} is {fields[key]!r}, which does not name residues. "
+                    "It is one-based and inclusive, like `1-75` or `1-75,90,100-110`")
+        for key, value in fields.items():
+            if key in ("type", "group_a", "group_b"):
+                continue
+            try:
+                float(value)
+            except ValueError:
+                problems.append(f"{kind}'s {key} is {value!r}, which is not a number")
+        # Only when an axis was actually named: absent, the potential's own
+        # default of (0, 0, 1) applies, and complaining about that would refuse
+        # the plainest spelling of a perfectly good job.
+        if kind == "group_rotation" and any(
+                key in fields for key in ("axis_x", "axis_y", "axis_z")):
+            axes = []
+            for key in ("axis_x", "axis_y", "axis_z"):
+                try:
+                    axes.append(float(fields.get(key, 0.0)))
+                except ValueError:
+                    axes = []
+                    break
+            if axes and not any(axes):
+                problems.append(
+                    "group_rotation has an axis of zero length, so there is nothing to "
+                    "turn about. Give axis_x, axis_y, axis_z -- the soft mode's axis "
+                    "from `normal_modes` is the one to use")
+        if fields.get("group_a") and fields.get("group_a") == fields.get("group_b"):
+            problems.append(
+                f"{kind} names the same residues as both groups, so the coordinate it "
+                "would bias is the distance from a thing to itself")
+    return problems
+
+
 def option_problems(run: dict) -> list:
     """Whatever would be rejected, said here rather than a minute into a run.
 
@@ -4822,6 +4927,7 @@ def option_problems(run: dict) -> list:
             "it builds its contact lists from them, and without either RFdiffusion dies "
             "during sampling with 'expected Tensor as element 0'. Add "
             "\"oligIntraAll\": true and \"oligInterAll\": true")
+    problems += _group_potential_problems(run.get("guidingPotentials"))
     if potentials and run.get("guideScale") in (None, ""):
         # Not fatal, but the default is 10, which is strong enough to distort a
         # backbone; every protocol in the README that uses a potential sets it.

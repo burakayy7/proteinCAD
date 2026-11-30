@@ -1,0 +1,190 @@
+diff --git a/rfdiffusion/potentials/manager.py b/rfdiffusion/potentials/manager.py
+index 98b0d5e..c7d0669 100644
+--- a/rfdiffusion/potentials/manager.py
++++ b/rfdiffusion/potentials/manager.py
+@@ -134,7 +134,16 @@ class PotentialManager:
+         setting_dict = {entry.split(':')[0]:entry.split(':')[1] for entry in potstr.split(',')}
+ 
+         for key in setting_dict:
+-            if not key == 'type': setting_dict[key] = float(setting_dict[key])
++            if key == 'type': continue
++            # proteinCAD: a value that is not a number is kept as text rather
++            # than crashing the parse. Every upstream potential takes numbers
++            # only, so nothing existing changes; `group_distance` and
++            # `group_rotation` take residue ranges like `1-75`, which have to
++            # survive to the constructor to mean anything.
++            try:
++                setting_dict[key] = float(setting_dict[key])
++            except ValueError:
++                pass
+ 
+         return setting_dict
+ 
+diff --git a/rfdiffusion/potentials/potentials.py b/rfdiffusion/potentials/potentials.py
+index b43a2a6..97dac75 100644
+--- a/rfdiffusion/potentials/potentials.py
++++ b/rfdiffusion/potentials/potentials.py
+@@ -1,3 +1,4 @@
++import math
+ import torch
+ import numpy as np 
+ from rfdiffusion.util import generate_Cbeta
+@@ -457,6 +458,144 @@ class substrate_contacts(Potential):
+ # Dictionary of types of potentials indexed by name of potential. Used by PotentialManager.
+ # If you implement a new potential you must add it to this dictionary for it to be used by
+ # the PotentialManager
++# Appended to rfdiffusion/potentials/potentials.py by the proteinCAD patch.
++
++def _residue_set(spec):
++    """`1-75` or `1-75,90,100-110`, one-based inclusive, as 0-based indices.
++
++    Written here rather than reusing the contig parser because a potential is
++    handed the coordinates and nothing else: there is no contig map at this
++    point in the denoising loop, so a residue has to be named by its position
++    along the sampled chain and nothing richer is available to mean anything.
++    """
++    out = []
++    for piece in str(spec).split(','):
++        piece = piece.strip()
++        if not piece:
++            continue
++        if '-' in piece[1:]:
++            lo, hi = piece.split('-', 1)
++            lo, hi = int(lo), int(hi)
++            if hi < lo:
++                raise ValueError(f'residue range {piece} runs backwards')
++            out.extend(range(lo - 1, hi))
++        else:
++            out.append(int(piece) - 1)
++    if not out:
++        raise ValueError(f'no residues in {spec!r}')
++    return sorted(set(out))
++
++
++class group_distance(Potential):
++    '''
++        Pull or push two groups of residues to a chosen separation.
++
++        partialT is isotropic noise: it samples NEAR a reference and cannot be
++        told to sample ALONG a coordinate. This is the along part -- the
++        collective variable is the distance between two groups' centres of
++        mass, and the potential is quadratic in the error, so the gradient
++        points down the coordinate and its size falls off as the target is
++        reached.
++
++        Written for proteinCAD. Follows Diff-Switch (Omidi et al., 2026) in
++        biasing sampling along a user-chosen collective variable rather than
++        letting the second conformation arrive by luck.
++
++        group_a, group_b  one-based inclusive residue ranges, `1-75`
++        target            the separation wanted, in angstroms
++        weight            how hard, as every other potential here means it
++    '''
++
++    def __init__(self, group_a, group_b, target, weight=1):
++        self.a = _residue_set(group_a)
++        self.b = _residue_set(group_b)
++        self.target = float(target)
++        self.weight = float(weight)
++
++    def compute(self, xyz):
++        Ca = xyz[:, 1]
++        a = Ca[self.a].mean(dim=0)
++        b = Ca[self.b].mean(dim=0)
++        separation = torch.linalg.norm(b - a)
++        # Negative: the manager MAXIMISES along the gradient, so the potential
++        # has to be largest when the error is smallest.
++        return -1 * self.weight * (separation - self.target) ** 2
++
++
++class group_rotation(Potential):
++    '''
++        Turn one group against another about a named axis, to a chosen angle.
++
++        The reason there are two of these and not one: Diff-Switch's own
++        documented failure was a centre-of-mass collective variable that missed
++        an inter-domain rotation, because two domains can turn against each
++        other without their centres moving apart. A distance cannot see that
++        motion; this can.
++
++        The angle is measured between the two groups' centres of mass as seen
++        from a point ON THE AXIS, after projecting out the component along it,
++        so it is the rotation about that axis and nothing else.
++
++        `origin` is REQUIRED and it is the hinge. It cannot be defaulted to the
++        centroid of the two groups, which was the first thing tried here and is
++        degenerate: the joint centroid lies on the line between the two centres
++        by construction, so the two projected vectors are always antiparallel,
++        the angle is always 180 degrees and the gradient is always zero. The
++        potential ran, reported a sensible-looking value, and moved nothing.
++        Pass the hinge: `normal_modes` returns the residues that pivot as
++        `hinges`, and their centroid is the point to use.
++
++        atan2 rather than arccos: arccos has an infinite derivative where the
++        vectors line up, which is where a hinge at its limit sits, and a
++        potential that returns inf there takes the whole sample with it.
++
++        group_a, group_b   one-based inclusive residue ranges
++        axis_x/y/z         the axis to turn about; need not be normalised
++        origin_x/y/z       a point on that axis -- the hinge
++        target             the angle wanted, in DEGREES
++    '''
++
++    # Below this the group centre sits on the axis itself, so it has no
++    # direction about it and the angle is not defined. Refused rather than
++    # returned as zero, which is indistinguishable from "already on target".
++    MIN_LEVER = 1.0
++
++    def __init__(self, group_a, group_b, target, origin_x, origin_y, origin_z,
++                 axis_x=0.0, axis_y=0.0, axis_z=1.0, weight=1):
++        self.a = _residue_set(group_a)
++        self.b = _residue_set(group_b)
++        self.target = math.radians(float(target))
++        self.weight = float(weight)
++        self.axis = [float(axis_x), float(axis_y), float(axis_z)]
++        if (self.axis[0] ** 2 + self.axis[1] ** 2 + self.axis[2] ** 2) < 1e-12:
++            raise ValueError('group_rotation needs an axis with a direction')
++        self.origin = [float(origin_x), float(origin_y), float(origin_z)]
++
++    def compute(self, xyz):
++        Ca = xyz[:, 1]
++        axis = torch.tensor(self.axis, dtype=Ca.dtype, device=Ca.device)
++        axis = axis / torch.linalg.norm(axis)
++        origin = torch.tensor(self.origin, dtype=Ca.dtype, device=Ca.device)
++        va = Ca[self.a].mean(dim=0) - origin
++        vb = Ca[self.b].mean(dim=0) - origin
++        # Only the part perpendicular to the axis turns about it.
++        pa = va - torch.dot(va, axis) * axis
++        pb = vb - torch.dot(vb, axis) * axis
++        if float(torch.linalg.norm(pa)) < self.MIN_LEVER \
++                or float(torch.linalg.norm(pb)) < self.MIN_LEVER:
++            raise ValueError(
++                'group_rotation: a group centre sits on the axis, so it has no angle '
++                'about it. Give an origin on the hinge rather than inside a domain.')
++        cos = torch.dot(pa, pb)
++        sin = torch.dot(axis, torch.linalg.cross(pa, pb))
++        angle = torch.atan2(sin, cos)
++        # Wrapped into (-pi, pi] so a target just the other side of the turn is
++        # a small error rather than most of a revolution.
++        error = torch.atan2(torch.sin(angle - self.target),
++                            torch.cos(angle - self.target))
++        return -1 * self.weight * error ** 2
++
++
+ implemented_potentials = { 'monomer_ROG':          monomer_ROG,
+                            'binder_ROG':           binder_ROG,
+                            'dimer_ROG':            dimer_ROG,
+@@ -464,7 +603,12 @@ implemented_potentials = { 'monomer_ROG':          monomer_ROG,
+                            'interface_ncontacts':  interface_ncontacts,
+                            'monomer_contacts':     monomer_contacts,
+                            'olig_contacts':        olig_contacts,
+-                           'substrate_contacts':    substrate_contacts}
++                           'substrate_contacts':    substrate_contacts,
++                           # proteinCAD: directed sampling along a named
++                           # coordinate, for a second conformation that is
++                           # chosen rather than hoped for.
++                           'group_distance':       group_distance,
++                           'group_rotation':       group_rotation}
+ 
+ require_binderlen      = { 'binder_ROG',
+                            'binder_distance_ReLU',

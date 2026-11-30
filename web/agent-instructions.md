@@ -780,6 +780,43 @@ So make the second state a sampled conformation rather than a placed one:
     samples apart along a chosen coordinate -- the distance between the two
     domains' centres is the usual one, and `residue_geometry` and
     `measure_structure` give you it.
+  * **Better: bias the sampling, rather than sampling and filtering.**
+    `partialT` is isotropic noise. It samples NEAR the reference and cannot be
+    told to sample ALONG the hinge coordinate, so the second conformation
+    arrives by luck and the luck gets worse as the displacement you need grows.
+    Two guiding potentials make the coordinate explicit, and `partial` accepts
+    guiding potentials:
+
+        type:group_distance,weight:1,group_a:1-75,group_b:76-148,target:30
+        type:group_rotation,weight:1,group_a:1-75,group_b:76-148,target:40,
+        origin_x:..,origin_y:..,origin_z:..,axis_x:..,axis_y:..,axis_z:..
+
+    Set `guideScale` (2 is a sane start; the default of 10 pulls a backbone
+    apart). Residue ranges are one-based and inclusive.
+
+    Two coordinates and not one, because Diff-Switch's own documented failure
+    was a centre-of-mass CV that missed an inter-domain rotation: two domains
+    can turn against each other without their centres moving apart at all.
+    `group_distance` cannot see that motion and `group_rotation` can.
+
+    **Compose `group_rotation` with `normal_modes`.** It returns the pivoting
+    residues as `hinges`; their centroid is the `origin` and the soft mode's
+    axis is the axis. The origin is REQUIRED and there is no default, because
+    the obvious one is wrong: the centroid of the two groups lies on the line
+    between their centres, which makes the angle 180 degrees always and the
+    gradient zero always -- the potential runs, reports a sensible number and
+    moves nothing. That is checked for and refused in the spec.
+
+    What `group_rotation` does NOT see: it measures the ORBIT of a group's
+    centre about the axis, so a domain spinning about its own centre moves
+    neither coordinate. A hinge swings, so this is right for one; an axle
+    turning in place is not covered by either.
+
+    **These two are not upstream RFdiffusion.** They are patched into the
+    model image, so a deployment running an older image rejects them with
+    RFdiffusion's own "not one of the implemented potentials". If that is what
+    comes back, the image needs rebuilding and that is not something you can
+    do -- say so and stop, rather than working around it.
   * Or exploit a repeat. The published two-state hinges are built on designed
     helical repeat proteins, where the second state is the first one shifted
     along its own repeat axis: because the shift maps the repeat onto itself,
