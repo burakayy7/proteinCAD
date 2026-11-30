@@ -699,16 +699,63 @@ sum. Default 1.
 
 For a hinge meant to sit closed:
 `fold_design(states=[{"file": closed, "weight": 1}, {"file": open, "weight": -0.5}])`.
-Start near -0.5. A negative weight equal in size to the positive one asks one
-sequence both to fit a state and to break a state very like it, which comes back
-with a much lower confidence -- measured on apo calmodulin, 30 Nov 2026: weights
-[1, 1] scored 1.4205 and 1.4091 against the two states (level, which is what
-compatibility looks like), [1, -1] on the same seed scored 2.7898 and 2.9443, so
-the negatively weighted state became the worse of the two. Those are MPNN
-autoregressive scores, lower better, not fold checks.
+
+**The useful range is narrow and the cost is steep.** Measured on a 40-degree
+calmodulin hinge, 30 Nov 2026, as the second state's weight went +1, 0, -0.5,
+-1, with the same seed every time:
+
+    weight on state 2     +1       0     -0.5      -1
+    margin between states  0.0060  0.0146  0.0601  0.0906
+    its shuffled control   0.0859  0.0685  0.0631  0.0293
+    realized              -0.0799 -0.0539 -0.0030 +0.0613
+    the design's own score  0.938   0.971   1.184   3.545
+
+So the weight does reach the model and its sign is not inverted -- the margin
+rises as the weight falls. But only -1 produced a margin its own shuffled
+control did not also produce, and only just, while the sequence stopped being
+protein-like (0.938 to 3.545 is a sequence no longer worth folding). **At -0.5
+the design showed no preference that shuffling its own residues did not show.**
+A negative weight equal in size to the positive one asks one sequence both to
+fit a state and to break a state very like it, which is near a contradiction.
+
+So: never report a weight as a preference. Report `preference`.
+
+**`preference`, on every design of a multi-state job, is the measurement the
+weight does not make for itself.** It scores that design against each state on
+ITS OWN FILE -- the one number here that the states sharing a file cannot
+distort -- and against several shuffles of itself:
+
+    states           one score per state; lowest is the one the sequence suits
+    prefers          which state that is
+    margin           how far clear of the next
+    control          the same margin for shuffles of this sequence, mean and
+                     spread. Composition held, arrangement destroyed
+    realized         margin minus the control's. THIS is the number
+    verdict          the reading, in words
+
+Read `realized`, never `margin`. A margin the control reproduces belongs to the
+two backbones -- one conformation is simply easier to write any sequence for --
+and not to your design. `verdict` says `within noise` when `realized` does not
+clear the control's scatter plus the decoding-order spread, and that is the
+common case. Say "within noise" when it says so; do not quote the margin
+instead.
+
+It is a mean negative log likelihood per residue, lower better. NOT a free
+energy, not an affinity, not a fold check -- and it comes from the same model
+family that chose the sequence, which is the weakest evidence there is. That is
+why the control sits beside it. On a LigandMPNN design it carries a `caveat`:
+the scorer is ProteinMPNN, which cannot see the ion, so the number is backbone
+preference only.
 
 The reply says `weights` and `weights_by_state` back. Report those, not what you
 meant to ask for.
+
+**The states go into the file clear of one another.** They are alternatives, not
+an assembly, and they used to go in at their own coordinates -- which for two
+conformations of one protein means superposed, with each residue encoded beside
+a ghost copy of itself. They are now translated apart, which is what makes an
+ion in one state belong to that state. `keep_states_superposed` puts them back
+and is only for reproducing a design made before this.
 
 Weights need `sequencer: proteinmpnn`. LigandMPNN runs through Foundry's
 sampler, which ties chains by name and takes no per-chain coefficient, so a
@@ -884,6 +931,71 @@ What it still cannot tell you: whether the ion BINDS. The sum is geometry. There
 is no affinity number in this build. And it cannot see whether the geometry was
 an input -- `fixedAtoms` and `motifAtoms` are run settings and live in the job,
 not in the file -- so it says so every time and you go and look.
+
+AN ION-GATED HINGE IS A CONDITIONAL CROSSLINK, NOT A TRIGGER
+
+The archetype this tool was built for, and the one most often described wrongly.
+
+An ion-gated hinge is ONE chain that is held closed while an ion is bound across
+the hinge and free to open when it is not. The ion is a STAPLE: it sits in the
+interface and holds the two lobes together by coordinating donors from BOTH of
+them at once. It is not a trigger, not a signal and not allosteric -- nothing is
+transmitted anywhere, nothing changes conformation in response to a message.
+Take the staple out and what it was holding is no longer held. That is the whole
+mechanism, and saying it that way tells you what to build and what to measure.
+
+Three consequences. Each one kills a design that ignores it.
+
+1.  **The donors must span the hinge.** Six oxygens all from one lobe coordinate
+    beautifully and staple nothing: perfect bond-valence sum, textbook
+    coordination number, holds two lobes together not at all. `metal_site` with
+    `across` set to one lobe is the check and `across_split` is the number,
+    which is why it leads that verdict. The campaign in the section above
+    designed five donors spanning both domains and the prediction kept three,
+    all on one domain. The staple was not there.
+
+2.  **The site must not survive in the open state.** If the open conformation
+    coordinates the ion just as well, the ion does not select the closed state
+    and there is no gate -- you have built an ion-binding protein with a hinge,
+    which is two facts and no mechanism. So the ion goes into the closed
+    state's file ONLY, and the open state is asked for without it.
+
+3.  **The sequence has to prefer closed-with-ion over open-without-ion.** That
+    is now one job. The states go into the file clear of one another, and
+    LigandMPNN conditions each residue on the ligand atoms nearest it, so an ion
+    present only in the closed state makes that state holo and the open state
+    apo in a single tied job -- with no weights at all:
+
+        fold_design(states=[{"file": closed_with_ion}, {"file": open_no_ion}],
+                    sequencer="ligandmpnn")
+
+    That is a preference by CONTEXT instead of by coefficient, and it keeps the
+    model that can see the ion. Prefer it for an ion site. A negative weight is
+    the route when there is nothing bound to tell the states apart -- and it is
+    refused with LigandMPNN, which takes no per-chain coefficient here.
+    Either way `preference` is what says whether it worked.
+
+The order to build it in, and nothing here is skippable:
+
+    a backbone around the ion     RFdiffusionAA or RFdiffusion3, the two that
+                                  can see a ligand while they draw
+    the second state              SAMPLED, never typed. `mode: partial` with
+                                  group_distance or group_rotation, aimed with
+                                  the axis `normal_modes` gives as a hinge. A
+                                  rotation you typed in is refused by
+                                  fold_design now, and rightly
+    one sequence, both states     fold_design as above
+    did it prefer one             `preference` on every design: `realized` and
+                                  `verdict`, not `margin`
+    is the staple real            metal_site with `across`, on the PREDICTED
+                                  closed state. On the designed file it
+                                  measures your own input
+    did it switch                 predict with the ion and without, then
+                                  switch_evidence with a decoy
+
+What you still cannot say: how tightly the ion binds. There is no affinity in
+this build, so the geometry being right is the strongest claim available. Say
+that, rather than letting a bond-valence sum stand in for a binding constant.
 
 WHETHER IT SWITCHED: `switch_evidence`
 
