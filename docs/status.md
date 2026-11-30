@@ -67,33 +67,78 @@ was a rotation the agent had typed in; that is why `switch_evidence` exists.
 
 ### The intra-chain ion-gated hinge, 30 November
 
-Five changes, of which three are live here and two are not.
-
 | | state |
 |---|---|
-| Per-state `weight` on `fold_design`, negatives meaningful | **live**, and the only one checked against a real model |
-| `fold_design` refuses a rigid-body-only state pair unless a weight is negative | **live** |
-| `metal_site` — donors, coordination number, bond-valence sum, `across_split` | **live** |
-| `group_distance` / `group_rotation` guiding potentials | implemented and gradient-tested, **not live**: needs `deploy/aws/worker/build.sh image` |
+| Per-state `weight` on `fold_design`, negatives meaningful | in the tree, measured against a real model |
+| `fold_design` refuses a rigid-body-only state pair unless a weight is negative | in the tree |
+| `metal_site` — donors, coordination number, bond-valence sum, `across_split` | in the tree |
+| States translated apart in the joined file, `keep_states_superposed` to undo | in the tree; **needs `cdk deploy`** to reach the hosted API, since it is `design.py` and so runs in the Lambda |
+| `preference` on every multi-state design — realized preference against a shuffled control | in the tree; **needs an image rebuild**, since it is `colab_worker.py` |
+| `group_distance` / `group_rotation` guiding potentials | implemented and gradient-tested; **needs an image rebuild** |
 | Boltz-2 | **not started**; plan only, [`boltz2-plan.md`](boltz2-plan.md) |
 
-The weight is the one with a number on it. ProteinMPNN was installed locally
-(CPU, in a throwaway venv) and a real two-state job run twice over apo
-calmodulin — 1CFC models 1 and 2, 148 tied positions, seed 37, T = 0.1:
+**Nothing in this section has run on the hosted deployment.** `cdk deploy` and
+`deploy/aws/worker/build.sh image` were both prepared and reviewed on 30 Nov —
+the CDK diff is asset-hash churn only, no resource or permission changes — but
+the deploy was not run, so the live site is still on the previous Lambda and the
+`build-25` image.
 
-| weights | score | sequence, first 40 |
+#### What the weight actually does
+
+The measurement that matters, because it is the one that stops `weight: -0.5`
+being read as "prefers closed". ProteinMPNN installed locally (CPU, throwaway
+venv — the code it exercises is the tree's own `colab_worker.ProteinMPNN`, which
+runs anywhere). Apo calmodulin 1CFC model 1, 148 residues, against the same
+chain bent 40° about z through residue 76 — a **typed** second state, used here
+to test the weight mechanism and not as a design. States separated, seed 37,
+T = 0.1, scored with ProteinMPNN `--score_only` over 8 decoding orders, control
+the mean of 5 shuffles of each design:
+
+| weight on state 2 | design's own score | state 0 | state 1 | margin | control ± spread | realized |
+|---|---|---|---|---|---|---|
+| `+1` | 0.938 | 0.9801 | 0.9862 | 0.0060 | 0.0859 ± 0.0511 | −0.0799 |
+| `0` | 0.971 | 1.0130 | 1.0276 | 0.0146 | 0.0685 ± 0.0372 | −0.0539 |
+| `−0.5` | 1.184 | 1.1875 | 1.2477 | 0.0601 | 0.0631 ± 0.0360 | −0.0030 |
+| `−1` | 3.545 | 3.5022 | 3.5928 | 0.0906 | 0.0293 ± 0.0281 | **+0.0613** |
+
+The margin rises monotonically as the weight falls, so the weight reaches the
+model and its sign is not inverted. But only `−1` beat its own shuffled control,
+and only just — +0.0613 against 0.0559 of noise — while the sequence stopped
+being protein-like. **At `−0.5` the design showed no preference that shuffling
+its own residues did not show.** So a negative weight is a real mechanism with a
+narrow useful range on a pair this similar, and the honest reading of a weighted
+job is `preference`, not the weight.
+
+Sequences from the two-state job at `[1, 1]` and `[1, -1]`, both **real
+ProteinMPNN** through `colab_worker.ProteinMPNN` (seed 37, T = 0.1, 148 tied
+positions, states separated):
+
+| weights | mpnn_score | sequence |
 |---|---|---|
-| `[1, 1]` | 0.7647 | `LLRLTEEEIQRIYEVFKKYDHNKDNTANFTELHLILRDL` |
-| `[1, -0.5]` | 0.978 | `MNQLTPEEKETLRKVFLSYDNNQDQTVNFSDLGKILASL` |
+| `[1, 1]` | 0.9378 | `PNELTPEEKEKIYKAFKKYDKDGDGTITFEDLKKILESLGINLSDEEIEKIKKELNKDGKGTINFEELLKIYQRYFGENSPRKKLLEEFKKYDKDKDGFITVEELKKAIKDMGLPVTDEEIEEILKKLNVEKDGKVPAEPVVELLVGP` |
+| `[1, -1]` | 3.4800 | `WYRVLSCHAYELYPIAPYFLVMINKGRAIWKDLRAQLDMTPSWWIMYIDNDHEVSHELDNWEGGDWIDQRMFTMMYAPEGRPDDAVTWCASCMAFRMEQRCIHPASVCHVPAYGKYMEMWITQYKCDYSGFENKHPHCGRMCHCTICQ` |
 
-and, scoring each design against each state separately with LigandMPNN,
-`[1,1]` gave 1.4205 and 1.4091 (level — compatibility) while `[1,-1]` gave
-2.7898 and 2.9443, so the negatively weighted state became the worse of the
-two. The sign is not inverted.
+The first is a recognisable EF-hand (`FKKYDKDGDGTITFEDL`). The second is not a
+protein — cysteine- and tryptophan-rich, no helical pattern — which is what a
+design score of 3.48 looks like written out.
 
-**Nothing of this has run on the hosted deployment.** The weight reaches
-ProteinMPNN through `colab_worker.py`, which is in the image, so the hosted
-path needs a rebuild and a new machine before any of it is true out there.
+#### The states were superposed, and now are not
+
+Found while checking whether an ion could make one state holo and the other apo.
+`fold_design` merged the states by rewriting the chain id and nothing else, so
+two conformations of one protein went in at their deposited coordinates — on top
+of each other. Measured on the 40° hinge above: **73 of 144 residues at exactly
+0.00 Å from their own counterpart**, 76 within 2 Å, and a mean of **18.9 of each
+residue's 48 nearest neighbours belonging to the other state**. ProteinMPNN
+builds one k-nearest graph across every chain in a file, so two fifths of the
+graph was a contact the model never saw in training.
+
+They are now translated apart by one ångström more than the largest state's own
+bounding-box diagonal, which is what makes every intra-state distance smaller
+than every cross-state one. After: zero foreign neighbours, and the move is
+rigid to 1e-14 Å, so no state's own score changes. Every multi-state design
+before 30 Nov ran on the superposed geometry, including the 29 Nov calcium
+hinge; `keep_states_superposed` reproduces it.
 
 ## The hosted deployment
 
