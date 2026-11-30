@@ -1,0 +1,4 @@
+id: rotary-motor
+goal: "A de novo protein rotary motor: a rotor, an axle, and eventually a stator"
+metric: rmsd_to_backbone
+better: lower
