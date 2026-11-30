@@ -1458,6 +1458,36 @@
       "cost": "none"
     },
     {
+      "name": "metal_site",
+      "description": "Is this ion actually coordinated, and does its shell reach BOTH sides?\n\nThe instrument for the thresholds this brief has been quoting at you. Calcium\nwants six to eight oxygens at about 2.4 angstroms and CheckMyMetal reads a site\nby bond-valence sum -- and until now nothing here computed a bond-valence sum,\na coordination number, or which side of a hinge the donors came from, so a\ndesign reported the distances that `fixedAtoms` had pinned and called that\nintact coordination geometry. Free, no GPU, no approval.\n\n`across` is the argument that matters and the reason to reach for this tool.\nName one side of the boundary -- the selection language, so `resi 1-75` or\n`chain A` -- and `across_split` says how many PROTEIN donors fall either side\nof it. **A shell with every donor on one side cannot close a hinge however\nwell it coordinates.** It will have a perfect bond-valence sum, a textbook\ncoordination number and ideal distances, and it will hold nothing together.\nThat is the first line of the verdict, before any other number. Waters are\ncounted apart and never count towards spanning: a water is not the other side\nof a hinge, and a designed backbone has none.\n\n`bond_valence_sum` is the sum of exp((R0 - Ri) / B) over the donors, B = 0.37,\nR0 per ion-donor pair from Brese & O'Keeffe (1991), which supplements Brown &\nAltermatt (1985). It lands near the ion's formal charge when the site is built\nright: too low and the shell is too far out or too sparse, too high and the\ndonors are packed closer than that ion holds them. For CALCIUM the reply reads\nit against CheckMyMetal's published band -- 1.7 to 2.3 acceptable, 1.4 to 2.6\nborderline. For every other ion the sum is reported WITHOUT a band, because\nCheckMyMetal's bands are set per ion and are not a fixed fraction of the formal\ncharge, so calcium's cannot be scaled across. Compare it with the formal charge\nyourself and say that is what you did.\n\nAn ion with no parameters here is refused by name rather than scored with a\nneighbour's R0, and `FE` is refused because it does not say which iron it is.\nBoth because a sum computed with the wrong R0 looks exactly like one computed\nwith the right one.\n\nWhat it does NOT tell you: whether the ion binds. A geometrically ideal shell\nis geometry. There is no affinity number in this build, and whether the site\nforms at all, what the ion pays to shed its water, and what the protein pays to\nhold the donors in place are free energies that are not in these coordinates.\nNor can it tell whether the geometry is an INPUT: if the ion and its donors\nwere held by `fixedAtoms` or `motifAtoms`, these distances are the ones that\nwere pinned and the tool is measuring its own input. That is a run setting and\nlives in the job, not in the file, so go and look before reading any of this as\na property of the design.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The workspace file to measure"
+          },
+          "ion": {
+            "type": "string",
+            "description": "The metal: its residue name (`CA`), or one of several as chain-name-number (`A-CA-301`)"
+          },
+          "across": {
+            "type": "string",
+            "description": "One side of the boundary the shell is meant to span, as chains or a selection (`resi 1-75`). `across_split` then says how many protein donors fall either side of it -- the measurement that decides whether an ion can staple a hinge."
+          },
+          "cutoff": {
+            "type": "number",
+            "description": "Furthest a donor may be, in angstroms. Default 3.0."
+          }
+        },
+        "required": [
+          "file",
+          "ion"
+        ]
+      },
+      "cost": "free"
+    },
+    {
       "name": "pore_profile",
       "description": "Is there a hole down the middle, and how wide is it?\n\nA rotary motor is a shaft through a ring, so whether the ring has a channel --\nand whether the shaft would fit it -- is the measurement that decides if a\ncandidate is worth anything. Sliced along the axis: in each slab, how close the\nnearest atom surface comes to the axis. The narrowest slab is the constriction.\n\n`open_diameter` is the number to compare against the thing meant to go through.\nA de novo four-helix axle is roughly 10-20 angstroms across, so a ring with a\n5-angstrom channel is closed however much it looks like a ring in a picture.\n\nOn a backbone with no side chains the channel reads several angstroms wider\nthan the threaded design will be -- the side chains are not there yet to narrow\nit. Treat a bare-backbone pore as an upper bound.",
       "parameters": {

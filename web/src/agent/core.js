@@ -1585,6 +1585,377 @@ function rigidSplit(closed, opened) {
   };
 }
 
+/**
+ * Bond-valence parameters, R0 in angstroms, for the ions a protein site holds.
+ *
+ * The bond-valence sum of a site is the sum of exp((R0 - Ri) / B) over its
+ * donors, and it lands near the ion's formal charge when the site is built
+ * right: too low and the shell is too far off or too sparse, too high and it is
+ * crowded. It is the one number that says whether a coordination shell is a
+ * coordination shell rather than some atoms that happen to be nearby.
+ *
+ *   B = 0.37 A, the universal value of Brown & Altermatt (1985), Acta Cryst.
+ *   B41, 244-247, used throughout Brese & O'Keeffe (1991), Acta Cryst. B47,
+ *   192-197.
+ *
+ * Every R0 below is read from Brese & O'Keeffe (1991), which supplements and
+ * largely retains Brown & Altermatt's values:
+ *
+ *   oxygen    Table 2, p. 195, "Recommended bond-valence parameters for
+ *             oxides, fluorides and chlorides". Oxidation-state specific.
+ *   nitrogen  Table 3, p. 195, "Bond-valence parameters for anions other than
+ *   sulfur    O, F, Cl" -- the N and S columns.
+ *
+ * Table 3 does not separate oxidation states. The paper takes the lowest
+ * common one and says why on p. 193: "Little is lost in this process as R is
+ * not very different for different oxidation states in sulfides (e.g. for the
+ * important case of Fe(II) and Fe(III) in sulfides)." So one N and one S value
+ * per element, used at whatever charge, on the authors' statement rather than
+ * on ours. The O values are not shared that way and are not shared here.
+ *
+ * Brese & O'Keeffe put the error at about 0.01 A in R0, which is 2.7% in the
+ * derived valence, and 0.05 A at 14% (p. 196). That is why the verdict reads
+ * the sum against a band and never as a precise number.
+ *
+ * Keyed by the residue name a PDB file gives the ion. An ion that is not here
+ * is refused BY NAME: the nearest parameter is not substituted, because a sum
+ * computed with the wrong R0 is a plausible-looking number that is wrong.
+ */
+const BOND_VALENCE = {
+  NA: { label: 'Na(I)', charge: 1, R0: { O: 1.803, N: 1.93, S: 2.28 } },
+  K: { label: 'K(I)', charge: 1, R0: { O: 2.13, N: 2.26, S: 2.59 } },
+  MG: { label: 'Mg(II)', charge: 2, R0: { O: 1.693, N: 1.85, S: 2.18 } },
+  CA: { label: 'Ca(II)', charge: 2, R0: { O: 1.967, N: 2.14, S: 2.45 } },
+  MN: { label: 'Mn(II)', charge: 2, R0: { O: 1.790, N: 1.87, S: 2.22 } },
+  FE2: { label: 'Fe(II)', charge: 2, R0: { O: 1.734, N: 1.86, S: 2.16 } },
+  FE3: { label: 'Fe(III)', charge: 3, R0: { O: 1.759, N: 1.86, S: 2.16 } },
+  CO: { label: 'Co(II)', charge: 2, R0: { O: 1.692, N: 1.84, S: 2.06 } },
+  NI: { label: 'Ni(II)', charge: 2, R0: { O: 1.654, N: 1.75, S: 2.04 } },
+  CU: { label: 'Cu(II)', charge: 2, R0: { O: 1.679, N: 1.61, S: 1.86 } },
+  CU1: { label: 'Cu(I)', charge: 1, R0: { O: 1.593, N: 1.61, S: 1.86 } },
+  ZN: { label: 'Zn(II)', charge: 2, R0: { O: 1.704, N: 1.77, S: 2.09 } },
+  CD: { label: 'Cd(II)', charge: 2, R0: { O: 1.904, N: 2.10, S: 2.35 } },
+};
+
+/** Brown & Altermatt's universal B, in angstroms. */
+const BOND_VALENCE_B = 0.37;
+
+/**
+ * PDB's `FE` does not say which iron it is, and the two differ by 0.025 A in
+ * R0 to oxygen -- about 7% in the sum, which is half the width of the band the
+ * verdict reads it against. Refused by name rather than guessed.
+ */
+const AMBIGUOUS_IONS = { FE: ['FE2', 'FE3'] };
+
+/**
+ * What a well-built site's bond-valence sum is allowed to be, from
+ * CheckMyMetal -- Zheng, Chordia, Cooper, Chruszcz, Muller, Sheldrick & Minor
+ * (2014), Nature Protocols 9, 156-170.
+ *
+ * CALCIUM ONLY, and deliberately. CheckMyMetal's bands are set per ion and are
+ * NOT a fixed fraction of the formal charge: its acceptable windows run about
+ * +/-30% for Na and K, +/-15% for Mg and Ca, +/-20% for Mn and Fe(II), and
+ * +/-10% for Fe(III). Turning calcium's band into a percentage and applying it
+ * to zinc would invent a threshold and give it a citation it does not have, so
+ * the sum is reported for every parameterised ion and read against a band only
+ * where the band is in hand. Anything else is a number without a threshold,
+ * and the reply says so rather than inventing one.
+ */
+const BVS_BANDS = {
+  CA: { acceptable: [1.7, 2.3], borderline: [1.4, 2.6] },
+};
+
+/** Which elements count as donors to a metal in a protein. */
+const METAL_DONORS = new Set(['O', 'N', 'S']);
+
+/**
+ * An ion's coordination shell: who donates to it, how well, and from which side.
+ *
+ * The brief has told the agent for a while that calcium wants six to eight
+ * oxygens at about 2.4 A and that CheckMyMetal reads a site by bond-valence
+ * sum, and nothing in this build computed a bond-valence sum, a coordination
+ * number, or which side of a hinge the donors came from. So the agent reported
+ * the distances that `fixedAtoms` had pinned and called the result intact
+ * coordination geometry. That is the one documented failure this prevents.
+ *
+ * `across` is the argument that matters. An ion meant to staple a hinge shut
+ * has to be held by BOTH sides of it: a shell with every donor on one side is
+ * a perfectly good calcium site that cannot close anything, and it scores just
+ * as well on every other number here. So the split is reported first and the
+ * verdict leads with it.
+ */
+ACTIONS.metal_site = (request) => {
+  const structure = parse(request);
+  const asked = String(request.ion || '').trim();
+  if (!asked) {
+    throw new Fault('`ion` names the metal: its residue name (`CA`), or a particular one '
+      + 'as chain-name-number (`A-CA-301`) when the file holds several');
+  }
+  const cutoff = request.cutoff === undefined || request.cutoff === null || request.cutoff === ''
+    ? 3.0 : Number(request.cutoff);
+  if (!Number.isFinite(cutoff) || cutoff <= 0) {
+    throw new Fault(`\`cutoff\` is a distance in angstroms, not ${JSON.stringify(request.cutoff)}`);
+  }
+
+  // Which ion. A file with two calciums and no way to say which is a file this
+  // cannot answer about, so it lists them rather than picking the first.
+  const wanted = asked.toUpperCase();
+  const parts = wanted.split('-').filter(Boolean);
+  const found = [];
+  for (let i = 0; i < structure.residues.length; i++) {
+    const res = structure.residues[i];
+    if (res.kind !== Kind.ION && res.kind !== Kind.LIGAND) continue;
+    const chain = structure.chains[res.chainIndex];
+    const id = chain ? chain.id : '?';
+    const label = `${id}-${res.name}-${res.seq}`;
+    if (res.name.toUpperCase() === wanted || label.toUpperCase() === wanted
+      || (parts.length === 3 && parts[0] === id.toUpperCase()
+        && parts[1] === res.name.toUpperCase() && parts[2] === String(res.seq))) {
+      found.push({ index: i, label, name: res.name.toUpperCase(), res });
+    }
+  }
+  if (!found.length) {
+    const present = [...new Set(structure.residues
+      .filter((r) => r.kind === Kind.ION)
+      .map((r) => r.name.toUpperCase()))];
+    throw new Fault(`this structure has no ion called ${JSON.stringify(asked)}. `
+      + (present.length ? `It holds ${present.join(', ')}.`
+        : 'It holds no ions at all -- a design built around one has to have the ion in the '
+          + 'file before its site can be measured, and a backbone from a model that cannot '
+          + 'see ligands will not have one.'));
+  }
+  if (found.length > 1) {
+    throw new Fault(`this structure holds ${found.length} of ${wanted}: `
+      + `${found.map((f) => f.label).join(', ')}. Name one of them, as chain-name-number, `
+      + 'because a shell measured over the wrong one is a shell measured over the wrong one '
+      + 'and nothing in the answer would say so.');
+  }
+
+  const ion = found[0];
+  const parameters = BOND_VALENCE[ion.name];
+  if (!parameters) {
+    const alternatives = AMBIGUOUS_IONS[ion.name];
+    if (alternatives) {
+      throw new Fault(`${ion.name} does not say which oxidation state this is, and the `
+        + `bond-valence parameters differ between ${alternatives.join(' and ')}. A sum `
+        + 'computed with the wrong one is a plausible number that is wrong, so this is '
+        + `refused rather than guessed. Name the ion as ${alternatives.join(' or ')} in `
+        + 'the file.');
+    }
+    throw new Fault(`no bond-valence parameters here for ${ion.name}. This build ships `
+      + `${Object.keys(BOND_VALENCE).join(', ')}, read from Brese & O'Keeffe (1991). The `
+      + 'nearest value is NOT substituted, because a bond-valence sum computed with the '
+      + 'wrong R0 looks exactly like one computed with the right one. Measure the '
+      + 'distances with `measure` and read them yourself, or add the parameters.');
+  }
+
+  // The ion's own atom. An ion residue is one atom; if a file gives it more,
+  // the first is the metal and the rest are not donors to it.
+  const at = ion.res.start;
+  const ix = structure.x[at];
+  const iy = structure.y[at];
+  const iz = structure.z[at];
+
+  const side = request.across === undefined || request.across === null || request.across === ''
+    ? null : partOf(structure, request.across, 'across');
+
+  const donors = [];
+  let waters = 0;
+  for (let i = 0; i < structure.residues.length; i++) {
+    if (i === ion.index) continue;
+    const res = structure.residues[i];
+    const chain = structure.chains[res.chainIndex];
+    for (let a = res.start; a <= res.end; a++) {
+      if (structure.element[a] === ELEMENT_H) continue;
+      const element = elementSymbol(structure.element[a]);
+      if (!METAL_DONORS.has(element)) continue;
+      const dx = structure.x[a] - ix;
+      const dy = structure.y[a] - iy;
+      const dz = structure.z[a] - iz;
+      const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (distance > cutoff) continue;
+      const R0 = parameters.R0[element];
+      if (R0 === undefined) {
+        throw new Fault(`${parameters.label} has no bond-valence parameter here for a `
+          + `${element} donor, and ${chain ? chain.id : '?'}${res.seq} ${res.name} offers `
+          + `one at ${round(distance, 2)} A. Refused rather than left out of the sum, `
+          + 'because a donor silently dropped lowers the total and reads as a site that is '
+          + 'merely too loose.');
+      }
+      if (res.kind === Kind.WATER) waters++;
+      donors.push({
+        atom: structure.atomName[a],
+        residue: `${chain ? chain.id : '?'}${res.seq}`,
+        residue_name: res.name,
+        element,
+        distance: round(distance, 2),
+        valence: Math.exp((R0 - distance) / BOND_VALENCE_B),
+        water: res.kind === Kind.WATER,
+        side: side ? (side.residues.includes(i) ? 'in' : 'out') : null,
+      });
+    }
+  }
+  donors.sort((a, b) => a.distance - b.distance);
+
+  const sum = donors.reduce((total, donor) => total + donor.valence, 0);
+  const reply = {
+    ion: { label: ion.label, name: ion.name, read_as: parameters.label,
+           formal_charge: parameters.charge },
+    cutoff,
+    donors: donors.map((d) => ({
+      residue: d.residue, residue_name: d.residue_name, atom: d.atom,
+      element: d.element, distance: d.distance,
+      bond_valence: round(d.valence, 3),
+      ...(side ? { side: d.side } : {}),
+      ...(d.water ? { water: true } : {}),
+    })),
+    coordination_number: donors.length,
+    bond_valence_sum: round(sum, 2),
+    bond_valence: {
+      B: BOND_VALENCE_B,
+      R0: parameters.R0,
+      source: "R0 from Brese & O'Keeffe (1991), Acta Cryst. B47, 192-197 -- Table 2 for "
+        + 'oxygen, Table 3 for nitrogen and sulfur; B = 0.37 A from Brown & Altermatt '
+        + '(1985), Acta Cryst. B41, 244-247. Sum of exp((R0 - Ri) / B) over the donors '
+        + `within ${cutoff} A.`,
+    },
+  };
+  if (waters) {
+    reply.waters_among_donors = waters;
+    reply.waters_note = `${waters} of these donors are water. They count in the sum, and `
+      + 'they should -- a real site is often completed by water. But a designed backbone '
+      + 'has no water in it, so a design whose shell is made up by water here is a design '
+      + 'whose shell is short by that many protein donors.';
+  }
+
+  const band = BVS_BANDS[ion.name];
+  if (band) {
+    reply.bond_valence_band = {
+      ...band,
+      verdict: sum >= band.acceptable[0] && sum <= band.acceptable[1] ? 'acceptable'
+        : (sum >= band.borderline[0] && sum <= band.borderline[1] ? 'borderline' : 'outside'),
+      source: 'CheckMyMetal -- Zheng, Chordia, Cooper, Chruszcz, Muller, Sheldrick & Minor '
+        + '(2014), Nature Protocols 9, 156-170.',
+    };
+  } else {
+    reply.bond_valence_band = null;
+    reply.bond_valence_band_note = `the published CheckMyMetal band for ${parameters.label} `
+      + 'is not in this build -- its bands are set per ion and are NOT a fixed fraction of '
+      + "the formal charge, so calcium's cannot be scaled to this ion without inventing a "
+      + `threshold. Read ${round(sum, 2)} against the formal charge of `
+      + `${parameters.charge} yourself, and against CheckMyMetal if you have it.`;
+  }
+
+  if (side) {
+    // Counted over PROTEIN donors only. A water on the far side of the boundary
+    // is not the far side holding the ion -- it is a water -- and counting it
+    // turns a shell buried in one domain into one that reads as spanning both.
+    // That is the exact mistake this field exists to stop, so it is not made
+    // here: the waters are reported beside the split and never inside it.
+    const protein = donors.filter((d) => !d.water);
+    const inside = protein.filter((d) => d.side === 'in').length;
+    const outside = protein.length - inside;
+    reply.across = side.label;
+    reply.across_split = {
+      [`${side.label}`]: inside,
+      elsewhere: outside,
+      water: donors.length - protein.length,
+      spans: inside > 0 && outside > 0,
+    };
+  }
+
+  reply.verdict = metalVerdict(reply, parameters, side, sum, donors);
+  reply.not_computed = [
+    'No binding affinity. A bond-valence sum says the geometry of this shell is or is not '
+      + 'what that ion makes; it is not a dissociation constant and does not become one. '
+      + 'There is no affinity number anywhere in this build.',
+    'A geometrically ideal shell is NOT evidence that the ion binds. Whether the site is '
+      + 'formed in the first place, what it costs to desolvate the ion, and what the '
+      + 'protein pays to hold the donors in place are all free energies, and none of them '
+      + 'is in these coordinates.',
+    'Whether this geometry is an input. If the ion and its donors were held by '
+      + '`fixedAtoms` or `motifAtoms` in the run that made this file, these distances are '
+      + 'the ones that were pinned and this tool is measuring its own input. That cannot '
+      + 'be read off a structure -- those are run settings, and they live in the job spec '
+      + 'rather than in the file -- so check the job before reading any of this as a '
+      + 'property of the design.',
+  ];
+  return reply;
+};
+
+/** The reading, in the order that stops a one-sided shell passing for a staple. */
+function metalVerdict(reply, parameters, side, sum, donors) {
+  const lines = [];
+  if (!donors.length) {
+    return [`Nothing donates to ${reply.ion.label} within ${reply.cutoff} A: no oxygen, `
+      + 'nitrogen or sulfur is close enough to coordinate it. There is no site here.'];
+  }
+  // First, because it is what decides whether this ion can do the job it is in
+  // the design to do. A shell can be perfect and still hold nothing together.
+  if (side) {
+    const split = reply.across_split;
+    const inside = split[side.label];
+    if (!split.spans) {
+      lines.push(`EVERY protein donor is on ${inside ? 'one side' : 'the far side'} of `
+        + `${side.label}: ${inside} in, ${split.elsewhere} out`
+        + (split.water ? `, and ${split.water} water` : '')
+        + '. An ion coordinated from one side only cannot staple a hinge shut however well '
+        + 'it is coordinated -- it is bound to one part and the other is not holding it. '
+        + 'Whatever the sum below says, this site does not couple the two parts.'
+        + (split.water
+          ? ' The water does not change that: a water is not the other side of a hinge, '
+            + 'and it is not in a designed backbone at all.'
+          : ''));
+    } else {
+      lines.push(`The shell spans ${side.label}: ${inside} protein donors from it and `
+        + `${split.elsewhere} from elsewhere`
+        + (split.water ? `, besides ${split.water} water` : '')
+        + '. That is the arrangement an ion needs to hold '
+        + 'two parts together -- a necessary condition and not a sufficient one, since '
+        + 'nothing here says the two parts would be apart without the ion.');
+    }
+  } else {
+    lines.push('No `across` was given, so nothing here says whether this shell spans '
+      + 'anything. For an ion meant to hold two parts together that is the question, and '
+      + 'it is the one measurement this reply does not contain: pass `across` naming one '
+      + 'side of the boundary.');
+  }
+
+  const band = reply.bond_valence_band;
+  if (band) {
+    if (band.verdict === 'acceptable') {
+      lines.push(`Bond-valence sum ${reply.bond_valence_sum}, inside CheckMyMetal's `
+        + `acceptable ${band.acceptable[0]} to ${band.acceptable[1]} for `
+        + `${parameters.label}. The shell is the right size at the right distances.`);
+    } else if (band.verdict === 'borderline') {
+      lines.push(`Bond-valence sum ${reply.bond_valence_sum}, outside CheckMyMetal's `
+        + `acceptable ${band.acceptable[0]} to ${band.acceptable[1]} but inside its `
+        + `borderline ${band.borderline[0]} to ${band.borderline[1]}. `
+        + (sum < band.acceptable[0]
+          ? 'Low means too few donors or donors too far out.'
+          : 'High means the donors are crowded in closer than that ion holds them.'));
+    } else {
+      lines.push(`Bond-valence sum ${reply.bond_valence_sum}, outside CheckMyMetal's `
+        + `borderline ${band.borderline[0]} to ${band.borderline[1]} for `
+        + `${parameters.label}. `
+        + (sum < band.borderline[0]
+          ? 'This is not a coordination shell: the donors are too few or too far to hold '
+            + 'that ion.'
+          : 'The donors are packed closer than that ion holds them, which is usually a '
+            + 'structure that was pulled onto an ion rather than built around one.'));
+    }
+  } else {
+    lines.push(`Bond-valence sum ${reply.bond_valence_sum} against a formal charge of `
+      + `${parameters.charge}. ${reply.bond_valence_band_note}`);
+  }
+
+  lines.push(`Coordination number ${reply.coordination_number} within ${reply.cutoff} A`
+    + (reply.waters_among_donors ? `, ${reply.waters_among_donors} of them water` : '')
+    + '. Read it after the two above: the count alone does not say the donors are at the '
+    + 'right distances, and the sum does.');
+  return lines;
+}
+
 /** What a two-state comparison amounts to, said once rather than left to be inferred. */
 function verdictForStates(pairing, moved, still, carried = null, shape = null) {
   const lines = [];

@@ -3378,6 +3378,83 @@ def symmetry_axis(context: ToolContext, args: dict) -> dict:
 
 
 @tool(
+    "metal_site",
+    """Is this ion actually coordinated, and does its shell reach BOTH sides?
+
+The instrument for the thresholds this brief has been quoting at you. Calcium
+wants six to eight oxygens at about 2.4 angstroms and CheckMyMetal reads a site
+by bond-valence sum -- and until now nothing here computed a bond-valence sum,
+a coordination number, or which side of a hinge the donors came from, so a
+design reported the distances that `fixedAtoms` had pinned and called that
+intact coordination geometry. Free, no GPU, no approval.
+
+`across` is the argument that matters and the reason to reach for this tool.
+Name one side of the boundary -- the selection language, so `resi 1-75` or
+`chain A` -- and `across_split` says how many PROTEIN donors fall either side
+of it. **A shell with every donor on one side cannot close a hinge however
+well it coordinates.** It will have a perfect bond-valence sum, a textbook
+coordination number and ideal distances, and it will hold nothing together.
+That is the first line of the verdict, before any other number. Waters are
+counted apart and never count towards spanning: a water is not the other side
+of a hinge, and a designed backbone has none.
+
+`bond_valence_sum` is the sum of exp((R0 - Ri) / B) over the donors, B = 0.37,
+R0 per ion-donor pair from Brese & O'Keeffe (1991), which supplements Brown &
+Altermatt (1985). It lands near the ion's formal charge when the site is built
+right: too low and the shell is too far out or too sparse, too high and the
+donors are packed closer than that ion holds them. For CALCIUM the reply reads
+it against CheckMyMetal's published band -- 1.7 to 2.3 acceptable, 1.4 to 2.6
+borderline. For every other ion the sum is reported WITHOUT a band, because
+CheckMyMetal's bands are set per ion and are not a fixed fraction of the formal
+charge, so calcium's cannot be scaled across. Compare it with the formal charge
+yourself and say that is what you did.
+
+An ion with no parameters here is refused by name rather than scored with a
+neighbour's R0, and `FE` is refused because it does not say which iron it is.
+Both because a sum computed with the wrong R0 looks exactly like one computed
+with the right one.
+
+What it does NOT tell you: whether the ion binds. A geometrically ideal shell
+is geometry. There is no affinity number in this build, and whether the site
+forms at all, what the ion pays to shed its water, and what the protein pays to
+hold the donors in place are free energies that are not in these coordinates.
+Nor can it tell whether the geometry is an INPUT: if the ion and its donors
+were held by `fixedAtoms` or `motifAtoms`, these distances are the ones that
+were pinned and the tool is measuring its own input. That is a run setting and
+lives in the job, not in the file, so go and look before reading any of this as
+a property of the design.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "The workspace file to measure"},
+            "ion": {"type": "string",
+                    "description": "The metal: its residue name (`CA`), or one of several "
+                                   "as chain-name-number (`A-CA-301`)"},
+            "across": {"type": "string",
+                       "description": "One side of the boundary the shell is meant to "
+                                      "span, as chains or a selection (`resi 1-75`). "
+                                      "`across_split` then says how many protein donors "
+                                      "fall either side of it -- the measurement that "
+                                      "decides whether an ion can staple a hinge."},
+            "cutoff": {"type": "number",
+                       "description": "Furthest a donor may be, in angstroms. Default 3.0."},
+        },
+        "required": ["file", "ion"],
+    },
+    cost="free",
+)
+def metal_site(context: ToolContext, args: dict) -> dict:
+    name = _name(args.get("file"))
+    text = _text(context, name)
+    try:
+        return headless.metal_site(text, ion=str(args.get("ion") or ""),
+                                   across=args.get("across"), cutoff=args.get("cutoff"),
+                                   name=name)
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
     "pore_profile",
     """Is there a hole down the middle, and how wide is it?
 

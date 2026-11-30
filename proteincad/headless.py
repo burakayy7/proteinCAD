@@ -1,0 +1,257 @@
+"""The viewer's core, called from Python.
+
+`tools/agent_core.mjs` runs `web/src/core/`, `web/src/io/` and `web/src/design/`
+in node. This is the Python side of that pipe: one function per action, each
+returning plain dicts, so the rest of the server never deals with a subprocess.
+
+Why not a Python port? Because the crop, the contig builder and the selection
+language are a thousand lines of geometry that the browser already has, tested
+by `node tools/check.mjs`. A second implementation would be a second set of
+answers to "which residues are near this site", and the two would drift the
+first time either was fixed. docs/ai-agent.md calls this out as the gap that
+gets underestimated; running the real thing is the cheap way across it.
+
+The cost is a dependency on node for the structural half of the agent, which is
+reported rather than assumed -- see `available()`. Everything else (research,
+jobs, the GPU, scans) works without it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "tools" / "agent_core.mjs"
+
+# A structure of any size, a spec with a crop in it, and node's own startup.
+# Generous: a 300k-atom assembly takes a few seconds to parse and nobody is
+# waiting on it synchronously.
+TIMEOUT = 180
+
+
+class HeadlessError(RuntimeError):
+    """The core refused the question, or could not be run at all. The message
+    is written for a person; there is nothing broken to debug."""
+
+
+def node_binary() -> str:
+    """Which node to use. Configuration first, then whatever is on PATH."""
+    asked = os.environ.get("PROTEINCAD_NODE", "").strip()
+    if asked:
+        return asked
+    return shutil.which("node") or shutil.which("nodejs") or ""
+
+
+def available() -> tuple[bool, str]:
+    """Can the structural tools run here, and if not, what is missing?
+
+    Shaped like `landscape.Scorer.available()` on purpose: a capability this
+    build may or may not have is reported with its reason, so the panel can
+    say why rather than offering something that fails when pressed.
+    """
+    if not SCRIPT.is_file():
+        return False, f"{SCRIPT.relative_to(ROOT)} is missing from this checkout"
+    binary = node_binary()
+    if not binary:
+        return False, ("node is not installed, so the agent cannot parse structures, crop "
+                       "targets or build design specs. Install Node.js (nodejs.org) and "
+                       "restart proteinCAD, or set PROTEINCAD_NODE to it.")
+    return True, ""
+
+
+def version() -> str:
+    """Node's own version string, or empty if it will not run."""
+    binary = node_binary()
+    if not binary:
+        return ""
+    try:
+        done = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def call(action: str, **request) -> dict:
+    """Run one action and return its reply.
+
+    Raises HeadlessError for a refusal, a crash or a timeout -- all three are
+    things to tell somebody about rather than tracebacks.
+    """
+    ready, why = available()
+    if not ready:
+        raise HeadlessError(why)
+
+    payload = json.dumps({"action": action, **request})
+    try:
+        done = subprocess.run(
+            [node_binary(), str(SCRIPT)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+            cwd=str(ROOT),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise HeadlessError(f"{action} took longer than {TIMEOUT}s and was stopped") from error
+    except OSError as error:
+        raise HeadlessError(f"could not run node: {error}") from error
+
+    try:
+        reply = json.loads(done.stdout or "{}")
+    except json.JSONDecodeError as error:
+        detail = (done.stderr or done.stdout or "").strip()[:400]
+        raise HeadlessError(
+            f"the viewer core returned something unreadable{': ' + detail if detail else ''}"
+        ) from error
+
+    if isinstance(reply, dict) and reply.get("error"):
+        raise HeadlessError(reply["error"])
+    if done.returncode != 0:
+        raise HeadlessError(f"the viewer core exited {done.returncode}")
+    return reply
+
+
+# -------------------------------------------------------------------- actions
+
+
+def summary(text: str, name: str = "structure.pdb") -> dict:
+    """Chains, ligands, sequences and secondary structure fractions."""
+    return call("summary", structure={"text": text, "name": name})
+
+
+def select(text: str, site, name: str = "structure.pdb") -> dict:
+    """Resolve a selection expression or a list of residue labels."""
+    return call("select", structure={"text": text, "name": name}, site=site)
+
+
+def spec(text: str, *, name: str = "structure.pdb", engine: str = "rfdiffusion",
+         mode: str = "binder", site=None, label: str = "", settings: dict | None = None) -> dict:
+    """Build a design spec exactly as the Design panel would.
+
+    `text` may be empty, for the protocols that design from nothing -- an
+    unconditional monomer, or a symmetric assembly sampled from scratch. The
+    core refuses the combination that does not make sense (no structure for a
+    protocol that needs one) with a message naming the ones that do.
+    """
+    structure = {"text": text, "name": name} if text else None
+    return call("spec", structure=structure, engine=engine, mode=mode,
+                site=site, label=label or name, settings=settings or {})
+
+
+def assembly(text: str, *, name: str = "structure.pdb", rotor=None, axle=None,
+             axis=None) -> dict:
+    """Which chains turn against which, and about what axis."""
+    return call("assembly", structure={"text": text, "name": name},
+                rotor=rotor, axle=axle, axis=axis)
+
+
+def components(text: str, *, rotor, axle, name: str = "structure.pdb") -> dict:
+    """The two parts as one PDB file, ready to scan."""
+    return call("components", structure={"text": text, "name": name}, rotor=rotor, axle=axle)
+
+
+def symmetry(text: str, *, name: str = "structure.pdb", chains=None) -> dict:
+    """The symmetry axis of one part, measured on its own."""
+    return call("symmetry", structure={"text": text, "name": name}, chains=chains)
+
+
+def pore(text: str, *, name: str = "structure.pdb", chains=None, slab: float = 2.0,
+         axis=None) -> dict:
+    """The clear radius down the axis, slab by slab."""
+    return call("pore", structure={"text": text, "name": name}, chains=chains,
+                slab=slab, axis=axis)
+
+
+def geometry(text: str, *, name: str = "structure.pdb", chains=None, site=None,
+             axis=None, axis_chains=None, limit: int = 400) -> dict:
+    """Where each residue sits about the axis: out, round and along."""
+    return call("geometry", structure={"text": text, "name": name}, chains=chains,
+                site=site, axis=axis, axis_chains=axis_chains, limit=limit)
+
+
+def fit(text: str, *, move, name: str = "structure.pdb", radius=None, turn=None,
+        rise=None, axis=None, keep: int = 5) -> dict:
+    """Sweep where a part can sit about the axis, and score every arrangement."""
+    return call("fit", structure={"text": text, "name": name}, move=move,
+                radius=radius, turn=turn, rise=rise, axis=axis, keep=keep)
+
+
+def modes(text: str, *, name: str = "structure.pdb", chains=None, count: int = 6,
+          moving=None, axis=None, cutoff=None, iterations=None) -> dict:
+    """The cheapest motions, and what a motion you name costs."""
+    return call("modes", structure={"text": text, "name": name}, chains=chains,
+                modes=count, moving=moving, axis=axis, cutoff=cutoff,
+                iterations=iterations)
+
+
+def compare_states(closed_text: str, open_text: str, *, hold_still=None,
+                   closed_name: str = "closed.pdb", open_name: str = "open.pdb") -> dict:
+    """What moved between two states, superposed on the part that holds still."""
+    return call("compare_states",
+                closed={"text": closed_text, "name": closed_name},
+                open={"text": open_text, "name": open_name},
+                hold_still=hold_still)
+
+
+def metal_site(text: str, *, ion: str, across=None, cutoff=None,
+               name: str = "structure.pdb") -> dict:
+    """An ion's coordination shell: who donates, how well, and from which side."""
+    request = {"ion": ion}
+    if across not in (None, ""):
+        request["across"] = across
+    if cutoff not in (None, ""):
+        request["cutoff"] = cutoff
+    return call("metal_site", structure={"text": text, "name": name}, **request)
+
+
+def switch_evidence(states: list, predictions: list, *, decoys=None,
+                    hold_still=None) -> dict:
+    """Does one sequence reach both states, each under the condition meant to select it?
+
+    `states` and `predictions` carry their coordinates already: each is a dict
+    with a `structure` of `{text, name}`, because the caller is the one that
+    knows how to read a workspace file and this module does not.
+    """
+    request = {"states": states, "predictions": predictions}
+    if decoys:
+        request["decoys"] = decoys
+    if hold_still:
+        request["hold_still"] = hold_still
+    return call("switch_evidence", **request)
+
+
+def competition(closed_text: str, *, core, latch, closed_name: str = "closed.pdb",
+                open_text: str = "", open_name: str = "open.pdb", key=None,
+                cutoff=None, skip_adjacent=None, modes: int = 4) -> dict:
+    """Two things competing for one site: does the second displace the first?"""
+    request = {
+        "closed": {"text": closed_text, "name": closed_name},
+        "core": core, "latch": latch, "modes": modes,
+    }
+    if open_text:
+        request["open"] = {"text": open_text, "name": open_name}
+        request["key"] = key
+    if cutoff is not None:
+        request["cutoff"] = cutoff
+    if skip_adjacent is not None:
+        request["skip_adjacent"] = skip_adjacent
+    return call("compete", **request)
+
+
+def interface(text: str, *, between, and_, name: str = "structure.pdb",
+              cutoff: float = 4.5, skip_adjacent=None) -> dict:
+    """What two parts do to each other, as numbers."""
+    request = {"structure": {"text": text, "name": name},
+               "between": between, "and": and_, "cutoff": cutoff}
+    if skip_adjacent is not None:
+        request["skip_adjacent"] = skip_adjacent
+    return call("interface", **request)
+
+
+def merge(parts: list) -> dict:
+    """Several structures into one frame, each placed where it is told."""
+    return call("merge", parts=parts)

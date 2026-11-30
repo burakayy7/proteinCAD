@@ -820,6 +820,34 @@ CheckMyMetal scores a site by bond-valence sum, and for calcium 1.7 to 2.3 is
 acceptable, 1.4 to 2.6 borderline, outside that an outlier. Calcium wants six
 to eight oxygens at about 2.4 A, not four at whatever distance the contig left.
 
+**`metal_site` computes all of that, so do not do it by hand and do not quote
+the thresholds without it.** It is free, needs no GPU and no approval:
+
+    metal_site(file, ion, across=<one side of the hinge>, cutoff=3.0)
+
+It gives the donors with their elements and distances, the coordination
+number, and the bond-valence sum, with B = 0.37 and R0 per ion-donor pair from
+Brese & O'Keeffe (1991). For calcium it reads the sum against the band above.
+For every other ion it reports the sum with NO band, because CheckMyMetal's
+bands are per ion and are not a fixed fraction of the formal charge -- compare
+it against the formal charge yourself and say that is what you did. An ion it
+has no parameters for is refused by name, and so is `FE`, which does not say
+which iron it is.
+
+**`across` is the argument to care about.** Name one side of the hinge and
+`across_split` says how many PROTEIN donors come from each side. A shell with
+every donor on one side cannot close a hinge however well it coordinates --
+perfect sum, textbook coordination number, holds nothing together -- and that
+is the first line of the verdict, ahead of every other number. Waters are
+counted separately and never count towards spanning: a water is not the other
+side of a hinge, and a designed backbone has none. This is exactly the check
+the campaign above failed, and it is now one call.
+
+What it still cannot tell you: whether the ion BINDS. The sum is geometry. There
+is no affinity number in this build. And it cannot see whether the geometry was
+an input -- `fixedAtoms` and `motifAtoms` are run settings and live in the job,
+not in the file -- so it says so every time and you go and look.
+
 WHETHER IT SWITCHED: `switch_evidence`
 
 `compare_states` compares two files. That is geometry, and no number in it is

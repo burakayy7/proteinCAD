@@ -1865,6 +1865,19 @@ geometryTool('pore_profile', (args) => ({
   output: null,
 }));
 
+geometryTool('metal_site', (args) => ({
+  action: 'metal_site',
+  request: {
+    ion: args.ion,
+    across: args.across,
+    // Passed through only when given: the action's own default is 3.0, and
+    // `Number(args.cutoff) || 3.0` would turn a typo into a silent default.
+    ...(args.cutoff === undefined || args.cutoff === null || args.cutoff === ''
+      ? {} : { cutoff: args.cutoff }),
+  },
+  output: null,
+}));
+
 geometryTool('residue_geometry', (args) => ({
   action: 'geometry',
   request: {

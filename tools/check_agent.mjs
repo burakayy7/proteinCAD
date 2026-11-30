@@ -2094,6 +2094,177 @@ section('a state can be weighted, and negatively');
         && /DISFAVOUR|disfavour/.test(brief));
 }
 
+/* the instrument for the thresholds the brief quotes: an ion's coordination shell */
+section('an ion site is measured, and the side its donors come from is the verdict');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign, fakeApi());
+  // Calmodulin, PDB 1CLL: four real EF-hand calcium sites, two per lobe.
+  await campaign.writeFile('cam.pdb',
+                           readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8'));
+  const site = (args) => tools.runTool(context, 'metal_site', { file: 'cam.pdb', ...args });
+  const refusalOf = async (args) => {
+    try { await site(args); return ''; }
+    catch (error) {
+      if (!(error instanceof tools.ToolError)) throw error;
+      return error.message;
+    }
+  };
+
+  check('a file with four calciums refuses to guess which one is meant',
+        /holds 4 of CA/.test(await refusalOf({ ion: 'CA' }))
+        && /A-CA-149/.test(await refusalOf({ ion: 'CA' })),
+        await refusalOf({ ion: 'CA' }));
+
+  const real = await site({ ion: 'A-CA-149' });
+  check('a real EF-hand is found whole: seven donors, pentagonal bipyramidal',
+        real.coordination_number === 7, String(real.coordination_number));
+  check('and they are the residues the entry deposits',
+        real.donors.map((d) => d.residue).join(' ') === 'A26 A31 A24 A20 A31 A22 A181',
+        real.donors.map((d) => `${d.residue}:${d.atom}`).join(' '));
+  // The published check: a well-built Ca site sums to its formal charge.
+  check('its bond-valence sum is 2.00, the formal charge of Ca(II)',
+        real.bond_valence_sum === 2, String(real.bond_valence_sum));
+  check("and lands inside CheckMyMetal's acceptable band for calcium",
+        real.bond_valence_band.verdict === 'acceptable'
+        && real.bond_valence_band.acceptable[0] === 1.7
+        && real.bond_valence_band.acceptable[1] === 2.3,
+        JSON.stringify(real.bond_valence_band.acceptable));
+  // All four EF-hands, as deposited. Three sit in the acceptable band; site II
+  // comes out at 2.71 because 1CLL has Asp56 OD1 at 2.13 A, which is short for
+  // a Ca-O bond and contributes 0.645 on its own. That is a property of the
+  // deposited entry, not of this arithmetic, and it is the whole point of
+  // reading a sum against a band: a tool that called every real site
+  // acceptable would not be measuring anything.
+  const four = await Promise.all(['A-CA-149', 'A-CA-150', 'A-CA-151', 'A-CA-152']
+    .map((ion) => site({ ion })));
+  check('all four EF-hands give the sums the deposited coordinates give',
+        JSON.stringify(four.map((r) => r.bond_valence_sum)) === '[2,2.71,2.25,2.05]',
+        JSON.stringify(four.map((r) => r.bond_valence_sum)));
+  check('three of them read acceptable and the over-tight one does not',
+        four.map((r) => r.bond_valence_band.verdict).join(' ')
+          === 'acceptable outside acceptable acceptable',
+        four.map((r) => r.bond_valence_band.verdict).join(' '));
+  check('and the verdict on that one says the donors are packed too close',
+        /packed closer than that ion holds them/.test(four[1].verdict.join(' ')),
+        four[1].verdict[1]);
+  check('the parameters it used are named, with where they came from',
+        real.bond_valence.B === 0.37 && real.bond_valence.R0.O === 1.967
+        && /Brese & O'Keeffe \(1991\)/.test(real.bond_valence.source)
+        && /Brown & Altermatt \(1985\)/.test(real.bond_valence.source),
+        JSON.stringify(real.bond_valence.R0));
+  check('the water in the shell is counted and called out',
+        real.waters_among_donors === 1 && /no water in it/.test(real.waters_note || ''));
+
+  // The field that matters. Every calmodulin EF-hand sits inside ONE lobe, so
+  // against the lobe boundary none of them spans anything -- which is the true
+  // thing about calmodulin, and exactly the shape of shell that cannot staple.
+  const oneSided = await site({ ion: 'A-CA-149', across: 'resi 76-148' });
+  check('a shell with every donor in one lobe is reported as spanning nothing',
+        oneSided.across_split.spans === false
+        && oneSided.across_split.elsewhere === 6
+        && oneSided.across_split['resi 76-148'] === 0,
+        JSON.stringify(oneSided.across_split));
+  check('and the same from the other side of the same boundary',
+        (await site({ ion: 'A-CA-149', across: 'resi 1-75' })).across_split.spans === false);
+  check('and a C-lobe site is one-sided too, the other way round',
+        (await site({ ion: 'A-CA-151', across: 'resi 76-148' })).across_split.spans === false);
+  check('the verdict LEADS with that, before any other number',
+        /^EVERY protein donor is on/.test(oneSided.verdict[0])
+        && /cannot staple a hinge shut/.test(oneSided.verdict[0]), oneSided.verdict[0]);
+  check('even though the sum and the count are both perfect',
+        oneSided.bond_valence_sum === 2 && oneSided.coordination_number === 7);
+
+  // A boundary that really does divide the donors.
+  const split = await site({ ion: 'A-CA-149', across: 'resi 19-23' });
+  check('a boundary that divides the donors is reported as spanning',
+        split.across_split.spans === true && split.across_split['resi 19-23'] === 2
+        && split.across_split.elsewhere === 4, JSON.stringify(split.across_split));
+  check('and the verdict says spanning is necessary and not sufficient',
+        /necessary condition and not a sufficient one/.test(split.verdict[0]),
+        split.verdict[0]);
+  check('water is counted apart and never counts towards spanning',
+        oneSided.across_split.water === 1
+        && oneSided.across_split.elsewhere + oneSided.across_split['resi 76-148']
+           === oneSided.coordination_number - 1,
+        JSON.stringify(oneSided.across_split));
+  check('and with no `across` the reply says that question was not asked',
+        /No `across` was given/.test(real.verdict[0]), real.verdict[0]);
+
+  // Refusals, each because the alternative is a plausible number that is wrong.
+  check('an ion the file does not have is refused with what it does have',
+        /has no ion called/.test(await refusalOf({ ion: 'ZN' }))
+        && /It holds CA/.test(await refusalOf({ ion: 'ZN' })),
+        await refusalOf({ ion: 'ZN' }));
+  check('a cutoff that is not a distance is refused',
+        /cutoff. is a distance in angstroms/.test(await refusalOf({ ion: 'A-CA-149', cutoff: 'close' })),
+        await refusalOf({ ion: 'A-CA-149', cutoff: 'close' }));
+
+  // An element whose oxidation state the file does not say, and one with no
+  // parameters at all: both refused by name rather than given a neighbour's R0.
+  const withIon = (resn) => ['HEADER    TEST',
+    `ATOM      1  OD1 ASP A   1      10.000  10.000  12.300  1.00  0.00           O  `,
+    `ATOM      2  OD2 ASP A   1      10.000  12.300  10.000  1.00  0.00           O  `,
+    `HETATM    3 ${resn.padEnd(4)} ${resn.padEnd(3)} A 100      10.000  10.000  10.000  1.00  0.00          ${resn.slice(0, 2).padStart(2)}  `,
+    'END'].join('\n');
+  await campaign.writeFile('iron.pdb', withIon('FE'));
+  await campaign.writeFile('mercury.pdb', withIon('HG'));
+  const ironSaid = await (async () => {
+    try { await tools.runTool(context, 'metal_site', { file: 'iron.pdb', ion: 'FE' }); return ''; }
+    catch (e) { return e.message; }
+  })();
+  check('an element whose oxidation state the file does not say is refused, not guessed',
+        /does not say which oxidation state/.test(ironSaid) && /FE2 and FE3/.test(ironSaid),
+        ironSaid);
+  const hgSaid = await (async () => {
+    try { await tools.runTool(context, 'metal_site', { file: 'mercury.pdb', ion: 'HG' }); return ''; }
+    catch (e) { return e.message; }
+  })();
+  check('an ion with no parameters here is refused by name, never given a neighbour\u2019s R0',
+        /no bond-valence parameters here for HG/.test(hgSaid)
+        && /NOT substituted/.test(hgSaid), hgSaid);
+
+  // What it will not claim.
+  check('it says there is no affinity number and an ideal shell is not binding',
+        real.not_computed.some((n) => /No binding affinity/.test(n))
+        && real.not_computed.some((n) => /NOT evidence that the ion binds/.test(n)),
+        JSON.stringify(real.not_computed).slice(0, 110));
+  check('and that it cannot tell from a file whether the geometry was pinned',
+        real.not_computed.some((n) => /fixedAtoms/.test(n) && /motifAtoms/.test(n)
+          && /live in the job spec rather than in the file/.test(n)),
+        JSON.stringify(real.not_computed.slice(-1)).slice(0, 110));
+
+  // The cutoff decides who is in the shell, which is the only thing it does.
+  // Narrowed below the longest bond, that donor drops out and takes its
+  // valence with it -- which is also why a sum is read with its cutoff beside
+  // it and never on its own.
+  const tight = await site({ ion: 'A-CA-149', cutoff: 2.45 });
+  check('a narrower cutoff drops the donors beyond it and lowers the sum',
+        tight.coordination_number === 5 && tight.bond_valence_sum < real.bond_valence_sum,
+        `${tight.coordination_number} donors, sum ${tight.bond_valence_sum}`);
+  check('and the cutoff it used comes back with the answer',
+        tight.cutoff === 2.45 && real.cutoff === 3.0,
+        `${tight.cutoff} / ${real.cutoff}`);
+
+  // The schema and the brief, since a field nobody is told about is not used.
+  const listed = JSON.parse(readFileSync(join(root, 'web/agent-tools.json'), 'utf8'));
+  const all = Array.isArray(listed) ? listed : listed.tools;
+  const entry = all.find((t) => t.name === 'metal_site');
+  check('metal_site is exported as a free tool', entry && entry.cost === 'free',
+        entry && String(entry.cost));
+  check('and its description leads with the across question',
+        /across_split/.test(entry.description) && /cannot close a hinge/.test(entry.description));
+  check('and names its own sources rather than asserting the numbers',
+        /Brese & O'Keeffe \(1991\)/.test(entry.description)
+        && /CheckMyMetal/.test(entry.description));
+  check('and says plainly that only calcium has a band here',
+        /WITHOUT a band/.test(entry.description)
+        && /not a fixed fraction of the formal\s+charge/.test(entry.description));
+  const guide = readFileSync(join(root, 'web/agent-instructions.md'), 'utf8');
+  check('the brief points at metal_site where it quotes CheckMyMetal',
+        /metal_site/.test(guide) && /CheckMyMetal/.test(guide));
+}
+
 /* the refusal that stops the documented failure: a second state that was typed */
 section('a tied job on a pair that only turned is refused, unless a weight is negative');
 {
