@@ -3284,6 +3284,87 @@ check("and a group whose weights do not match its chains is refused",
           tie_groups_for, [{"chains": ["A", "B"], "weights": [1]}], ["A", "B"], "x"),
       _refused(tie_groups_for, [{"chains": ["A", "B"], "weights": [1]}], ["A", "B"], "x"))
 
+# The states of a multi-state job are alternatives, not an assembly, and for a
+# year they went into the file at their own coordinates -- which for two
+# conformations of one protein means superposed. ProteinMPNN builds one
+# k-nearest graph across every chain, so each state was encoded against a ghost
+# copy of itself at zero distance. These check the states come out apart, that
+# moving them is rigid, and that the escape hatch really does put them back.
+import math as _math  # noqa: E402
+
+def _ca(spec, chain):
+    return [(float(l[30:38]), float(l[38:46]), float(l[46:54]))
+            for l in spec["complex"]["pdb"].splitlines()
+            if l.startswith("ATOM") and l[12:16].strip() == "CA" and l[21] == chain]
+
+def _nearest_across(spec):
+    a, b = _ca(spec, "A"), _ca(spec, "B")
+    return min(_math.dist(p, q) for p in a for q in b)
+
+_apart = build_multistate_fold_spec(
+    [{"name": "closed", "pdb": _closed, "chains": ["A"]},
+     {"name": "open", "pdb": _open, "chains": ["A"]}], {"model": "mock"})
+_over = build_multistate_fold_spec(
+    [{"name": "closed", "pdb": _closed, "chains": ["A"]},
+     {"name": "open", "pdb": _open, "chains": ["A"]}],
+    {"model": "mock", "keepStatesSuperposed": True})
+
+# The gap has to beat the largest state's own diagonal, because that is what
+# makes every intra-state distance smaller than every cross-state one.
+_diagonal = max(s for _, _, s in
+                [__import__("proteincad.design", fromlist=["x"]).state_span(
+                    [l for l in _apart["complex"]["pdb"].splitlines()
+                     if l.startswith("ATOM") and l[21] == c])
+                 for c in ("A", "B")])
+check("by default the states come out of the merge clear of each other",
+      _nearest_across(_apart) > _diagonal,
+      "nearest across %.2f A, largest state diagonal %.2f A"
+      % (_nearest_across(_apart), _diagonal))
+check("so no residue has a neighbour in the other state nearer than its own",
+      _nearest_across(_apart) > max(
+          _math.dist(p, q) for c in ("A", "B") for p in _ca(_apart, c) for q in _ca(_apart, c)))
+check("the hatch leaves the coordinates exactly as they arrived",
+      _ca(_over, "A") == [(n * 3.0, 0.0, 0.0) for n in range(6)]
+      and _ca(_over, "B") == [(n * 3.0 + 1.5, 0.0, 0.0) for n in range(6)],
+      str(_ca(_over, "B")))
+check("so superposed the graph still crosses between the states -- the bug",
+      _nearest_across(_over) < _diagonal,
+      "nearest across %.2f A, diagonal %.2f A" % (_nearest_across(_over), _diagonal))
+check("moving a state is rigid: its own distances do not change",
+      all(abs(_math.dist(_ca(_apart, c)[i], _ca(_apart, c)[i + 1])
+              - _math.dist(_ca(_over, c)[i], _ca(_over, c)[i + 1])) < 1e-6
+          for c in ("A", "B") for i in range(len(_ca(_over, c)) - 1)))
+check("the spec records which way it ran rather than leaving it to be inferred",
+      _apart["run"]["statesSuperposed"] is False
+      and _over["run"]["statesSuperposed"] is True)
+check("and how far each state was moved, so the file can be read back",
+      [x["offset"] for x in _over["source"]["states"]] == [0.0, 0.0]
+      and [x["offset"] for x in _apart["source"]["states"]][1] != 0.0,
+      str([x["offset"] for x in _apart["source"]["states"]]))
+# An ion is the reason this matters most. LigandMPNN conditions each residue on
+# the ligand atoms nearest it, so an ion has to belong to one state's geometry
+# and be out of reach of the other -- which is what makes a conditional
+# crosslink conditional.
+_ion = "HETATM 9999 CA    CA X 900    " + "%8.3f%8.3f%8.3f" % (6.0, 0.0, 0.0) + "  1.00  0.00          CA  "
+_holo = build_multistate_fold_spec(
+    [{"name": "closed", "pdb": _closed.replace("END", _ion + "\nEND"), "chains": ["A"]},
+     {"name": "open", "pdb": _open, "chains": ["A"]}], {"model": "mock"})
+
+def _het(spec):
+    return [(float(l[30:38]), float(l[38:46]), float(l[46:54]))
+            for l in spec["complex"]["pdb"].splitlines() if l.startswith("HETATM")]
+
+check("a state's hetero atoms travel with it, so the ion stays in its own state",
+      len(_het(_holo)) == 1
+      and abs(_het(_holo)[0][0] - (6.0 + _holo["source"]["states"][0]["offset"])) < 1e-6,
+      "ion at %s, state offset %s" % (_het(_holo)[0], _holo["source"]["states"][0]["offset"]))
+check("and it ends up nearer every residue of its own state than of the other",
+      max(_math.dist(_het(_holo)[0], p) for p in _ca(_holo, "A"))
+      < min(_math.dist(_het(_holo)[0], p) for p in _ca(_holo, "C")),
+      "own state max %.2f A, other state min %.2f A"
+      % (max(_math.dist(_het(_holo)[0], p) for p in _ca(_holo, "A")),
+         min(_math.dist(_het(_holo)[0], p) for p in _ca(_holo, "C"))))
+
 # An assembly of two proteins is two homo-oligomers, not one. Tying every chain
 # together asks for a single sequence across both components -- a different
 # molecule from the one that was designed -- and tying none returns a different

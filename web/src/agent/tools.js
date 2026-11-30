@@ -1065,6 +1065,10 @@ body('fold_design', async (context, args) => {
   if (args.tie_groups !== undefined && args.tie_groups !== null) {
     settings.tiedGroups = tieGroups(args.tie_groups);
   }
+  // Multi-state only. The states are moved apart by default so each one's
+  // neighbourhood is its own; this puts them back on top of each other, which
+  // is only right for reproducing a design made before they were separated.
+  if (args.keep_states_superposed) settings.keepStatesSuperposed = true;
   if (args.membrane && typeof args.membrane === 'object') settings.membrane = args.membrane;
   if (args.hold) settings.hold = args.hold;
   if (args.folder) settings.folder = String(args.folder);

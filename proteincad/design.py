@@ -49,9 +49,9 @@ import urllib.request
 
 from . import config as configuration, ec2, mock_design
 from .colab_worker import (
-    atom_lines, close_contacts, describe_options, engine_of, esm3_layout,
+    atom_lines, close_contacts, coordinates, describe_options, engine_of, esm3_layout,
     esm3_option_problems, esm3_plan, heavy_atoms, mode_spec, mode_spec_for,
-    option_problems, split_marked, thread_sequence, DEFAULT_MODE,
+    option_problems, split_marked, thread_sequence, with_coordinates, DEFAULT_MODE,
     ENGINES_BY_ID, ESM3_API_SIGNUP, ESM3_DEFAULT_MODE, ESM3_MODES_BY_ID,
     Esm3Generator, MODES_BY_ID, PROTEINA_DEFAULT_MODE, PROTEINA_MODES_BY_ID,
     PROTEINA_SEARCH_BY_ID, proteina_input_spec, proteina_mode_spec,
@@ -1256,6 +1256,60 @@ def free_chain(taken) -> str:
     raise ValueError("the target already uses every chain id a PDB file has")
 
 
+def state_span(lines: list) -> tuple:
+    """One state's axis-aligned bounding box, and the diagonal of it."""
+    points = [coordinates(line) for line in lines]
+    low = [min(p[i] for p in points) for i in range(3)]
+    high = [max(p[i] for p in points) for i in range(3)]
+    return low, high, math.dist(low, high)
+
+
+def state_offsets(prepared: list) -> list:
+    """How far along x to move each state so that no two of them share space.
+
+    The states of a multi-state job are alternatives, not parts of an assembly:
+    one protein in two shapes, never both at once. They go into one file
+    because that is how ProteinMPNN's tied decoding reads them -- and they used
+    to go in at their own coordinates, which for two conformations of one
+    protein means superposed. Measured on a 40-degree calmodulin hinge, 30 Nov
+    2026: 73 of 144 residues sat at exactly 0.00 A from their own counterpart
+    and 76 within 2 A of it, while a mean of 18.9 of each residue's 48 nearest
+    neighbours belonged to the other state. ProteinMPNN builds one k-nearest graph across every chain in the
+    file, so each state was encoded against a ghost copy of itself at zero
+    distance -- a contact the model never saw in training, on two fifths of the
+    graph.
+
+    So put them side by side instead. Each state keeps its own geometry exactly,
+    because this is a rigid translation: no internal distance changes, and no
+    score of a state on its own moves. The gap is chosen so the graph cannot
+    reach across it -- every atom of a state is nearer to its own residues than
+    any atom of another state is.
+
+    That gap is one angstrom wider than the largest state's own bounding-box
+    diagonal. The diagonal bounds how far apart two atoms of one state can be,
+    so a gap exceeding it makes every intra-state distance smaller than every
+    cross-state distance. The extra angstrom only makes that inequality strict
+    rather than borderline: it is slack, not a physical parameter, and nothing
+    here is a literature constant.
+
+    It matters for the ion as much as for the graph. LigandMPNN conditions each
+    residue on the 25 ligand atoms nearest it, by distance from that residue's
+    virtual C-beta (Dauparas et al. 2025, Nature Methods 22, doi
+    10.1038/s41592-025-02626-1), so an ion placed in the closed state is
+    context for the closed state's residues and, once the states are apart,
+    effectively absent for the open state's. Superposed, it sat the same
+    distance from both, and the holo/apo difference that a conditional
+    crosslink depends on did not exist at all.
+    """
+    spans = [state_span(state["lines"]) for state in prepared]
+    gap = max(diagonal for _, _, diagonal in spans) + 1.0
+    offsets, cursor = [], 0.0
+    for low, high, _ in spans:
+        offsets.append(cursor - low[0])
+        cursor += (high[0] - low[0]) + gap
+    return offsets
+
+
 def renumber(lines: list) -> list:
     """Serials counted from 1 across a join. Two files each starting at 1 give
     the complex two atom 1s, which is legal-looking and confuses any reader that
@@ -1703,10 +1757,16 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
     # Every state into one file, with chain ids that cannot collide, keeping a
     # record of which new id each state's chain became so the tie groups and
     # the answer can both be written in terms of them.
+    # Apart by default. `keepStatesSuperposed` puts them back on top of one
+    # another, which is only useful for reproducing a design from before they
+    # were separated -- `state_offsets` says what that cost.
+    together = bool((run or {}).get("keepStatesSuperposed"))
+    offsets = [0.0] * len(prepared) if together else state_offsets(prepared)
+
     taken: set = set()
     joined: list = []
     renamed: list = []
-    for state in prepared:
+    for state, offset in zip(prepared, offsets):
         mapping = {}
         for chain in state["chains"]:
             mapping[chain] = free_chain(taken)
@@ -1720,7 +1780,12 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
                 taken.add(mapping[chain])
         if joined:
             joined.append("TER")
-        joined += [line[:21] + mapping[line[21]] + line[22:] for line in state["lines"]]
+        for line in state["lines"]:
+            line = line[:21] + mapping[line[21]] + line[22:]
+            if offset:
+                x, y, z = coordinates(line)
+                line = with_coordinates(line, (x + offset, y, z))
+            joined.append(line)
         renamed.append(mapping)
 
     designed = [mapping[chain] for state, mapping in zip(prepared, renamed)
@@ -1752,9 +1817,12 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
         "complex": {"pdb": "\n".join(renumber(joined)) + "\nEND\n",
                     "binderChains": designed},
         "target": {"name": " + ".join(s["name"] for s in prepared), "hotspots": []},
+        # `offset` is how far along x this state was moved to get it clear of
+        # the others, so a reader of the joined file can put it back.
         "source": {"states": [{"name": s["name"], "chains": s["chains"],
-                               "became": [mapping[c] for c in s["chains"]]}
-                              for s, mapping in zip(prepared, renamed)]},
+                               "became": [mapping[c] for c in s["chains"]],
+                               "offset": round(offset, 3)}
+                              for s, mapping, offset in zip(prepared, renamed, offsets)]},
         "run": {
             "numDesigns": int(settings.get("numDesigns", 8) or 8),
             "foldTop": int(settings.get("foldTop", 2) or 2),
@@ -1762,6 +1830,9 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
             "seed": int(settings.get("seed", 0) or 0),
             "tiedGroups": groups,
             "tiedWeights": weights,
+            # Recorded either way, so a result says which geometry it was
+            # designed against rather than leaving it to be inferred.
+            "statesSuperposed": together,
             **({"membrane": settings["membrane"]} if settings.get("membrane") else {}),
             **fold_check(settings),
         },

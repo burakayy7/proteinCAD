@@ -560,6 +560,10 @@
               ]
             }
           },
+          "keep_states_superposed": {
+            "type": "boolean",
+            "description": "Multi-state only, and almost always wrong. The states go into one file as extra chains, and by default they are moved apart so that each one's neighbourhood is its own: ProteinMPNN builds a single nearest-neighbour graph across every chain in the file, so two conformations left on top of each other have each residue encoded beside a ghost copy of itself at zero distance, and an ion in one state sits the same distance from both. Set this only to reproduce a design made before they were separated."
+          },
           "num_designs": {
             "type": "integer",
             "description": "Sequences to design (default 8)"
