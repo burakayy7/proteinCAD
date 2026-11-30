@@ -20,9 +20,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, cognito
+from .agent_tools import ToolError
 from .analysis import analyse_structure, contacts, geometry
-from .design import build_fold_spec, build_runners, design_options, gpu_machine, validate_spec
+from .design import (build_fold_spec, build_fold_spec_for_text,
+                     build_dock_spec, build_multistate_fold_spec, build_placer_spec,
+                     build_placer_spec_for_text, build_predict_spec,
+                     build_predict_spec_for_entities, build_predict_spec_for_text,
+                     build_runners, design_options,
+                     dock_options, dock_runner, gpu_machine, placer_options, predict_options, validate_spec)
 from .ec2 import Ec2Error
 from .emdb import EmdbError, fetch_map, fetch_meta, normalise
 from .landscape import LandscapeError, backend_catalogue
@@ -164,6 +170,15 @@ def health(request: Request) -> dict:
         "cached_structures": cached[:50],
         "cache_count": len(cached),
         "runners": request.context.jobs.runner_names(),
+        # What each can do, so the panel decides where stage two goes from the
+        # server's own answer and not from a list of names that would drift.
+        # `fold` is the whole of stage two; `sequence` is its first half, which a
+        # runner that cannot fold may still do.
+        "runner_abilities": {
+            name: {"fold": bool(getattr(runner, "does_fold", True)),
+                   "sequence": bool(getattr(runner, "does_sequence",
+                                            getattr(runner, "does_fold", True)))}
+            for name, runner in sorted(request.context.jobs.runners.items())},
         **config.public(),
     }
 
@@ -440,6 +455,306 @@ def job_fold(request: Request) -> dict:
         raise ApiError(str(error), 400) from error
 
 
+@route("GET", "/api/jobs/{job_id}/designs/{index}/complex")
+def job_complex(request: Request) -> dict:
+    """The target and the chain designed against it, in one file, one frame.
+
+    Free and read-only: it runs the same join `build_fold_spec` does on the
+    way into sequence design and hands the structure back instead of queueing
+    it. Here so the agent that runs in the browser can `assemble_complex`
+    against a local server exactly as it does against the hosted one -- which
+    is how that agent gets tested before it is published.
+    """
+    job = _job(request)
+    try:
+        index = int(request.params["index"])
+    except ValueError as error:
+        raise ApiError("design index must be a number", 400) from error
+    try:
+        spec = build_fold_spec(job, index, {})
+    except ValueError as error:
+        raise ApiError(str(error), 400) from error
+    part = spec.get("complex") or {}
+    return {"pdb": part.get("pdb", ""), "binderChains": part.get("binderChains") or [],
+            "job": job.id, "design": index}
+
+
+# ------------------------------------------------------- stage three: placer
+
+
+@route("POST", "/api/placer")
+def placer_text(request: Request) -> dict:
+    """Score a site in a structure the caller has: PLACER over a neighbourhood.
+
+    The counterpart of POST /fold, and the same two shapes -- a `pdb` here, or
+    a `job` and `design` through the route below. It takes one structure and a
+    place in it:
+
+        {"pdb": "...", "name": "design.pdb",
+         "site": {"targetRes": "A-149"}, "settings": {"samples": 50}}
+
+    `site` is upstream's own vocabulary, checked here: `targetRes` for the
+    pocket protocol, `predictLigand` for a ligand's pose. See
+    `placer_site_problems` in colab_worker.py, which is the one place that
+    decides whether a site is readable.
+    """
+    payload = request.json if isinstance(request.json, dict) else {}
+    settings = payload.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise ApiError("settings must be an object", 400)
+    settings = dict(settings or {})
+    settings.setdefault("model", request.context.config.runner)
+    site = payload.get("site")
+    if site is not None and not isinstance(site, dict):
+        raise ApiError("site must be an object", 400)
+
+    try:
+        spec = validate_spec(build_placer_spec_for_text(
+            str(payload.get("pdb") or ""),
+            str(payload.get("name") or "structure.pdb"),
+            dict(site or {}), settings))
+    except ValueError as error:
+        raise ApiError(str(error), 400) from error
+
+    job = request.context.jobs.submit(spec).to_dict()
+    # What the caller needs to report without fetching the spec back: where it
+    # looked and how hard it looked, which are the two things that make one
+    # ensemble comparable with another.
+    job["site"] = spec.get("site") or {}
+    job["samples"] = (spec.get("run") or {}).get("samples")
+    return job
+
+
+@route("GET", "/api/placer/options")
+def placer_option_catalogue(request: Request) -> dict:
+    """The protocols, settings and thresholds stage three can be asked for.
+
+    Served for the same reason `design/options` is: the table lives in
+    colab_worker.py beside the code that reads it, so the panel's controls and
+    the worker's idea of a good ensemble cannot drift apart.
+    """
+    return placer_options()
+
+
+@route("POST", "/api/jobs/{job_id}/designs/{index}/placer")
+def job_placer(request: Request) -> dict:
+    """Score the site in one design this server produced.
+
+    Takes any kind of job, unlike the fold route -- but the useful one is a
+    *fold* job, because its output is a backbone wearing a real sequence.
+    Pointed at a bare backbone it is refused with that reason: PLACER predicts
+    side chains, and a backbone has none. See `sequence_share`.
+    """
+    job = _job(request)
+    try:
+        index = int(request.params["index"])
+    except ValueError as error:
+        raise ApiError("design index must be a number", 400) from error
+    try:
+        spec = validate_spec(build_placer_spec(job, index, request.json))
+        return request.context.jobs.submit(spec).to_dict()
+    except ValueError as error:
+        raise ApiError(str(error), 400) from error
+
+
+# ------------------------------------------------- predicting a complex
+
+
+def _predict_payload(request: Request) -> tuple:
+    payload = request.json if isinstance(request.json, dict) else {}
+    settings = payload.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise ApiError("settings must be an object", 400)
+    settings = dict(settings or {})
+    settings.setdefault("model", request.context.config.runner)
+    return payload, settings
+
+
+def _predict_reply(queued: dict, spec: dict) -> dict:
+    """What was understood, so nobody has to fetch the spec to find out."""
+    queued["chains"] = [{"id": c["id"], "type": c["type"],
+                         "from": (c.get("from") or {}).get("chain", ""),
+                         "length": len(c.get("sequence") or ""),
+                         "msa": bool(c.get("msa"))} for c in spec["chains"]]
+    queued["binder"] = spec.get("binder") or []
+    queued["notes"] = spec.get("notes") or []
+    return queued
+
+
+@route("POST", "/api/predict")
+def predict_text(request: Request) -> dict:
+    """Predict a complex: from a structure, from typed chains, or from both.
+
+        {"pdb": "...", "name": "x.pdb", "settings": {"chains": "AB", "binder": "B"}}
+        {"entities": [{"type": "protein", "sequence": "..."},
+                      {"type": "ligand", "ccd": "ATP"}], "settings": {"samples": 2}}
+    """
+    payload, settings = _predict_payload(request)
+    name = str(payload.get("name") or "complex")
+    try:
+        if payload.get("pdb"):
+            settings.setdefault("add", payload.get("entities"))
+            spec = build_predict_spec_for_text(str(payload["pdb"]), name, settings)
+        else:
+            spec = build_predict_spec_for_entities(payload.get("entities") or [], name, settings)
+        spec = validate_spec(spec)
+    except (ValueError, TypeError) as error:
+        raise ApiError(str(error), 400) from error
+    return _predict_reply(request.context.jobs.submit(spec).to_dict(), spec)
+
+
+@route("GET", "/api/predict/options")
+def predict_option_catalogue(request: Request) -> dict:
+    """What a prediction can be asked for, and how to read one."""
+    return {**predict_options(), "available": True, "why": ""}
+
+
+@route("POST", "/api/jobs/{job_id}/designs/{index}/predict")
+def job_predict(request: Request) -> dict:
+    """Predict one design against the target it was made for."""
+    job = _job(request)
+    try:
+        index = int(request.params["index"])
+    except ValueError as error:
+        raise ApiError("design index must be a number", 400) from error
+    try:
+        spec = validate_spec(build_predict_spec(job, index, request.json))
+        return _predict_reply(request.context.jobs.submit(spec).to_dict(), spec)
+    except (ValueError, TypeError) as error:
+        raise ApiError(str(error), 400) from error
+
+
+# -------------------------------------------------------------------- docking
+
+
+def _dock_spec(request: Request) -> dict:
+    """The job a request means, checked. Shared by the run and the dry run."""
+    payload = request.json if isinstance(request.json, dict) else {}
+    settings = payload.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise ApiError("settings must be an object", 400)
+    settings = dict(settings or {})
+    settings["model"] = settings.get("model") or dock_runner(request.context.jobs, request.context.config)
+
+    def design(job_id):
+        try:
+            return request.context.jobs.get(int(job_id))
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        return validate_spec(build_dock_spec(
+            payload.get("architecture"), payload.get("bodies"), settings, design,
+            str(payload.get("name") or "")))
+    except (ValueError, TypeError) as error:
+        raise ApiError(str(error), 400) from error
+
+
+def _dock_reply(queued: dict, spec: dict) -> dict:
+    """What was understood: the ring that was found in each component, above all."""
+    queued["architecture"] = spec["architecture"]
+    queued["components"] = spec.get("components_read") or []
+    queued["notes"] = spec.get("notes") or []
+    return queued
+
+
+@route("POST", "/api/dock")
+def dock(request: Request) -> dict:
+    """Dock one, two or three bodies into an architecture, with RPXDock.
+
+        {"architecture": "T32",
+         "bodies": [{"pdb": "...", "name": "trimer.pdb", "allowed": "A10-40"},
+                    {"job": 4, "design": 0}],
+         "settings": {"keep": 10, "table": "ilv_h"}}
+    """
+    spec = _dock_spec(request)
+    return _dock_reply(request.context.jobs.submit(spec).to_dict(), spec)
+
+
+@route("POST", "/api/dock/validate")
+def dock_validate(request: Request) -> dict:
+    """The same check, with nothing queued: what each component was taken for."""
+    spec = _dock_spec(request)
+    return {"ok": True, "architecture": spec["architecture"], "mode": spec["mode"],
+            "components": spec["components_read"], "notes": spec["notes"],
+            "runner": spec["model"], "run": spec["run"]}
+
+
+@route("GET", "/api/dock/options")
+def dock_option_catalogue(request: Request) -> dict:
+    """What docking can be asked for, and whether anything here can do it."""
+    runner = dock_runner(request.context.jobs, request.context.config)
+    found = request.context.jobs.runner(runner)
+    tables = getattr(getattr(found, "generator", None), "tables", None)
+    why = "" if runner != "mock" else (
+        "Nothing here can dock. RPXDock runs on this machine without a GPU: "
+        "python3 proteincad/colab_worker.py setup --only rpxdock, then restart.")
+    return {**dock_options(tables), "available": not why, "why": why, "runner": runner}
+
+
+@route("POST", "/api/design/validate")
+def design_validate(request: Request) -> dict:
+    """Check a spec without running it. The free dry run, and a real check.
+
+    A refusal comes back as `accepted: false` with the reason rather than as a
+    4xx, because a dry run that fails is a normal answer and should not read
+    to the panel like the server being down.
+    """
+    try:
+        return {"accepted": True, "spec": validate_spec(request.json)}
+    except ValueError as error:
+        return {"accepted": False, "error": str(error)}
+
+
+@route("POST", "/api/fold")
+def fold_text(request: Request) -> dict:
+    """Design a sequence for a structure the caller built, not for a job.
+
+    The counterpart of POST /fold on the hosted API, and the same two shapes:
+    a `pdb` with `chains`, or `states` for one sequence across several
+    conformations. It is how an assembly the agent put together itself -- a
+    ring, a merged motor -- gets a sequence at all.
+    """
+    payload = request.json if isinstance(request.json, dict) else {}
+    settings = payload.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise ApiError("settings must be an object", 400)
+    settings = dict(settings or {})
+    settings.setdefault("model", request.context.config.runner)
+
+    states = payload.get("states")
+    try:
+        if isinstance(states, list) and states:
+            prepared = [{"name": str(s.get("name") or "state.pdb"),
+                         "pdb": str(s.get("pdb") or ""),
+                         "chains": s.get("chains"),
+                         # Carried as given, including absent: the builder reads
+                         # a missing weight as 1 and refuses one that is not a
+                         # number, so there is one place that decides.
+                         **({} if s.get("weight") is None
+                            else {"weight": s["weight"]})}
+                        for s in states if isinstance(s, dict)]
+            spec = validate_spec(build_multistate_fold_spec(prepared, settings))
+        else:
+            spec = validate_spec(build_fold_spec_for_text(
+                str(payload.get("pdb") or ""),
+                str(payload.get("name") or "structure.pdb"),
+                payload.get("chains"), settings))
+    except ValueError as error:
+        raise ApiError(str(error), 400) from error
+
+    job = request.context.jobs.submit(spec).to_dict()
+    run = spec.get("run") or {}
+    job["designing"] = (spec.get("complex") or {}).get("binderChains") or []
+    job["tiedChains"] = run.get("tiedChains") or []
+    job["tiedGroups"] = run.get("tiedGroups") or []
+    # Echoed so the caller can report the weighting it asked for. Absent when
+    # nobody asked, which is the ordinary job.
+    if run.get("tiedWeights"):
+        job["tiedWeights"] = run["tiedWeights"]
+    return job
+
+
 def _job(request: Request):
     try:
         job_id = int(request.params["job_id"])
@@ -516,6 +831,290 @@ def _scan_id(request: Request) -> str:
     if not re.fullmatch(r"[0-9a-f]{8,32}", scan_id):
         raise ApiError("a scan id is a hex digest", 400)
     return scan_id
+
+
+# --------------------------------------------------- borrowing the hosted GPU
+#
+# Signing this copy in to the deployed proteinCAD, so the local agent can send
+# jobs to the GPU that already exists rather than starting a second one. The
+# token is a credential: it arrives once, is written to the data directory with
+# owner-only permissions, and is never sent back.
+
+
+@route("GET", "/api/cloud")
+def cloud_status(request: Request) -> dict:
+    """Whether this copy is signed in to a hosted deployment, and as whom."""
+    config = request.context.config
+    session = request.context.cloud
+    return {
+        "url": config.cloud_url,
+        "runner": "cloud" in request.context.jobs.runner_names(),
+        **session.public(),
+    }
+
+
+@route("POST", "/api/cloud/token")
+def cloud_sign_in(request: Request) -> dict:
+    """Take a refresh token copied from the website, and use it from now on.
+
+    Body: {"token": "<refresh token>"}  -- or {"token": ""} to sign out.
+
+    Loopback only, for the same reason POST /api/compute is: on a shared
+    address this would be a way to make somebody else's server act as you.
+    """
+    config = request.context.config
+    if not config.allow_remote_config:
+        raise ApiError(
+            "this server will not take a sign-in over the API. It is bound to "
+            f"{config.host}, not loopback.", 403)
+
+    token = str(request.json.get("token") or "").strip()
+    session = request.context.cloud
+    if token:
+        session.set_refresh(token)
+        # Checked before it is kept, so a mistyped paste is an error message
+        # rather than a runner that fails on the first job.
+        verdict = session.check()
+        if not verdict.get("signed_in"):
+            session.forget()
+            raise ApiError(verdict.get("why") or "that sign-in did not work", 400)
+        cognito.save_refresh_token(config, token)
+    else:
+        session.forget()
+        cognito.save_refresh_token(config, "")
+
+    # Rebuilt rather than mutated: build_runners is the one place that decides
+    # what a configuration can run, and signing in changes that answer.
+    request.context.jobs.runners = build_runners(config, session)
+    return {"url": config.cloud_url,
+            "runner": "cloud" in request.context.jobs.runner_names(),
+            "runners": request.context.jobs.runner_names(),
+            **session.public()}
+
+
+# ------------------------------------------------------------------ the agent
+#
+# The model lives on this side of the wire and so does its key. Nothing in web/
+# ever holds a credential -- see the note at the top of web/src/api.js -- so the
+# panel posts a prompt and polls an event log, and the loop runs here.
+#
+# Six routes, which is the whole interface: ask what the agent is, start a
+# campaign, say something to it, read what it has done, answer the gate it is
+# parked on, and download what it produced.
+
+
+@route("GET", "/api/agent")
+def agent_status(request: Request) -> dict:
+    """Whether the agent is configured, what it is made of, and its campaigns.
+
+    Answers with `configured: false` and the reason rather than 404ing, so the
+    panel can show the setup instructions instead of having to tell a feature
+    that is missing apart from a server that is old.
+    """
+    return request.context.agents.status()
+
+
+@route("POST", "/api/agent/check")
+def agent_check(request: Request) -> dict:
+    """Ask the provider whether this key and this model actually work.
+
+    A request of its own because the alternative is finding out three tool
+    calls into a campaign, where a wrong model name reads as the agent being
+    broken.
+    """
+    return request.context.agents.check()
+
+
+@route("POST", "/api/agent/effort")
+def agent_effort(request: Request) -> dict:
+    """How hard the model thinks per turn: {"effort": "high"}.
+
+    A preference, remembered across restarts, and refused when the deployment
+    names one in PROTEINCAD_AGENT_EFFORT -- the same rule the model follows,
+    for the same reason.
+    """
+    try:
+        return request.context.agents.set_effort(request.json.get("effort", ""))
+    except ToolError as error:
+        raise ApiError(str(error), 400) from error
+
+
+@route("POST", "/api/agent/model")
+def agent_model(request: Request) -> dict:
+    """Change which model the agent drives: {"model": "gpt-5.1"}.
+
+    Remembered across restarts, because it is a preference rather than a fact
+    about the deployment. A server started with PROTEINCAD_AGENT_MODEL set
+    refuses, and says why: configuration wins over a click, and a click that
+    appears to work and does not is worse than one that is declined.
+    """
+    try:
+        return request.context.agents.set_model(request.json.get("model", ""))
+    except ToolError as error:
+        raise ApiError(str(error), 400) from error
+
+
+@route("POST", "/api/agent")
+def agent_start(request: Request) -> dict:
+    """Start a campaign.
+
+    Body: {"goal": "...", "scene": {...}, "structures": [{"name", "pdb"}],
+           "budget": {...}, "auto_approve": false}
+
+    `scene` is what app.session() produces -- what the user is looking at --
+    and is optional: an agent given a goal and no scene fetches its own
+    structures.
+
+    `structures` is the same scene as coordinates, written straight into the
+    campaign workspace. Describing a structure is not the same as handing it
+    over: a campaign told "there is a C3 ring called X on the screen" and given
+    no way to open X stops and asks the person to go and find it. The text goes
+    to disk and never into the model's input -- it reads the names from the
+    scene and opens what it needs.
+    """
+    payload = request.json
+    store = request.context.agents
+    try:
+        campaign = store.start(
+            payload.get("goal") or payload.get("prompt") or "",
+            budget=payload.get("budget") if isinstance(payload.get("budget"), dict) else None,
+            auto_approve=bool(payload.get("auto_approve")),
+            scene=payload.get("scene") if isinstance(payload.get("scene"), dict) else None,
+            structures=payload.get("structures"),
+        )
+    except ToolError as error:
+        raise ApiError(str(error), 400) from error
+    return campaign.to_dict()
+
+
+@route("GET", "/api/agent/{campaign_id}")
+def agent_campaign(request: Request) -> dict:
+    """One campaign, plus everything that has happened since `?since=<seq>`.
+
+    The event log is the interface: the panel holds a cursor, asks for what is
+    new, and never has to be told what changed. Same shape whether the campaign
+    is running, parked on an approval or finished last week.
+    """
+    campaign = _campaign(request)
+    try:
+        since = int(request.query.get("since", 0))
+    except ValueError as error:
+        raise ApiError("since must be a sequence number", 400) from error
+    return {**campaign.to_dict(), "log": campaign.events(since=since)}
+
+
+@route("POST", "/api/agent/{campaign_id}/message")
+def agent_message(request: Request) -> dict:
+    """Say something to a campaign. Also what restarts a parked one."""
+    campaign = _campaign(request)
+    try:
+        request.context.agents.message(campaign, request.json.get("text", ""))
+    except ToolError as error:
+        raise ApiError(str(error), 400) from error
+    return campaign.to_dict()
+
+
+@route("POST", "/api/agent/{campaign_id}/decide")
+def agent_decide(request: Request) -> dict:
+    """Answer the gate: {"approve": true} or {"approve": false, "why": "..."}.
+
+    A decline is an answer rather than an error -- the tool call gets a result
+    saying the person said no, and the agent decides what to do instead. Also
+    takes {"budget": {"turns": 20}} to let a campaign that ran out carry on.
+    """
+    campaign = _campaign(request)
+    payload = request.json
+    store = request.context.agents
+    try:
+        if isinstance(payload.get("budget"), dict):
+            store.raise_budget(campaign, payload["budget"])
+        if "approve" in payload:
+            store.decide(campaign, bool(payload["approve"]), str(payload.get("why") or ""))
+    except ToolError as error:
+        raise ApiError(str(error), 400) from error
+    return campaign.to_dict()
+
+
+@route("POST", "/api/agent/{campaign_id}/scene")
+def agent_scene(request: Request) -> dict:
+    """The viewer says what is on screen now.
+
+    Body: {"scene": {...}, "structures": [{"name", "pdb"}]} -- the same two
+    shapes `POST /api/agent` takes at the start, sent again whenever the person
+    loads, closes or moves something. It replaces what the campaign knew rather
+    than adding to it, and the structures come only when the set has changed,
+    so this is small and frequent rather than large and rare.
+
+    Refused by the campaign itself when it was started without the scene: a
+    campaign the person chose not to share the viewer with does not get it
+    shared later through another door.
+    """
+    campaign = _campaign(request)
+    payload = request.json
+    scene = payload.get("scene") if isinstance(payload.get("scene"), dict) else None
+    structures = payload.get("structures") if isinstance(payload.get("structures"), list) else None
+    campaign.watch_scene(scene, structures)
+    return campaign.to_dict()
+
+
+@route("POST", "/api/agent/{campaign_id}/cancel")
+def agent_cancel(request: Request) -> dict:
+    """The kill switch. What it has produced stays; saying anything to it
+    afterwards starts it again."""
+    campaign = _campaign(request)
+    return request.context.agents.cancel(campaign).to_dict()
+
+
+@route("GET", "/api/agent/{campaign_id}/artifacts/{name}")
+def agent_artifact(request: Request) -> Response:
+    """A design the agent saved, as a file. The point of the whole thing."""
+    campaign = _campaign(request)
+    name = request.params["name"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", name) or ".." in name:
+        raise ApiError("that is not an artifact name", 400)
+    try:
+        path = campaign.artifact_path(name)
+    except Exception as error:
+        raise ApiError("that is not an artifact of this campaign", 400) from error
+    if not path.is_file():
+        raise ApiError(f"this campaign has no artifact {name}", 404)
+    return Response(
+        path.read_bytes(),
+        content_type="chemical/x-cif" if name.endswith(".cif") else "chemical/x-pdb",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@route("GET", "/api/agent/{campaign_id}/files/{name}")
+def agent_file(request: Request) -> Response:
+    """A working file from the campaign's workspace.
+
+    Not a result -- the agent publishes those itself -- but downloadable all
+    the same, because the alternative is a structure that exists, is correct,
+    and that nobody but the agent can reach.
+    """
+    campaign = _campaign(request)
+    name = request.params["name"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", name) or ".." in name:
+        raise ApiError("that is not a file name", 400)
+    try:
+        path = campaign.file_path(name)
+    except Exception as error:
+        raise ApiError("that is not a file of this campaign", 400) from error
+    if not path.is_file():
+        raise ApiError(f"this campaign has no file {name}", 404)
+    return Response(
+        path.read_bytes(),
+        content_type="chemical/x-cif" if name.endswith(".cif") else "chemical/x-pdb",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+def _campaign(request: Request):
+    campaign = request.context.agents.get(request.params["campaign_id"])
+    if campaign is None:
+        raise ApiError(f"no campaign {request.params['campaign_id']}", 404)
+    return campaign
 
 
 @route("POST", "/api/session")

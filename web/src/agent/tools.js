@@ -1,0 +1,1953 @@
+// What the agent can do, in the browser.
+//
+// The port of `proteincad/agent_tools.py`, and only the bodies: the names, the
+// descriptions and the parameter schemas come out of `web/agent-tools.json`,
+// which is generated from the Python by `tools/export_agent_tools.py` and
+// checked for staleness by `tools/push-adumbra.sh`. Those descriptions are
+// most of what the model knows about what it may do, so a second hand-written
+// copy would be a second agent; there is one copy and this file fills it in.
+//
+// WHAT RUNS WHERE
+//
+// Three kinds of tool, and the split is the whole design:
+//
+//   geometry    `core.js`, in this tab. The same module `tools/agent_core.mjs`
+//               runs for the Python agent, so a crop is a crop either way.
+//   research    fetched straight from the RCSB and the EBI, which both serve
+//               `Access-Control-Allow-Origin: *`. Nothing of ours in the path.
+//   jobs        the hosted API, with the visitor's Cognito token: the same
+//               routes the Design panel posts to, so the quotas, the approval
+//               of spend and the ownership checks are the ones already there.
+//
+// WHAT IS NOT HERE, AND WHY
+//
+// `mock`. The hosted API decides the runner itself (`spec["model"] = "ec2"` in
+// cloud_api.py) and there is no mock runner behind it. That is the right way
+// round: a mock run returns an ideal poly-glycine bundle no model chose, and
+// the one thing worse than a design that failed is a placeholder that reads
+// like one that worked. `build_spec` is the free check instead, and it is a
+// real one -- it runs the same `validate_spec` the submit path runs.
+//
+// `gpu_start` and `gpu_stop`. Deliberately absent from the hosted API: shared,
+// a stop button is a way for one signed-in person to kill somebody else's run.
+// The tools stay registered and answer with that, because an agent told why it
+// cannot do something plans around it, and an agent told nothing retries.
+//
+// `cpu_start` is the exception, and it is worth being clear about why it is
+// not the same thing. The objection above is about ending somebody's work and
+// about the single card; starting a machine with no card in it interrupts
+// nothing and takes nothing away from a design. It is charged to the
+// signed-in person's own daily start quota like every other start.
+
+import { ACTIONS, Fault } from './core.js';
+import {
+  helicalBundle, isPlaceholder, markPlaceholder, radiusOfGyration, toPDB,
+} from './placeholder.js';
+import { safeName } from './store.js';
+import { parseStructure } from '../io/load.js';
+import { readCCP4Stream } from '../io/ccp4.js';
+import { DensityMap } from '../core/density.js';
+import { emdbId, entryUrl, mapUrl } from '../io/emdb.js';
+import {
+  axisForMode, descriptors, detectAxis, expectedPeriod, scan, splitComponents,
+  angleList, riseList,
+} from '../core/landscape.js';
+
+export const RCSB_SEARCH = 'https://search.rcsb.org/rcsbsearch/v2/query';
+export const RCSB_ENTRY = 'https://data.rcsb.org/rest/v1/core/entry/{id}';
+export const RCSB_FILE = 'https://files.rcsb.org/download/{id}.cif';
+const HTTP_TIMEOUT = 30_000;
+
+/** A refusal to show the model: a bad argument, a missing file, no atoms. */
+export class ToolError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ToolError';
+  }
+}
+
+/** This tool costs money and nobody has said yes yet. Not an error. */
+export class NeedsApproval extends Error {
+  constructor(tool, args, why) {
+    super(why);
+    this.name = 'NeedsApproval';
+    this.tool = tool;
+    this.arguments = args;
+    this.why = why;
+  }
+}
+
+/* ------------------------------------------------------------- the registry */
+
+export const TOOLS = new Map();
+const BODIES = new Map();
+
+/** The RFdiffusion3 manual, by section. Filled once by `loadGuide`. */
+const GUIDE = new Map();
+/** And the docking one. */
+const DOCK_GUIDE = new Map();
+
+function sectionsOf(text) {
+  const found = new Map();
+  let name = '';
+  for (const line of String(text).split('\n')) {
+    if (line.startsWith('## ')) {
+      name = line.slice(3).trim().toLowerCase();
+      found.set(name, []);
+    } else if (name) found.get(name).push(line);
+  }
+  return found;
+}
+
+/**
+ * Read `web/rfd3-guide.md`, which is the same file the Python agent reads.
+ *
+ * Not fatal when it is missing: a page that cannot show a manual is still a
+ * page that can design, and the tool says so when it is asked.
+ */
+export async function loadGuide(fetchText) {
+  for (const [file, into] of [['./rfd3-guide.md', GUIDE], ['./rpxdock-guide.md', DOCK_GUIDE]]) {
+    let found;
+    try {
+      found = sectionsOf(await fetchText(file));
+    } catch (error) {
+      // The first is asked for by name; the second is newer than some pages.
+      if (into === GUIDE) throw error;
+      continue;
+    }
+    // A read that came back empty is a page that did not have it, and is not a
+    // reason to forget a manual that is already here.
+    if (found.size) {
+      into.clear();
+      for (const [key, lines] of found) into.set(key, lines);
+    }
+  }
+  return [...GUIDE.keys()];
+}
+
+/** Load the generated table and attach the bodies in this file. */
+export async function loadTools(fetchJson) {
+  if (TOOLS.size) return TOOLS;
+  const table = await fetchJson('./agent-tools.json');
+  for (const entry of table.tools || []) {
+    const run = BODIES.get(entry.name);
+    if (!run) continue; // a tool this build cannot host; see `unavailable` below
+    TOOLS.set(entry.name, { ...entry, run });
+  }
+  const missing = (table.tools || [])
+    .map((t) => t.name)
+    .filter((name) => !BODIES.has(name));
+  if (missing.length) {
+    throw new Error(`web/agent-tools.json lists tools this page cannot run: ${missing.join(', ')}. `
+      + 'Add a body in web/src/agent/tools.js, or the two have drifted.');
+  }
+  return TOOLS;
+}
+
+function body(name, run) {
+  BODIES.set(name, run);
+}
+
+/** The tool list, in the Responses API's shape. */
+export function schemas() {
+  return [...TOOLS.values()].map((entry) => ({
+    type: 'function',
+    name: entry.name,
+    description: entry.description,
+    parameters: entry.parameters,
+    strict: false,
+  }));
+}
+
+/** What the panel lists, so a person can see what the agent may do. */
+export function catalogue() {
+  return [...TOOLS.values()].map((entry) => ({
+    name: entry.name,
+    cost: entry.cost,
+    description: entry.description.trim().split('\n')[0],
+  }));
+}
+
+/** What this particular call costs, as opposed to what the tool can cost. */
+export function costOf(context, name, args) {
+  const entry = TOOLS.get(name);
+  if (!entry) return 'none';
+  // On the hosted API there is no mock runner, so nothing that reaches a model
+  // is ever free. `free_when` in the Python exists only to keep a mock dry run
+  // from stopping for a click; here a dry run is `build_spec`, which is free
+  // because it runs nothing.
+  //
+  // One exception, and it is the same thing: a dock has its dry run inside it.
+  if (name === 'dock_structures' && args && args.dry_run) return 'none';
+  return entry.cost;
+}
+
+/** One approval covers one request, not the tool forever. */
+export function approvalKey(name, args) {
+  return `${name}:${JSON.stringify(args, Object.keys(args || {}).sort())}`;
+}
+
+export function whyApproval(name, args) {
+  if (name === 'gpu_start') return 'Starting the GPU instance costs money for as long as it runs.';
+  if (name === 'cpu_start') {
+    return 'Starting a machine with no GPU costs money for as long as it runs -- less '
+      + 'per hour than a card, and more per site scored, because it is far slower at it.';
+  }
+  if (name === 'score_site') {
+    // Counted in models of the site, not designs: that is the work, and it is
+    // what is being paid for. Out here there is no local PLACER to be free on
+    // -- the hosted deployment has one machine and it is the GPU one.
+    const samples = Number(args.samples || 50);
+    return `This runs PLACER on the hosted GPU: ${samples} models of the site, `
+      + 'billed per second of GPU time.';
+  }
+  if (name === 'predict_structure') {
+    const samples = Number(args.samples || 1);
+    return `This predicts a complex with Boltz-1 on the hosted GPU: ${samples} `
+      + `structure${samples === 1 ? '' : 's'}, billed per second of GPU time.`;
+  }
+  if (name === 'dock_structures') {
+    return `This docks ${args.architecture || 'those parts'} with RPXDock on the hosted `
+      + 'machine: a minute or two, billed by the second.';
+  }
+  const count = Number(args.num_designs || args.numDesigns || 1);
+  const what = name === 'fold_design' ? 'fold' : 'design';
+  return `This runs the model on the hosted GPU: ${count} ${what}${count === 1 ? '' : 's'}, `
+    + 'billed per second of GPU time.';
+}
+
+/** Run one tool call, enforcing its cost first. */
+export async function runTool(context, name, args) {
+  const entry = TOOLS.get(name);
+  if (!entry) {
+    throw new ToolError(`there is no tool called ${JSON.stringify(name)}. `
+      + `Available: ${[...TOOLS.keys()].join(', ')}`);
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new ToolError('arguments must be an object');
+  }
+  // Before the gate, not after: a call that is going to be refused whatever
+  // the answer should not cost the person a decision, and asking them to
+  // approve GPU time for something that cannot run reads as though it could.
+  // Same hoist as `_refuse_before_asking` in agent_tools.py.
+  refuseBeforeAsking(name, args);
+  if (costOf(context, name, args) === 'gpu'
+      && !context.approved.has(approvalKey(name, args))) {
+    throw new NeedsApproval(name, args, whyApproval(name, args));
+  }
+  try {
+    return await entry.run(context, args);
+  } catch (error) {
+    // A Fault out of the shared core is a refusal written for a person, which
+    // is exactly what a ToolError is; anything else is a bug and keeps its
+    // name so it is visible as one.
+    if (error instanceof Fault) throw new ToolError(error.message);
+    throw error;
+  }
+}
+
+/* ----------------------------------------------------------------- the rules
+
+   Everything below mirrors the refusals in agent_tools.py. They are the part
+   that matters most: each one is a mistake a campaign actually made.          */
+
+const DRY_RUN_PHRASES = [
+  'mock', 'dry run', 'dry-run', 'placeholder', 'without the gpu', 'no gpu',
+  'without a gpu', "don't spend", 'do not spend', 'without spending',
+  'free run', 'smoke test', 'pipeline test', 'test the pipeline',
+];
+
+/**
+ * The refusals that are certain and free, hoisted above the approval gate.
+ *
+ * Only the ones that depend on nothing but which tool was called. `gpu_start`
+ * is declared `cost: "gpu"` by the shared table -- correctly, because on a
+ * laptop it does start a machine and does cost money -- so without this the
+ * hosted agent would park a campaign on "approve starting the GPU?" for a
+ * tool that is going to refuse either way.
+ */
+// Word for word the Python's `NO_SCORE_WITH_STATES`, because it is the same
+// fact about the same file. Said in two places for the same two reasons: above
+// the gate, so nobody is asked to approve a job that cannot run, and in the
+// body, so the setting cannot be dropped silently by another path.
+const NO_SCORE_WITH_STATES =
+  'a multi-state design cannot score a site while it runs: the states are tied into '
+  + 'one file, so the site would be in it several times over in several conformations '
+  + 'at once. Design the sequence first, then `score_site` the design you keep -- that '
+  + 'scores one conformation, which is the question.';
+
+function refuseBeforeAsking(name, args = {}) {
+  if (name === 'gpu_start' || name === 'gpu_stop') throw new ToolError(NO_CONTROLS);
+  if (name === 'fold_design' && args.states
+      && (args.score_site || args.score_residue || args.score_ligand)) {
+    throw new ToolError(NO_SCORE_WITH_STATES);
+  }
+  if (name === 'dock_structures') dockComponents(args);
+}
+
+/** Did the person ask for scaffolding rather than a protein? */
+export function dryRunAsked(goal) {
+  const low = String(goal || '').toLowerCase();
+  return DRY_RUN_PHRASES.some((phrase) => low.includes(phrase));
+}
+
+function goalOf(context) {
+  return String((context.campaign && context.campaign.state.goal) || '');
+}
+
+async function looksPlaceholder(context, name) {
+  if (!name) return false;
+  let text;
+  try {
+    text = await readText(context, safeName(name));
+  } catch {
+    return false;
+  }
+  if (isPlaceholder(text)) return true;
+  const stem = safeName(name).replace(/\.[^.]*$/, '').toLowerCase();
+  return ['mock', 'placeholder'].some(
+    (word) => new RegExp(`(?:^|[^a-z])${word}(?:[^a-z]|$)`).test(stem));
+}
+
+/** Keep the placeholder marker on anything built out of placeholder parts. */
+async function carry(context, pdb, ...sources) {
+  for (const name of sources) {
+    if (await looksPlaceholder(context, name)) return markPlaceholder(pdb);
+  }
+  return pdb;
+}
+
+/** Refuse to design a sequence onto geometry no model chose. */
+async function refusePlaceholderInput(context, ...names) {
+  if (dryRunAsked(goalOf(context))) return;
+  for (const name of names) {
+    if (!name) continue;
+    if (await looksPlaceholder(context, name)) {
+      throw new ToolError(`\`${name}\` is placeholder geometry -- a poly-glycine bundle no `
+        + 'model chose -- and this campaign asked for a real protein. A real sequence '
+        + 'designed onto it is still unbuildable, and its metrics describe the placeholder, '
+        + 'so this is refused rather than warned about. Get a backbone from a real design '
+        + 'run first. If the real model cannot produce one, say that plainly and say why.');
+    }
+  }
+}
+
+async function placeholderNote(context, ...names) {
+  for (const name of names) {
+    if (name && await looksPlaceholder(context, name)) {
+      return `\`${name}\` is placeholder geometry: no model chose this fold. A sequence `
+        + 'designed onto it is a real sequence for a backbone nobody designed, and the '
+        + 'metrics describe the placeholder. Do not report it as a motor, a design, or '
+        + 'evidence that a construct works.';
+    }
+  }
+  return '';
+}
+
+/* --------------------------------------------------------------- the helpers */
+
+function name(value) {
+  const asked = String(value || '').trim();
+  if (!asked) throw new ToolError('no file was named');
+  return safeName(asked);
+}
+
+async function readText(context, file) {
+  const clean = name(file);
+  const text = await context.campaign.readFile(clean);
+  if (text === null) {
+    const files = (await context.campaign.listFiles()).map((f) => f.name);
+    throw new ToolError(`there is no file called ${clean} in this campaign's workspace. `
+      + (files.length
+        ? `It has: ${files.join(', ')}. Use open_structure to bring one in.`
+        : 'It is empty -- open_structure with a pdb_id puts something in it.'));
+  }
+  return text;
+}
+
+function chainList(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const items = typeof value === 'string' ? [value] : [...value];
+  const out = items.map((c) => String(c).trim().slice(0, 1)).filter(Boolean);
+  return out.length ? out : null;
+}
+
+/**
+ * A list of residue or ligand names, from a string or a list of them.
+ *
+ * Unlike `chainList` nothing is truncated: these are whole names -- `HEM`,
+ * `B-HEM-500`, `A-149` -- and a one-character slice of one is a different
+ * residue. The mirror of `_as_names` in agent_tools.py.
+ */
+function names(value) {
+  if (value === null || value === undefined || value === '') return [];
+  const items = typeof value === 'string' ? [value] : [...value];
+  return items.map((v) => String(v).trim()).filter(Boolean);
+}
+
+/**
+ * A JSON GET or POST, with the three failures told apart.
+ *
+ * They used to be one. `response.json()` on an empty body throws a
+ * SyntaxError, the catch below wrapped everything it did not recognise as
+ * "cannot reach <host>", and so the single most ordinary thing a search can
+ * do -- match nothing -- was reported to the model as the service being
+ * down. RCSB answers a query with no hits with `204 No Content` and no body,
+ * which is a perfectly good answer and is 2xx, so `response.ok` is true.
+ *
+ * An empty body is therefore not an error: it comes back as `{}` and the
+ * caller decides what nothing means. Only a real fetch rejection is a
+ * reachability problem, and a body that is present but unparseable is the
+ * host misbehaving -- which is worth saying in those words, because the three
+ * have three different things to do about them.
+ */
+async function getJson(url, options = {}) {
+  const clock = new AbortController();
+  const timer = setTimeout(() => clock.abort(), HTTP_TIMEOUT);
+  const host = new URL(url).host;
+  let response;
+  try {
+    response = await fetch(url, { ...options, signal: clock.signal });
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new ToolError(`${host} did not answer within ${Math.round(HTTP_TIMEOUT / 1000)}s`);
+    }
+    throw new ToolError(`cannot reach ${host}: ${error.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!response.ok) throw new ToolError(`${host} returned ${response.status}`);
+  const text = response.status === 204 ? '' : await response.text().catch(() => '');
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ToolError(`${host} answered with something that is not JSON`);
+  }
+}
+
+/* -------------------------------------------------------------------- research */
+
+body('search_pdb', async (context, args) => {
+  const query = String(args.query || '').trim();
+  if (!query) throw new ToolError('say what to search for');
+  const limit = Math.max(1, Math.min(Number(args.limit) || 5, 10));
+
+  const found = await getJson(RCSB_SEARCH, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: { type: 'terminal', service: 'full_text', parameters: { value: query } },
+      return_type: 'entry',
+      request_options: { paginate: { start: 0, rows: limit }, results_verbosity: 'minimal' },
+    }),
+  });
+
+  const ids = (found.result_set || [])
+    .map((row) => String(row.identifier || ''))
+    .filter(Boolean)
+    .slice(0, limit);
+
+  const entries = [];
+  for (const pdbId of ids) {
+    let meta = {};
+    try {
+      meta = await getJson(RCSB_ENTRY.replace('{id}', pdbId));
+    } catch {
+      meta = {};
+    }
+    const info = meta.rcsb_entry_info || {};
+    entries.push({
+      pdb_id: pdbId,
+      title: String((meta.struct || {}).title || '').trim(),
+      method: (meta.exptl || []).map((e) => String(e.method || '')).join(', '),
+      resolution: (info.resolution_combined || [null])[0],
+      polymer_entities: info.polymer_entity_count,
+      chains: info.deposited_polymer_entity_instance_count,
+      residues: info.deposited_modeled_polymer_monomer_count,
+    });
+  }
+  return {
+    query, total: found.total_count || entries.length, entries,
+    source: 'RCSB PDB search API (search.rcsb.org)',
+    // Said plainly, because the alternative is the model deciding the search
+    // is broken and giving up on a line of work that only needed rewording.
+    ...(entries.length ? {} : {
+      note: `nothing in the PDB matches "${query}". The search worked -- that is `
+        + 'the answer. Try fewer words, or the protein\'s name rather than a '
+        + 'description of what it does.',
+    }),
+  };
+});
+
+/* ----------------------------------------------------------------- structures */
+
+async function loadStructure(context, args) {
+  if (args.job !== undefined && args.job !== null) {
+    const jobId = String(args.job);
+    const index = Number(args.design || 0);
+    const text = await context.api.designText(jobId, index);
+    return [`job${jobId}-design-${index}.pdb`, text];
+  }
+
+  const pdbId = String(args.pdb_id || '').trim();
+  if (pdbId) {
+    if (!/^[0-9A-Za-z]{4}$/.test(pdbId)) {
+      throw new ToolError(`${pdbId} is not a PDB id; they are four characters, like 7CGO`);
+    }
+    const url = RCSB_FILE.replace('{id}', pdbId.toUpperCase());
+    const response = await fetch(url).catch((error) => {
+      throw new ToolError(`cannot reach files.rcsb.org: ${error.message}`);
+    });
+    if (!response.ok) {
+      throw new ToolError(response.status === 404
+        ? `the RCSB has no entry ${pdbId.toUpperCase()}`
+        : `files.rcsb.org returned ${response.status} for ${pdbId.toUpperCase()}`);
+    }
+    return [`${pdbId.toUpperCase()}.cif`, await response.text()];
+  }
+
+  const asked = String(args.file || '').trim();
+  if (asked) {
+    const file = name(asked);
+    const mine = await context.campaign.readFile(file);
+    if (mine !== null) return [file, mine];
+    // A campaign is not an island. The ring the person is looking at was
+    // built by the run before this one, and a new campaign that cannot reach
+    // it has to be told everything twice -- which is what happened: the model
+    // read the right name off the scene and the workspace said no such file.
+    const borrowed = await context.borrow(file);
+    if (borrowed) return [file, borrowed];
+    const here = (await context.campaign.listFiles()).map((f) => f.name);
+    const shelf = (await context.library()).map((row) => row.file);
+    throw new ToolError(`nothing here is called ${file}. This campaign has `
+      + `${here.length ? here.join(', ') : 'nothing yet'}`
+      + `${shelf.length ? `; earlier campaigns have ${[...new Set(shelf)].join(', ')}` : ''}`
+      + '. Use list_library to see everything, or give a pdb_id to fetch one.');
+  }
+  throw new ToolError('give a pdb_id, a file, or a job and design to open');
+}
+
+body('open_structure', async (context, args) => {
+  const [file, text] = await loadStructure(context, args);
+  const written = await context.campaign.writeFile(file, text);
+  const summary = ACTIONS.summary({ structure: { text, name: written } });
+  return { file: written, bytes: text.length, ...summary };
+});
+
+body('list_library', async (context) => {
+  const mine = (await context.campaign.listFiles()).map((f) => f.name).sort();
+  // The library on a laptop is other campaigns' directories plus the sample
+  // and cache folders. Here it is the other campaigns this account has in this
+  // browser -- which is the part that matters, because "the ring from last
+  // time" is almost always in one of them.
+  const shelf = await context.library();
+  return {
+    workspace: mine,
+    library: shelf.slice(0, 60),
+    how: 'open_structure with file set to any of these names copies it into this '
+      + "campaign's workspace; the extension is optional",
+    note: shelf.length ? '' : 'nothing from earlier campaigns is in this browser. A '
+      + 'campaign run on another machine is not reachable from here.',
+  };
+});
+
+// What is on the viewer's screen now, as the viewer last said. The schema and
+// the description live in proteincad/agent_tools.py, like every other tool's;
+// this is the same answer computed against the browser campaign's state.
+body('current_scene', async (context) => {
+  const held = context.campaign.state.scene;
+  if (!held || !held.scene) {
+    const shared = context.campaign.state.watch_scene;
+    return {
+      structures: [], maps: [], selection: [],
+      why: shared
+        ? 'nothing is loaded in the viewer, or the page is not open'
+        : 'the viewer has not said what is on screen. The campaign was started '
+          + 'without it',
+      how: 'ask the person to load a structure, or open one yourself with '
+        + 'open_structure -- do not claim they have nothing open',
+    };
+  }
+  const scene = held.scene;
+  const files = (await context.campaign.listFiles()).map((entry) => entry.name);
+  const byLower = new Map(files.map((name) => [name.toLowerCase(), name]));
+  const workspaceFile = (name) => {
+    const stem = String(name || '').trim();
+    const safe = stem.replace(/[^A-Za-z0-9._-]/g, '_');
+    for (const candidate of [stem, `${stem}.pdb`, `${stem}.cif`, safe, `${safe}.pdb`]) {
+      const hit = byLower.get(candidate.toLowerCase());
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return {
+    structures: (scene.structures || []).map((item) => ({
+      name: item.name,
+      file: workspaceFile(item.name),
+      title: item.title || '',
+      // Without the per-chain sequences: they are the biggest thing in a
+      // scene and almost never what is being asked about.
+      chains: (item.chains || []).map((chain) => ({
+        id: chain.id, kind: chain.kind, residues: chain.residues,
+      })),
+      residues: item.residues,
+      atoms: item.atoms,
+      shown_as: item.representation,
+      visible: item.visible !== false,
+    })),
+    maps: (scene.maps || []).map((map) => ({
+      name: map.name, title: map.title || '', open_with: map.open_with,
+    })),
+    selection: scene.selection || [],
+    as_of: held.at,
+    note: '`file` is the workspace copy; a null one is on their screen but not '
+      + 'in your workspace yet',
+  };
+});
+
+body('open_map', async (context, args) => {
+  const asked = String(args.emdb_id || '').trim();
+  let file = String(args.file || '').trim();
+  if (!asked && !file) {
+    throw new ToolError('give an emdb_id to fetch, or the file of a map already here');
+  }
+
+  let meta = {};
+  let grid;
+  if (asked) {
+    const id = emdbId(asked);
+    if (!id) throw new ToolError(`${asked} is not an EMDB id; they look like EMD-25575`);
+    try {
+      const entry = await getJson(entryUrl(id));
+      const admin = entry.admin || {};
+      const contour = (((entry.map || {}).contour_list || {}).contour || [])[0];
+      meta = {
+        title: ((entry.admin || {}).title) || (entry.struct || {}).title || '',
+        contour: contour ? Number(contour.level) : null,
+        resolution: ((entry.structure_determination_list || {})),
+      };
+      void admin;
+    } catch {
+      meta = {};
+    }
+    const response = await fetch(mapUrl(id)).catch((error) => {
+      throw new ToolError(`cannot reach the EBI: ${error.message}`);
+    });
+    if (!response.ok) throw new ToolError(`the EBI has no map for ${id} (${response.status})`);
+    const bytes = new Uint8Array(await (await response.clone()).arrayBuffer());
+    file = `${id.toLowerCase().replace(/-/g, '_')}.map`;
+    await context.campaign.writeBinary(file, bytes);
+    grid = await readCCP4Stream(response, { filename: `${file}.gz` })
+      .catch(async () => parseGrid(bytes));
+  } else {
+    file = name(file);
+    const bytes = await context.campaign.readBinary(file);
+    if (!bytes) throw new ToolError(`there is no map ${file} in the workspace`);
+    grid = await parseGrid(bytes);
+  }
+
+  const request = { map: new DensityMap(grid, file), name: file };
+  if (args.level !== undefined && args.level !== null) request.level = Number(args.level);
+  else if (meta.contour !== null && meta.contour !== undefined) request.recommended = meta.contour;
+  if (String(args.structure || '').trim()) {
+    const source = name(args.structure);
+    request.structure = { text: await readText(context, source), name: source };
+  }
+
+  const found = await ACTIONS.density(request);
+  const reply = { file, ...found };
+  if (meta.title) reply.title = meta.title;
+  return reply;
+});
+
+async function parseGrid(bytes) {
+  const gz = bytes[0] === 0x1f && bytes[1] === 0x8b;
+  const response = new Response(gz ? new Blob([bytes]) : new Blob([bytes]));
+  return readCCP4Stream(response, { filename: gz ? 'map.gz' : 'map' });
+}
+
+body('inspect_site', async (context, args) => {
+  const file = name(args.file);
+  return ACTIONS.select({
+    structure: { text: await readText(context, file), name: file }, site: args.site,
+  });
+});
+
+body('measure_structure', async (context, args) => {
+  const file = name(args.file);
+  return ACTIONS.measure({ structure: { text: await readText(context, file), name: file } });
+});
+
+body('crop_structure', async (context, args) => {
+  const source = name(args.file);
+  const text = await readText(context, source);
+  const cropped = ACTIONS.crop({
+    structure: { text, name: source },
+    site: args.site,
+    radius: Number(args.radius) || 12,
+    includeLigands: Boolean(args.include_ligands),
+  });
+  const out = name(args.name || `${source.replace(/\.[^.]*$/, '')}-crop.pdb`);
+  const written = await context.campaign.writeFile(
+    out, await carry(context, cropped.pdb, source));
+  return {
+    file: written, atoms: cropped.atoms, residues: cropped.residues,
+    spans: cropped.spans, site: cropped.site,
+  };
+});
+
+body('make_backbone', async (context, args) => {
+  const length = Number(args.length || 0);
+  if (length < 8 || length > 600) {
+    throw new ToolError('length has to be between 8 and 600 residues');
+  }
+  const residues = helicalBundle(length, Number(args.seed) || 0);
+  const pdb = toPDB(residues, {
+    title: `proteinCAD placeholder bundle, ${length} residues`,
+  });
+  const out = name(args.name || `bundle-${length}.pdb`);
+  const written = await context.campaign.writeFile(out, pdb);
+  return {
+    file: written,
+    residues: residues.length,
+    radius_of_gyration: Number(radiusOfGyration(residues).toFixed(2)),
+    note: 'placeholder geometry, not a design',
+  };
+});
+
+/* ------------------------------------------------------------------ designing */
+
+body('design_catalogue', async (context, args) => {
+  const full = await context.api.designOptions();
+  const engines = full.engines || [];
+  const askedEngine = String(args.engine || '').trim().toLowerCase();
+  const askedMode = String(args.mode || '').trim().toLowerCase();
+
+  const reply = {
+    runners: ['cloud'],
+    default_runner: 'cloud',
+    real_runners: ['cloud'],
+    runner_note: 'this is the hosted deployment, so there is one runner and it is a real '
+      + 'GPU. There is no `mock` here at all: the API picks the runner itself. A design '
+      + 'costs money and pauses for approval, which is normal. To check a spec for free, '
+      + 'use `build_spec` -- it runs the same validator the submit path runs.',
+    mock_allowed: false,
+    default_engine: full.default_engine,
+  };
+
+  if (!askedEngine && !askedMode) {
+    reply.engines = engines.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      help: entry.help,
+      protocols: (entry.modes || []).map((mode) => ({
+        id: mode.id,
+        label: mode.label,
+        help: mode.help,
+        needs: Object.fromEntries(['target', 'hotspots', 'contigs', 'ligand', 'site']
+          .filter((key) => mode[key]).map((key) => [key, mode[key]])),
+        ...(mode.per_subunit ? { length_is: 'one subunit' } : {}),
+      })),
+    }));
+    return reply;
+  }
+
+  for (const entry of engines) {
+    if (askedEngine && entry.id !== askedEngine) continue;
+    const modes = (entry.modes || []).filter((mode) => !askedMode || mode.id === askedMode);
+    if (!modes.length) continue;
+    const groups = new Set(modes.flatMap((mode) => mode.groups || []));
+    reply.engine = reply.engine || entry.id;
+    reply.protocols = [...(reply.protocols || []), ...modes];
+    const options = entry.options || [];
+    if (!askedMode && options.length * modes.length > 250) {
+      // Eleven protocols and forty settings is more than a reply can hold, and
+      // what does not fit is cut off the end -- a setting that silently does
+      // not exist. Names now, all of it per protocol.
+      reply.settings = [...(reply.settings || []),
+        ...options.map(({ key, label, group }) => ({ key, label, group }))];
+      reply.settings_note = 'names only: this engine has too many to send at once. Ask again '
+        + "with a `mode` for that protocol's settings in full.";
+    } else {
+      reply.settings = [...(reply.settings || []),
+        ...options.filter((o) => !askedMode || groups.has(o.group))];
+    }
+    reply.groups = [...(reply.groups || []),
+      ...(entry.groups || []).filter((g) => !askedMode || groups.has(g.id))];
+    for (const extra of ['checkpoints', 'tracks', 'plans', 'licence', 'potentials',
+      'limits', 'per_subunit', 'selections']) {
+      if (entry[extra]) reply[extra] = entry[extra];
+    }
+    if (entry.id === 'rfdiffusion3') {
+      reply.guide = '`rfd3_guide` is the manual for this engine: how each protocol is filled '
+        + 'in, what the metrics mean, worked examples. Read `overview` before your first job '
+        + "with it and the protocol's own section before that job.";
+    }
+  }
+
+  if (!reply.protocols) {
+    throw new ToolError(askedMode
+      ? `no protocol called ${JSON.stringify(askedMode)}. Ask with no arguments to see what there is.`
+      : `no engine called ${JSON.stringify(askedEngine)}. Ask with no arguments to see what there is.`);
+  }
+  return reply;
+});
+
+body('rfd3_guide', async (context, args) => {
+  if (!GUIDE.size) {
+    throw new ToolError('the RFdiffusion3 manual is not on this deployment (rfd3-guide.md is '
+      + 'missing from the page). `design_catalogue` still lists every setting');
+  }
+  const topic = String(args.topic || 'overview').trim().toLowerCase();
+  if (!GUIDE.has(topic)) {
+    throw new ToolError(`no section called ${JSON.stringify(topic)}. There are: `
+      + [...GUIDE.keys()].join(', '));
+  }
+  return {
+    topic,
+    text: GUIDE.get(topic).join('\n').trim(),
+    topics: [...GUIDE.keys()].filter((key) => key !== topic),
+  };
+});
+
+/**
+ * Build and validate a spec from the agent's arguments.
+ *
+ * Built by the browser's own builder -- the same `ACTIONS.spec` the Python
+ * agent reaches through node -- and then put through `validate_spec` on the
+ * API, which is the same function the submit path runs. Two steps, same order,
+ * as a person pressing Run. The builder is what makes it correct; the
+ * validator is what makes it safe, and it stays on the server because a rule
+ * the client could skip is not a rule.
+ */
+async function specFor(context, args) {
+  const askedFile = String(args.file || '').trim();
+  const file = askedFile ? name(askedFile) : '';
+  const text = file ? await readText(context, file) : '';
+  const engine = String(args.engine || 'rfdiffusion').trim().toLowerCase();
+
+  const settings = {
+    lengthMin: Number(args.length_min) || 60,
+    lengthMax: Number(args.length_max) || Number(args.length_min) || 100,
+    numDesigns: Number(args.num_designs) || 1,
+    seed: Number(args.seed) || 0,
+    cropRadius: Number(args.crop_radius) || 12,
+    contigs: String(args.contigs || ''),
+    includeLigands: Boolean(args.include_ligands),
+    // Read by the two engines that design around a molecule and ignored by the
+    // rest. It was missing here while the Python half sent it, so the hosted
+    // agent could name a ligand and have the name dropped on the way.
+    ligand: String(args.ligand || ''),
+    model: 'ec2',
+    options: (args.options && typeof args.options === 'object') ? args.options : {},
+  };
+
+  const built = ACTIONS.spec({
+    structure: text ? { text, name: file } : null,
+    engine,
+    mode: String(args.mode || 'binder'),
+    site: args.site,
+    label: file || `de novo ${args.mode}`,
+    settings,
+  });
+
+  const verdict = await context.api.validate(built.spec);
+  if (!verdict.accepted) {
+    throw new ToolError(`the server refused that spec: ${verdict.error}`);
+  }
+  const summary = { ...built.summary };
+  for (const key of ['ligands', 'chose', 'dropped', 'dropped_why', 'axis']) {
+    if (built[key]) summary[key] = built[key];
+  }
+  if (verdict.spec.preview) summary.model_input = verdict.spec.preview;
+  return [verdict.spec, summary];
+}
+
+body('build_spec', async (context, args) => {
+  const [, summary] = await specFor(context, args);
+  return {
+    accepted: true,
+    spec: summary,
+    note: 'nothing has been run; call submit_design with the same arguments to run it',
+  };
+});
+
+body('submit_design', async (context, args) => {
+  const [spec, summary] = await specFor(context, args);
+  const job = await context.api.submit(spec);
+  context.note('job', `queued job ${job.id}: ${summary.mode} on `
+    + `${(summary.target || {}).name || '?'} on the hosted GPU`);
+  return {
+    job: job.id, status: job.status, total: job.total, runner: 'cloud', spec: summary,
+  };
+});
+
+body('assemble_complex', async (context, args) => {
+  if (args.job === undefined || args.job === null) throw new ToolError('say which job');
+  const index = Number(args.design || 0);
+  const built = await context.api.complex(String(args.job), index);
+  const out = name(args.name || `job${args.job}-complex-${index}.pdb`);
+  const written = await context.campaign.writeFile(out, built.pdb);
+  const summary = ACTIONS.summary({ structure: { text: built.pdb, name: out } });
+  const designed = built.binderChains || [];
+  return {
+    file: written,
+    atoms: summary.atoms,
+    chains: summary.chains.map((c) => c.chain),
+    designed_chains: designed,
+    target_chains: summary.chains.map((c) => c.chain).filter((c) => !designed.includes(c)),
+    note: 'the designed chain and what it was designed against, in one frame',
+  };
+});
+
+/** Which positions the sequence step was told to leave alone, said back. */
+function heldNote(queued) {
+  const fixed = queued.fixedPositions || {};
+  if (!Object.keys(fixed).length) return {};
+  return {
+    held: Object.fromEntries(Object.entries(fixed).map(([c, n]) => [c, n.length])),
+    held_positions: fixed,
+  };
+}
+
+/**
+ * Said where a weighted multi-state job names LigandMPNN. Word for word the
+ * Python's -- `NO_LIGANDMPNN_WEIGHTS` in agent_tools.py and in
+ * colab_worker.py -- because a refusal worded three times is a refusal that
+ * will eventually make three different claims.
+ */
+const NO_LIGANDMPNN_WEIGHTS = 'LigandMPNN cannot weight a conformation. It runs here '
+  + "through Foundry's sampler, which ties chains by name and takes no per-chain "
+  + 'coefficient, so a weighted job would quietly return a sequence compatible with '
+  + 'every state -- which is not a switch -- while the reply called it a preference. '
+  + "ProteinMPNN carries weights: its tied decoding sums the states' logits and a "
+  + 'negative weight subtracts one. Name `proteinmpnn` as the `sequencer` for a '
+  + 'weighted multi-state job, and keep LigandMPNN for the unweighted ligand-aware pass.';
+
+/**
+ * A state's or tie group's weight, as a finite number. Default 1.
+ *
+ * Validated here rather than left to the server because a weight that is not a
+ * number becomes `nan` in the tied logit sum, and every position decoded after
+ * it then samples from nans rather than failing -- so the job returns a
+ * sequence, and nothing about it says the weighting never happened.
+ */
+function tieGroups(given) {
+  if (!Array.isArray(given)) return given;
+  return given.map((group, index) => {
+    if (!group || Array.isArray(group) || typeof group !== 'object') return group;
+    const chains = chainList(group.chains);
+    const asked = group.weights;
+    if (asked === undefined || asked === null) return chains;
+    if (!Array.isArray(asked) || asked.length !== chains.length) {
+      throw new ToolError(`tie group ${index + 1} ties ${chains.length} chains and carries `
+        + `${Array.isArray(asked) ? asked.length : 'no'} weights. There is one weight per `
+        + "chain, in the same order as the chains, because a weight says how much that "
+        + "chain's conformation counts in the tied sum");
+    }
+    return {
+      chains,
+      weights: asked.map((value, at) => weightOf(value,
+        `the weight on chain ${chains[at]} of tie group ${index + 1}`)),
+    };
+  });
+}
+
+/**
+ * The per-state weights, said back in the reply that queued the job.
+ *
+ * The mirror of `_weights_note` in agent_tools.py. Said because the agent
+ * should report what it ASKED for rather than what it meant to ask for: a
+ * weight dropped on the way to the model is invisible, and the sequence that
+ * comes back looks like an answer either way.
+ */
+function weightsNote(queued, prepared) {
+  const rows = (queued && queued.tiedWeights) || null;
+  const asked = (prepared || []).some((s) => s.weight !== 1);
+  if (!rows && !asked) return {};
+  const out = {};
+  if (rows) out.weights = rows;
+  if (prepared) {
+    out.weights_by_state = Object.fromEntries(prepared.map((s) => [s.name, s.weight]));
+  }
+  out.weights_note = 'a positive weight asks the sequence to suit that conformation, a '
+    + 'negative one asks it to disfavour that conformation, and the magnitude is how '
+    + 'much. All weights positive is COMPATIBILITY with every state, which is not a switch.';
+  return out;
+}
+
+function weightOf(value, what) {
+  if (value === undefined || value === null || value === '') return 1;
+  const weight = Number(value);
+  if (!Number.isFinite(weight)) {
+    throw new ToolError(`${what} is a number -- 1 to suit that conformation, negative to `
+      + `design against it -- not ${JSON.stringify(value)}`);
+  }
+  return weight;
+}
+
+body('fold_design', async (context, args) => {
+  const settings = {
+    numDesigns: Number(args.num_designs) || 8,
+    foldTop: Number(args.fold_top) || 2,
+    samplingTemp: Number(args.sampling_temp) || 0.1,
+    tied: Boolean(args.tie),
+  };
+  if (args.tie_groups !== undefined && args.tie_groups !== null) {
+    settings.tiedGroups = tieGroups(args.tie_groups);
+  }
+  if (args.membrane && typeof args.membrane === 'object') settings.membrane = args.membrane;
+  if (args.hold) settings.hold = args.hold;
+  if (args.folder) settings.folder = String(args.folder);
+  if (args.fold_with) settings.foldWith = String(args.fold_with);
+  // Which model chooses the sequence. Passed through as asked and judged by the
+  // server -- `sequencer_check` in design.py -- which also refuses LigandMPNN's
+  // own settings on a job that names ProteinMPNN. Spelled as the Python agent
+  // spells them, because a key spelled differently on one side is a setting that
+  // silently does nothing on that side.
+  if (args.sequencer) settings.sequencer = String(args.sequencer).trim().toLowerCase();
+  if (args.noise !== undefined && args.noise !== null && args.noise !== '') {
+    const noise = Number(args.noise);
+    if (!Number.isFinite(noise)) {
+      throw new ToolError(`\`noise\` is a number of angstroms, not ${JSON.stringify(args.noise)}`);
+    }
+    settings.noise = noise;
+  }
+  if (args.side_chain_context) settings.sideChains = true;
+  // Stage three as part of stage two. Naming a site asks for it to be scored;
+  // the flag is for "score it, and work out where from the hotspots". The
+  // resolving and the refusing happen server-side in `fold_scoring`, so these
+  // are only translated here -- which is the whole reason the two backends
+  // cannot disagree about what a site is.
+  if (args.score_site || args.score_residue || args.score_ligand) {
+    settings.scoreSite = true;
+    if (args.score_residue) settings.siteResidue = String(args.score_residue).trim();
+    if (args.score_ligand) settings.siteLigand = args.score_ligand;
+    if (args.score_samples !== undefined && args.score_samples !== null) {
+      settings.siteSamples = Number(args.score_samples);
+    }
+  }
+
+  // Several conformations, one sequence: the motor case.
+  const states = args.states;
+  if (Array.isArray(states) && states.length) {
+    if (settings.scoreSite) throw new ToolError(NO_SCORE_WITH_STATES);
+    const prepared = [];
+    for (const entry of states) {
+      if (!entry || typeof entry !== 'object' || !String(entry.file || '').trim()) {
+        throw new ToolError('every state needs a `file`');
+      }
+      const source = name(entry.file);
+      await refusePlaceholderInput(context, source);
+      prepared.push({
+        name: source,
+        pdb: await readText(context, source),
+        chains: chainList(entry.chains),
+        weight: weightOf(entry.weight, `the weight on state \`${source}\``),
+      });
+    }
+    // Refused before queueing, not after: whether the named sequencer can
+    // weight a state depends on nothing but the arguments, and a job that
+    // cannot honour its own point should not cost a queue slot.
+    if (prepared.some((s) => s.weight !== 1) && settings.sequencer === 'ligandmpnn') {
+      throw new ToolError(NO_LIGANDMPNN_WEIGHTS);
+    }
+    const queued = await context.api.fold({ states: prepared, settings });
+    return {
+      job: queued.id, status: queued.status, stage: 'fold',
+      from: { states: prepared.map((s) => s.name) },
+      designing: queued.designing || [],
+      tied_across_states: queued.tiedGroups || [],
+      ...weightsNote(queued, prepared),
+      runner: 'cloud',
+      ...sequencerNote(settings),
+    };
+  }
+
+  // A workspace file: the only way an assembly you built gets a sequence.
+  const asked = String(args.file || '').trim();
+  if (asked && (args.job === undefined || args.job === null)) {
+    const source = name(asked);
+    await refusePlaceholderInput(context, source);
+    const queued = await context.api.fold({
+      pdb: await readText(context, source),
+      name: source,
+      chains: chainList(args.chains),
+      settings,
+    });
+    const out = {
+      job: queued.id, status: queued.status, stage: 'fold',
+      from: { file: source },
+      designing: queued.designing || [],
+      tied: queued.tiedChains || [],
+      tied_groups: queued.tiedGroups || [],
+      ...weightsNote(queued, null),
+      runner: 'cloud',
+      ...sequencerNote(settings),
+      ...heldNote(queued),
+      ...(queued.scoring ? { scoring: scoringNote(queued.scoring) } : {}),
+    };
+    const note = await placeholderNote(context, source);
+    if (note) { out.placeholder_input = true; out.warning = note; }
+    return out;
+  }
+
+  if (args.job === undefined || args.job === null) {
+    throw new ToolError('say what to fold: a workspace `file`, `states`, or a `job` and `design`');
+  }
+  const index = Number(args.design || 0);
+  const queued = await context.api.foldJob(String(args.job), index, settings);
+  return {
+    job: queued.id, status: queued.status, stage: 'fold',
+    from: { job: args.job, design: index },
+    tied: queued.tiedChains || [],
+    tied_groups: queued.tiedGroups || [],
+    ...weightsNote(queued, null),
+    runner: 'cloud',
+    ...sequencerNote(settings),
+    ...heldNote(queued),
+    ...(queued.scoring ? { scoring: scoringNote(queued.scoring) } : {}),
+  };
+});
+
+/**
+ * Which model is choosing the sequence, said back in the reply that queued the
+ * job. The mirror of `_sequencer_note` in agent_tools.py, less the half about a
+ * runner that does not fold: the only runner out here is the deployment's own
+ * GPU, which does both.
+ */
+function sequencerNote(settings) {
+  const out = { sequencer: settings.sequencer || 'auto' };
+  if (settings.noise !== undefined) out.noise = settings.noise;
+  return out;
+}
+
+/**
+ * Said where a LigandMPNN design is handed over, because the numbers on it are
+ * easy to read as more than they are. The same sentence as LIGANDMPNN_READING in
+ * agent_tools.py, and a check holds the two to each other.
+ */
+const LIGANDMPNN_READING = 'the sequence was chosen by LigandMPNN with the ligands, ions and '
+  + 'nucleic acid in the file in view. `mpnn_confidence` and `ligand_confidence` (0 to 1, the '
+  + "second over the residues at the ligand) are the model's own confidence in the sequence it "
+  + 'chose: not a fold check, not an affinity, and not comparable with ProteinMPNN\'s '
+  + '`mpnn_score`. `ligand_bound_residues` were bonded to a ligand and kept as they were.';
+
+/**
+ * What a fold job will score, for the reply that queued it.
+ *
+ * The site may have been inferred from the hotspots rather than named, and the
+ * sample count may have been lowered to hold the total down -- so both are
+ * read back off the server's answer rather than echoed from the request. A
+ * number that arrives a minute later about a residue nobody typed is a number
+ * nobody can check.
+ */
+function scoringNote(scoring) {
+  const site = scoring.site || {};
+  const named = site.targetRes || (site.predictLigand || []).join(', ') || '';
+  return {
+    site: named,
+    protocol: scoring.mode || '',
+    samples_per_design: scoring.samples || 20,
+    named: Boolean(site.targetRes || (site.predictLigand || []).length),
+    reports: 'site_prmsd on each design, beside its fold numbers',
+  };
+}
+
+/* ------------------------------------------------------ stage three: the site
+
+   Scoring a site with PLACER. The mirror of `score_site` in agent_tools.py,
+   and the same two shapes: a workspace file, or a job and a design.          */
+
+body('score_site', async (context, args) => {
+  const ligands = names(args.ligand);
+  const residue = String(args.residue || '').trim();
+  // Inferred from what was named rather than asked for twice, exactly as the
+  // Python does it -- the two have to agree about which protocol a call means
+  // or the same arguments would run different jobs on the two backends.
+  const mode = String(args.mode || '').trim().toLowerCase()
+    || (ligands.length && !residue ? 'ligand' : 'pocket');
+
+  const site = {};
+  if (residue) site.targetRes = residue;
+  if (ligands.length) site.predictLigand = ligands;
+  if (names(args.fixed_ligand).length) site.fixedLigand = names(args.fixed_ligand);
+  if (args.exclude_solvent) site.excludeSolvent = true;
+  if (args.mutate && typeof args.mutate === 'object' && Object.keys(args.mutate).length) {
+    site.mutate = Object.fromEntries(
+      Object.entries(args.mutate).map(([where, what]) => [String(where), String(what)]));
+  }
+  // Upstream needs telling that more than one ligand is deliberate, or it
+  // predicts one and holds the rest.
+  if (ligands.length > 1) site.predictMulti = true;
+
+  const settings = { mode };
+  for (const key of ['samples', 'keep']) {
+    if (args[key] !== undefined && args[key] !== null) settings[key] = Number(args[key]);
+  }
+  if (args.rerank) settings.rerank = String(args.rerank);
+
+  const reply = (queued, from) => ({
+    job: queued.id,
+    status: queued.status,
+    stage: 'placer',
+    protocol: mode,
+    from,
+    site: queued.site || site,
+    samples: queued.samples ?? settings.samples ?? 50,
+    runner: 'cloud',
+    // The rule for reading the answer travels with the answer. A model that
+    // has to remember a threshold from a tool description it read forty turns
+    // ago is a model that will invent one.
+    thresholds: { good_prmsd: 2.0, fair_prmsd: 4.0, good_plddt: 0.8 },
+    how_to_read: 'prmsd is a predicted deviation in angstroms: under 2.0 is '
+      + 'trustworthy, up to 4.0 is acceptable with plddt above 0.8, and above that '
+      + 'the model is saying it does not know. `confident` is the share of the '
+      + 'ensemble under 2.0.',
+  });
+
+  const asked = String(args.file || '').trim();
+  if (asked && (args.job === undefined || args.job === null)) {
+    const source = name(asked);
+    await refusePlaceholderInput(context, source);
+    const queued = await context.api.placer({
+      pdb: await readText(context, source),
+      name: source,
+      site,
+      settings,
+    });
+    return reply(queued, { file: source });
+  }
+
+  if (args.job === undefined || args.job === null) {
+    throw new ToolError('say what to score: a workspace `file`, or a `job` and `design`');
+  }
+  const index = Number(args.design || 0);
+  const queued = await context.api.placerJob(String(args.job), index, { ...settings, site });
+  return reply(queued, { job: args.job, design: index });
+});
+
+/* ------------------------------------------------------ predicting a complex
+
+   Boltz-1. The mirror of `predict_structure` in agent_tools.py: a job and a
+   design, a workspace file, or chains that were typed. The spec is built and
+   refused on the server, so this only translates the names.                   */
+
+body('predict_structure', async (context, args) => {
+  const given = (value) => value !== undefined && value !== null && value !== ''
+    && !(Array.isArray(value) && !value.length);
+  const settings = {};
+  for (const key of ['chains', 'binder', 'cyclic', 'samples', 'recycles', 'steps', 'seed',
+                     'smiles']) {
+    if (given(args[key])) settings[key] = args[key];
+  }
+  if (args.potentials) settings.potentials = true;
+  if (args.ligands === false) settings.ligands = false;
+  if (args.with_target === false) settings.withTarget = false;
+  if (given(args.entities)) settings.add = args.entities;
+  if (given(args.pocket)) {
+    settings.pocket = { contacts: args.pocket,
+                        ...(args.pocket_chain ? { binder: String(args.pocket_chain) } : {}) };
+  }
+  if (args.msa && typeof args.msa === 'object') {
+    settings.msa = {};
+    for (const [chain, file] of Object.entries(args.msa)) {
+      settings.msa[chain] = await readText(context, name(file));
+    }
+  }
+
+  const reply = (queued, from) => ({
+    job: queued.id,
+    status: queued.status,
+    stage: 'predict',
+    from,
+    model: 'Boltz-1',
+    runner: 'cloud',
+    chains: queued.chains || [],
+    binder: queued.binder || [],
+    notes: queued.notes || [],
+    samples: queued.total ?? settings.samples ?? 1,
+    thresholds: { good_iptm: 0.8, fair_iptm: 0.6, good_ipae: 10, target_rmsd: 4 },
+    how_to_read: 'read `reading` on each design first. target_rmsd over 4 means no evidence '
+      + 'either way; ipTM 0.8 and over is confident, under 0.6 is not, between is neither; '
+      + 'none of it is an affinity.',
+    ...((queued.chains || []).some((c) => c.type === 'protein' && !c.msa)
+      ? { no_alignment: 'a protein here was predicted from its sequence alone. That is right '
+          + 'for a designed protein and much weaker for a natural one.' }
+      : {}),
+  });
+
+  if (args.job !== undefined && args.job !== null) {
+    const index = Number(args.design || 0);
+    return reply(await context.api.predictJob(String(args.job), index, settings),
+                 { job: args.job, design: index });
+  }
+  const asked = String(args.file || '').trim();
+  if (asked) {
+    const source = name(asked);
+    await refusePlaceholderInput(context, source);
+    return reply(await context.api.predict({
+      pdb: await readText(context, source), name: source, settings,
+    }), { file: source });
+  }
+  if (!settings.add) {
+    throw new ToolError('say what to predict: a `job` and `design`, a workspace `file`, '
+      + 'or `entities`');
+  }
+  const { add, ...rest } = settings;
+  return reply(await context.api.predict({ entities: add, name: 'typed', settings: rest }),
+               { typed: true });
+});
+
+/* ------------------------------------------------------------------ docking
+
+   RPXDock. The mirror of `dock_structures` in agent_tools.py. The spec is built
+   and refused on the server -- including which ring each component is -- so this
+   only translates the names, through the same table the Python has.           */
+
+const DOCK_SETTINGS = {
+  num_docks: 'keep', table: 'table', beam: 'beam', apart: 'redundancy', clash: 'clash',
+  radius: 'radius', slide: 'axial', flat: 'flat', lie_flat: 'flatness',
+  max_height: 'maxDeltaH', max_trim: 'maxTrim', trim_ends: 'trimEnds',
+  termini_within: 'terminiDistance', score_ss: 'scoreSs', several: 'summary',
+  function: 'function', leave_out: 'ignoredAas', keep_clashes: 'keepClashes',
+  contact_weight: 'weightContacts', pair_weight: 'weightRpx',
+};
+
+function dockComponents(args) {
+  const rows = args.components;
+  if (!Array.isArray(rows) || !rows.length) {
+    throw new ToolError('`components` is a list of one, two or three parts, each a workspace '
+      + '`file` or a `job` and `design`');
+  }
+  if (rows.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+    throw new ToolError('every component is an object: {"file": "ring.pdb"} or '
+      + '{"job": 8, "design": 0}');
+  }
+  return rows;
+}
+
+body('dock_guide', async (context, args) => {
+  if (!DOCK_GUIDE.size) {
+    throw new ToolError('the docking manual is not on this deployment (rpxdock-guide.md is '
+      + 'missing from the page). `dock_structures` with `dry_run` still checks a request');
+  }
+  const topic = String(args.topic || 'overview').trim().toLowerCase();
+  if (!DOCK_GUIDE.has(topic)) {
+    throw new ToolError(`no section called ${JSON.stringify(topic)}. There are: `
+      + [...DOCK_GUIDE.keys()].join(', '));
+  }
+  return {
+    topic,
+    text: DOCK_GUIDE.get(topic).join('\n').trim(),
+    topics: [...DOCK_GUIDE.keys()].filter((key) => key !== topic),
+  };
+});
+
+body('dock_structures', async (context, args) => {
+  const settings = {};
+  for (const [asked, key] of Object.entries(DOCK_SETTINGS)) {
+    const value = args[asked];
+    if (value !== undefined && value !== null && value !== '') settings[key] = value;
+  }
+  if (args.runner) settings.model = String(args.runner);
+  const bodies = [];
+  const from = [];
+  for (const row of dockComponents(args)) {
+    const entry = {};
+    for (const key of ['chains', 'flip', 'aligned']) {
+      if (row[key] !== undefined && row[key] !== null) entry[key] = row[key];
+    }
+    if (row.site && row.site.length) entry.allowed = row.site;
+    if (row.job !== undefined && row.job !== null) {
+      Object.assign(entry, { job: row.job, design: Number(row.design || 0) });
+      from.push({ job: row.job, design: entry.design });
+    } else if (row.file) {
+      const source = name(row.file);
+      await refusePlaceholderInput(context, source);
+      Object.assign(entry, { pdb: await readText(context, source), name: source });
+      from.push({ file: source });
+    } else {
+      throw new ToolError('every component needs a `file`, or a `job` and `design`');
+    }
+    bodies.push(entry);
+  }
+  const payload = { architecture: String(args.architecture || ''), bodies, settings };
+  const reply = (said) => ({
+    architecture: said.architecture,
+    protocol: said.mode,
+    components: said.components || [],
+    notes: said.notes || [],
+    from,
+    runner: said.runner || said.model || 'cloud',
+    how_to_read: said.reading
+      || '`score` is not an energy and no value of it means a design will assemble. It '
+        + 'compares docks of the same parts with the same table. A dock is a shape: the '
+        + 'sequence at its new interface has not been chosen until `fold_design` chooses it.',
+  });
+  if (args.dry_run) {
+    const said = await context.api.dockValidate(payload);
+    return { dry_run: true, would_run: true, ...reply(said), settings: said.run };
+  }
+  const queued = await context.api.dock(payload);
+  return { job: queued.id, status: queued.status, stage: 'dock', ...reply(queued) };
+});
+
+/* ---------------------------------------------------------------- the queue */
+
+body('job_status', async (context, args) => {
+  if (args.job === undefined || args.job === null) throw new ToolError('say which job');
+  return context.api.job(String(args.job));
+});
+
+body('list_jobs', async (context, args) => {
+  const limit = Math.max(1, Math.min(Number(args.limit) || 10, 40));
+  return { jobs: await context.api.jobs(limit) };
+});
+
+body('cancel_job', async (context, args) => {
+  if (args.job === undefined || args.job === null) throw new ToolError('say which job');
+  return context.api.cancel(String(args.job));
+});
+
+const PACE = /design (\d+) of (\d+): step (\d+) of (\d+)/;
+const LOAD_SECONDS = 150;
+
+/** How fast a running job is going, and where that lands it. */
+function pace(state) {
+  const found = PACE.exec(String(state.stage || ''));
+  const elapsed = Number(state.elapsed || 0);
+  if (!found || elapsed <= 0) return {};
+  const [design, designs, step, steps] = found.slice(1, 5).map(Number);
+  const done = (design - 1) * steps + step;
+  const left = Math.max(0, designs * steps - done);
+  const working = elapsed - LOAD_SECONDS;
+  if (done < 1 || working <= 0) return {};
+
+  const rate = working / done;
+  const remaining = left * rate;
+  const limit = 3600;
+  const out = {
+    seconds_per_step: Number(rate.toFixed(1)),
+    steps_done: done,
+    steps_left: left,
+    projected_total: `${Math.round((elapsed + remaining) / 60)} min`,
+    gpu_limit: `${Math.round(limit / 60)} min`,
+  };
+  if (elapsed + remaining > limit) {
+    out.warning = `at ${rate.toFixed(0)} s/step this needs about `
+      + `${Math.round((elapsed + remaining) / 60)} min in total and the worker stops it at `
+      + `${Math.round(limit / 60)} min, so it will be killed with nothing to show. Cancel it `
+      + 'now and resubmit smaller -- waiting costs the same hour and returns nothing.';
+  }
+  return out;
+}
+
+body('wait_for', async (context, args) => {
+  const seconds = Math.max(5, Math.min(Number(args.seconds) || 300, 900));
+  const deadline = Date.now() + seconds * 1000;
+  const poll = 3000;
+
+  if (args.job !== undefined && args.job !== null) {
+    const jobId = String(args.job);
+    while (Date.now() < deadline) {
+      if (context.campaign.cancelled) {
+        return { waited: true, interrupted: 'the campaign was stopped',
+                 ...(await context.api.job(jobId)) };
+      }
+      const state = await context.api.job(jobId);
+      if (['done', 'failed', 'cancelled'].includes(state.status)) {
+        return { finished: true, ...state };
+      }
+      await sleep(poll);
+    }
+    const state = await context.api.job(jobId);
+    return { finished: false, waited_seconds: seconds,
+             note: 'still running -- call wait_for again', ...pace(state), ...state };
+  }
+
+  const scanId = String(args.scan || '').trim();
+  if (!scanId) throw new ToolError('say which job or which scan to wait for');
+  while (Date.now() < deadline) {
+    if (context.campaign.cancelled) {
+      return { waited: true, interrupted: 'the campaign was stopped',
+               ...context.scans.status(scanId) };
+    }
+    const state = context.scans.status(scanId);
+    if (!state.exists) throw new ToolError(`no scan ${scanId}`);
+    if (['done', 'failed', 'cancelled'].includes(state.status)) {
+      return { finished: true, ...scanReply(state) };
+    }
+    await sleep(poll);
+  }
+  return { finished: false, waited_seconds: seconds,
+           note: 'still running -- call wait_for again',
+           ...scanReply(context.scans.status(scanId)) };
+});
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/* -------------------------------------------------------------- the results */
+
+body('save_result', async (context, args) => {
+  const note = String(args.note || '');
+  const askedFile = String(args.file || '').trim();
+
+  if (askedFile) {
+    const source = name(askedFile);
+    const text = await readText(context, source);
+    let wanted = name(args.name || source);
+    if (!/\.(pdb|cif)$/i.test(wanted)) wanted += '.pdb';
+    if (isPlaceholder(text) && !dryRunAsked(goalOf(context))) {
+      throw new ToolError(`\`${source}\` is placeholder geometry, and this campaign asked `
+        + 'for a real protein, so it is not published as a result. The person cannot tell a '
+        + 'mock backbone from a design by looking at it, which is what makes publishing one '
+        + 'worse than publishing nothing. Say in your answer what you could not build and '
+        + 'why the real model could not build it.');
+    }
+    const summary = ACTIONS.summary({ structure: { text, name: wanted } });
+    const saved = await context.campaign.addArtifact(wanted, text, {
+      source, note, atoms: summary.atoms,
+      metrics: { chains: summary.chains.length, residues: summary.residues },
+    });
+    return {
+      artifact: saved.name, download: saved.download, atoms: saved.atoms,
+      note: 'the person can download this from the Agent panel',
+    };
+  }
+
+  if (args.job === undefined || args.job === null) {
+    throw new ToolError('say what to save: a workspace `file`, or a `job` and `design`');
+  }
+  const jobId = String(args.job);
+  const index = Number(args.design || 0);
+  const state = await context.api.job(jobId);
+  const record = (state.designs || [])[index];
+  if (!record) throw new ToolError(`job ${jobId} has no design ${index}`);
+  const text = await context.api.designText(jobId, index);
+
+  let wanted = name(args.name || `job${jobId}-${record.name}.pdb`);
+  if (!/\.(pdb|cif)$/i.test(wanted)) wanted += '.pdb';
+  const saved = await context.campaign.addArtifact(wanted, text, {
+    job: jobId, design: index, metrics: record.metrics || {},
+    atoms: record.atoms, note, runner: 'cloud', mode: state.mode || '',
+  });
+  const out = {
+    artifact: saved.name, download: saved.download, metrics: record.metrics || {},
+    note: 'the person can download this from the Agent panel',
+  };
+  if ((record.metrics || {}).sequencer === 'ligandmpnn') out.how_to_read = LIGANDMPNN_READING;
+  if ((record.metrics || {}).source === 'rpxdock') {
+    out.warning = 'this is a dock: the parts as they were handed in, placed. No sequence has '
+      + 'been chosen for the surfaces that now face each other, so nothing here says they '
+      + 'would. `fold_design` on the same job and design chooses one. Say which of the two '
+      + 'this is.';
+  }
+  if ((record.metrics || {}).folded === false) {
+    out.warning = 'no structure was predicted for this sequence (`folded: false`), so the '
+      + 'coordinates are the input backbone with new residue names on it and the contact '
+      + 'count measures the input, not a fold. It is a candidate sequence, not a validated '
+      + 'design.';
+  }
+  return out;
+});
+
+/* -------------------------------------------------------------- the machine */
+
+body('gpu_status', async (context) => {
+  const state = await context.api.gpu();
+  const blocked = Object.keys(state.gpu_cannot_run || {});
+  const cpu = state.cpu;
+  return {
+    ...state,
+    note: 'this is the shared hosted GPU. It starts itself when a job is queued and stops '
+      + 'itself after its idle window, so there is nothing to start or stop by hand. '
+      + 'Which card it starts follows the job: submitting a design for an engine this '
+      + 'machine cannot run starts one that can, if the deployment offers one.'
+      + (blocked.length
+        ? ` The machine running now cannot run: ${blocked.join(', ')}. The reason for `
+          + 'each is the matching entry in `gpu_cannot_run` and they do not have the '
+          + 'same remedy: a card too old for an engine means picking another engine or '
+          + 'asking the person to start a different card, and a model image that does '
+          + 'not have an engine means a rebuild, which no card and no retire will fix. '
+          + 'Read the sentence and quote it rather than planning around the wrong one '
+          + '— neither is something you can do yourself.'
+        : '')
+      // The second machine, where there is one. Said in the same breath as
+      // the card because the question an agent actually has is "where will my
+      // next call run", and that is answered by both of them together.
+      + (cpu
+        ? ` There is also a machine with no GPU in it (${cpu.state}`
+          + `${cpu.type ? `, ${cpu.type}` : ''}), which runs stage three and nothing `
+          + 'else. Site scores are queued to it whenever one is up, so `score_site` '
+          + 'needs no arrangement — and `cpu_start` is the one machine you may start '
+          + 'yourself, worth it only when no card can be had or the card is busy '
+          + 'designing. A card scores a site faster and cheaper than this does.'
+        : ''),
+  };
+});
+
+export const NO_CONTROLS = 'the hosted deployment does not let a signed-in user start or '
+  + 'stop the shared GPU: one person pressing stop would kill somebody else\'s run. The '
+  + 'queue starts the machine when a job needs it and an idle timer stops it, and it '
+  + 'starts a card that can run the job you submitted. Submit the job and use wait_for; '
+  + 'do not plan around starting the machine yourself. Choosing the card by hand is a '
+  + 'control in the panel, for a person — gpu_status says which cards exist and what '
+  + 'each can run, so you can say which one is needed and why.';
+
+body('gpu_start', async () => { throw new ToolError(NO_CONTROLS); });
+body('gpu_stop', async () => { throw new ToolError(NO_CONTROLS); });
+
+/**
+ * Start the machine with no card in it.
+ *
+ * The one machine control the hosted agent does have, and the reason it is
+ * allowed where `gpu_start` is not: the objection to those two is about ending
+ * somebody else's work and about taking the one card. Neither applies here.
+ * Starting a cardless machine interrupts nothing, takes nothing away from a
+ * design, and it is charged to the signed-in person's own daily start quota,
+ * so it is bounded by the same numbers as everything else.
+ *
+ * It refuses when the deployment has no CPU fleet rather than starting a card
+ * instead. Quietly starting the expensive machine because the cheap one does
+ * not exist is the kind of helpfulness that arrives as a bill.
+ */
+body('cpu_start', async (context, args) => {
+  const state = await context.api.gpu();
+  const cpu = state.cpu;
+  if (!cpu) {
+    throw new ToolError('this deployment has no machine without a GPU: the only '
+      + 'machine here is the card. Site scores run on it, which is faster anyway '
+      + '— submit the score and use wait_for.');
+  }
+  const offered = (cpu.types || []).map((one) => one.id);
+  const wanted = String(args.type || '').trim();
+  if (wanted && !offered.includes(wanted)) {
+    throw new ToolError(`this deployment does not offer ${wanted}. It offers `
+      + `${offered.join(', ') || 'nothing'} — see the cpu.types list in gpu_status.`);
+  }
+  if (cpu.state === 'ready' || cpu.state === 'booting' || cpu.state === 'launching') {
+    return {
+      ...cpu,
+      note: 'one is already up or on its way, so nothing was started and nothing was '
+        + 'charged. It is shared, like the card.',
+    };
+  }
+  const answer = await context.api.startMachine(wanted || cpu.default_type || offered[0]);
+  return {
+    ...(answer.cpu || {}),
+    note: 'it takes a few minutes to boot — most of that is pulling the model image. '
+      + 'Site scores queued meanwhile wait for it, or for the card if one comes up '
+      + 'first; nothing has to be resubmitted.',
+  };
+});
+
+/* -------------------------------------------------- the motion tab, as tools */
+
+/** The geometry tools are all the same shape: read, call the core, write. */
+function geometryTool(toolName, build) {
+  body(toolName, async (context, args) => {
+    const source = name(args.file);
+    const text = await readText(context, source);
+    const { request, action, output } = build(args, { text, name: source });
+    const built = await ACTIONS[action]({ structure: { text, name: source }, ...request });
+    if (!output) return built;
+    const out = name(args.name || output(source));
+    const written = await context.campaign.writeFile(
+      out, await carry(context, built.pdb, source));
+    const { pdb, ...rest } = built;
+    return { file: written, ...rest };
+  });
+}
+
+geometryTool('make_ring', (args) => ({
+  action: 'ring',
+  request: {
+    repeat: args.repeat,
+    keep: args.keep,
+    copies: Number(args.copies) || 0,
+    rise: Number(args.rise) || 0,
+  },
+  output: (source) => `${source.replace(/\.[^.]*$/, '')}-c${Number(args.copies) || 0}.pdb`,
+}));
+
+geometryTool('place', (args) => {
+  const request = { move: args.move };
+  for (const key of ['radius', 'turn', 'rise']) {
+    if (args[key] !== undefined && args[key] !== null) request[key] = Number(args[key]);
+  }
+  if (args.shift !== undefined && args.shift !== null) request.shift = args.shift;
+  if (args.axis && typeof args.axis === 'object') request.axis = args.axis;
+  return {
+    action: 'place',
+    request,
+    output: (source) => `${source.replace(/\.[^.]*$/, '')}-placed.pdb`,
+  };
+});
+
+geometryTool('membrane', (args) => ({
+  action: 'membrane',
+  request: (args.normal && typeof args.normal === 'object') ? { normal: args.normal } : {},
+  output: null,
+}));
+
+geometryTool('assembly_axis', (args) => ({
+  action: 'assembly',
+  request: { rotor: args.rotor, axle: args.axle },
+  output: null,
+}));
+
+geometryTool('symmetry_axis', (args) => ({
+  action: 'symmetry',
+  request: { chains: args.chains },
+  output: null,
+}));
+
+// Not a `geometryTool`: it takes two structures, not one.
+body('compare_states', async (context, args) => {
+  const closed = name(args.file);
+  const opened = name(args.open_file);
+  return ACTIONS.compare_states({
+    closed: { text: await readText(context, closed), name: closed },
+    open: { text: await readText(context, opened), name: opened },
+    hold_still: args.hold_still,
+  });
+});
+
+// Also not a `geometryTool`: it takes two states and every prediction of them.
+body('switch_evidence', async (context, args) => {
+  const load = async (entry, index, what) => {
+    const file = name(entry && entry.file);
+    const row = {
+      ...(entry || {}),
+      structure: { text: await readText(context, file), name: file },
+    };
+    delete row.file;
+    if (what && !row.name) row.name = `${(entry && entry.condition) || what}-${index + 1}`;
+    return row;
+  };
+  const list = async (rows, what) => {
+    const out = [];
+    const given = Array.isArray(rows) ? rows : [];
+    for (let i = 0; i < given.length; i++) out.push(await load(given[i], i, what));
+    return out;
+  };
+  const request = {
+    states: await list(args.states, ''),
+    predictions: await list(args.predictions, 'prediction'),
+  };
+  if (args.decoys) request.decoys = await list(args.decoys, 'decoy');
+  if (args.hold_still) request.hold_still = args.hold_still;
+  return ACTIONS.switch_evidence(request);
+});
+
+body('site_competition', async (context, args) => {
+  const closed = name(args.file);
+  const request = {
+    closed: { text: await readText(context, closed), name: closed },
+    core: args.core,
+    latch: args.latch,
+  };
+  if (args.open_file) {
+    const opened = name(args.open_file);
+    request.open = { text: await readText(context, opened), name: opened };
+    request.key = args.key;
+  }
+  for (const key of ['cutoff', 'skip_adjacent', 'modes']) {
+    if (args[key] !== undefined && args[key] !== null) request[key] = Number(args[key]);
+  }
+  return ACTIONS.compete(request);
+});
+
+geometryTool('find_placement', (args) => {
+  const request = { move: args.move };
+  for (const key of ['radius', 'turn', 'rise']) {
+    if (args[key] !== undefined && args[key] !== null) request[key] = args[key];
+  }
+  if (args.axis && typeof args.axis === 'object') request.axis = args.axis;
+  if (args.keep !== undefined && args.keep !== null) request.keep = Number(args.keep);
+  return {
+    action: 'fit',
+    request,
+    output: (source) => `${source.replace(/\.[^.]*$/, '')}-fitted.pdb`,
+  };
+});
+
+geometryTool('normal_modes', (args) => {
+  const request = { chains: args.chains };
+  if (args.modes !== undefined && args.modes !== null) request.modes = Number(args.modes);
+  if (args.moving !== undefined && args.moving !== null) request.moving = args.moving;
+  if (args.axis && typeof args.axis === 'object') request.axis = args.axis;
+  if (args.cutoff !== undefined && args.cutoff !== null) request.cutoff = Number(args.cutoff);
+  if (args.iterations !== undefined && args.iterations !== null) {
+    request.iterations = Number(args.iterations);
+  }
+  return { action: 'modes', request, output: null };
+});
+
+geometryTool('pore_profile', (args) => ({
+  action: 'pore',
+  request: {
+    chains: args.chains,
+    slab: Number(args.slab) || 2.0,
+    axis: (args.axis && typeof args.axis === 'object') ? args.axis : undefined,
+  },
+  output: null,
+}));
+
+geometryTool('residue_geometry', (args) => ({
+  action: 'geometry',
+  request: {
+    chains: args.chains,
+    site: args.site,
+    axis: (args.axis && typeof args.axis === 'object') ? args.axis : undefined,
+    axis_chains: args.axis_chains,
+    limit: Number(args.limit) || 400,
+  },
+  output: null,
+}));
+
+geometryTool('measure_interface', (args) => {
+  const request = { between: args.between, and: args.and, cutoff: Number(args.cutoff) || 4.5 };
+  // Passed through only when given, because zero is a meaningful value for it
+  // and `|| 1` would quietly turn "count the peptide bond too" into "do not".
+  if (args.skip_adjacent !== undefined && args.skip_adjacent !== null) {
+    request.skip_adjacent = Number(args.skip_adjacent);
+  }
+  return { action: 'interface', request, output: null };
+});
+
+body('merge_structures', async (context, args) => {
+  const given = Array.isArray(args.parts) ? args.parts : [];
+  if (!given.length) throw new ToolError('merge_structures needs `parts`');
+  const parts = [];
+  const sources = [];
+  for (const part of given) {
+    const source = name(part && part.file);
+    sources.push(source);
+    parts.push({
+      ...part,
+      structure: { text: await readText(context, source), name: source },
+    });
+  }
+  const built = ACTIONS.merge({ parts });
+  const out = name(args.name || 'merged.pdb');
+  const written = await context.campaign.writeFile(
+    out, await carry(context, built.pdb, ...sources));
+  const { pdb, ...rest } = built;
+  return { file: written, ...rest };
+});
+
+/* ------------------------------------------------------------- the landscape */
+
+body('scan_landscape', async (context, args) => {
+  const source = name(args.file);
+  const text = await readText(context, source);
+  const rotorChains = chainList(args.rotor);
+  const axleChains = chainList(args.axle);
+  if (!rotorChains || !axleChains) {
+    throw new ToolError('a landscape needs a `rotor` and an `axle`: which chains turn, and '
+      + 'which they turn against. assembly_axis names them for you.');
+  }
+
+  const measured = ACTIONS.assembly({
+    structure: { text, name: source }, rotor: args.rotor, axle: args.axle,
+  });
+
+  // Refused rather than scanned, when nothing here turns. Same rule as the
+  // Python: a curve about an arbitrary line has minima that mean nothing, and
+  // that is exactly the shape of answer that gets believed.
+  const fold = Math.max(Number(measured.rotor_fold || 0), Number(measured.axle_fold || 0));
+  if (!args.force && (fold < 3 || !measured.axis_measured)) {
+    throw new ToolError(`this is C${measured.rotor_fold} on C${measured.axle_fold} and the `
+      + 'axis is not measured from any symmetry, so a rotational landscape here would be '
+      + `about an arbitrary line and its minima would mean nothing. ${measured.verdict || ''} `
+      + 'If the rotor is meant to be a ring, build it with make_ring first and scan that. '
+      + 'Pass force=true only if you specifically want the landscape about an arbitrary '
+      + 'axis and will say so in your report.');
+  }
+
+  const backend = String(args.backend || 'geometric').toLowerCase();
+  if (backend !== 'geometric') {
+    throw new ToolError(`\`${backend}\` is not available here. The hosted site scores a `
+      + 'landscape in this browser, and the only backend that runs in a browser is '
+      + '`geometric` -- packing and clash, not an energy. PyRosetta needs a machine with '
+      + 'it installed, which means running proteinCAD locally; see landscape_backends. '
+      + 'Say which backend produced any number you report: a geometric scan cannot '
+      + 'establish rotational dynamics on its own.');
+  }
+  if (args.repack) {
+    throw new ToolError('`repack` rebuilds side chains with PyRosetta, which is not '
+      + 'available in a browser. Run the scan without it, or run this campaign locally.');
+  }
+
+  const structure = parseStructure(text, source);
+  const { rotor, axle } = splitComponents(structure, rotorChains, axleChains, null);
+  const axis = detectAxis(rotor, axle, axisForMode('auto', rotor, axle));
+  const angles = angleList(Number(args.step) || 5);
+  const rises = (args.rise_max !== undefined && args.rise_max !== null)
+    || (args.rise_min !== undefined && args.rise_min !== null)
+    ? riseList({
+      min: Math.min(Number(args.rise_min) || 0, Number(args.rise_max) || 0),
+      max: Math.max(Number(args.rise_min) || 0, Number(args.rise_max) || 0),
+      step: Number(args.rise_step) || 1,
+    })
+    : [0];
+
+  const expected = axis.measured ? expectedPeriod(axis.rotorFold, axis.axleFold) : 0;
+  return context.scans.start({
+    name: source, rotor, axle, axis, angles, rises, expected,
+    atoms: structure.atomCount,
+  });
+});
+
+body('scan_status', async (context, args) => {
+  const scanId = String(args.scan || '').trim();
+  const state = context.scans.status(scanId, Boolean(args.points));
+  if (!state.exists) throw new ToolError(`no scan ${scanId}`);
+  return scanReply(state, Boolean(args.points));
+});
+
+/** A scan, without the hundreds of rows nobody asked for. */
+function scanReply(state, points = false) {
+  const { points: rows, ...rest } = state;
+  const out = { ...rest };
+  if (points) out.points = rows || [];
+  else if (rows && rows.length) out.points_available = rows.length;
+  return out;
+}
+
+body('landscape_backends', async () => ({
+  backends: [{
+    id: 'geometric',
+    label: 'Geometric',
+    available: true,
+    note: 'Packing and clash, computed in this browser. Always available, costs nothing, '
+      + 'and is not an energy: it reads the steric wall, so it can say a rotation is '
+      + 'blocked and cannot say which way a gradient drives it.',
+  }, {
+    id: 'rosetta',
+    label: 'PyRosetta (REU)',
+    available: false,
+    why: 'PyRosetta is a Python package on a machine, and this agent is running in a web '
+      + 'browser, so it cannot be reached from here at all -- this is not a matter of it '
+      + 'being uninstalled. An interface energy in REU, and `repack`, need proteinCAD '
+      + 'running locally: `python3 -m proteincad`, then '
+      + '`python3 -m proteincad.landscape setup-rosetta`. Report any landscape you '
+      + 'produce here as geometric, and say that energetic validation is outstanding.',
+  }],
+}));
+
+/* ----------------------------------------------------------------- the record */
+
+body('record_note', async (context, args) => {
+  const text = String(args.text || '').trim();
+  if (!text) throw new ToolError('there is nothing in that note');
+  const kind = String(args.kind || 'note');
+  await context.campaign.addNote(kind, text);
+  return { recorded: true, kind, notes: context.campaign.state.note_count };
+});
+
+body('read_record', async (context) => context.campaign.digest());
