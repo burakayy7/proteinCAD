@@ -262,6 +262,37 @@ def _refuse_on_sequence_runner(chosen: str, arguments: dict) -> None:
 # job that cannot run, and in the body, so a caller that reaches it another way
 # does not have the setting silently dropped. One constant, because a refusal
 # that is worded twice is a refusal that will eventually disagree with itself.
+# The invariant half of the refusal below; the measured numbers are put in
+# front of it by the caller. Word for word the JS's `RIGID_STATES` in
+# web/src/agent/tools.js, for the reason NO_SCORE_WITH_STATES is: one sentence,
+# so two copies cannot drift into two different claims.
+RIGID_STATES = (
+    "A sequence cannot be designed to prefer a rigid-body placement; that is not a "
+    "property a sequence has. Tying positions across this pair with all-positive weights "
+    "therefore asks for a sequence compatible with two placements of one shape, and every "
+    "sequence is -- the job would finish, report good numbers, and mean nothing. Two ways "
+    "on. Sample the second conformation instead of building it, so the moving part's own "
+    "geometry differs: `partial` diffusion from the first state. Or, if you do mean to "
+    "design against this placement, give that state a NEGATIVE `weight` -- penalising a "
+    "conformation is something a sequence can do, and a weighted job on this pair is "
+    "allowed through for exactly that reason.")
+
+# Said when the shared part is not merely similar but the same atoms. Separate
+# because it is a different fact about the pair, and only sometimes true.
+# Said when the two states are one conformation twice over. Its own sentence,
+# because "they differ only by a rigid-body turn" is wrong about a pair that
+# does not differ, and the way out of it is different.
+RIGID_STATES_SAME = (
+    "These two states are the same conformation: superposed, nothing in either moves as "
+    "much as a quarter of an angstrom from the other. There is no second state here to "
+    "design for or against, whatever the weights say. Sample one.")
+
+RIGID_STATES_BUILT = (
+    "The part that holds still is not merely similar between the two states, it is the "
+    "same coordinates: sampling does not reproduce a backbone to that precision, so this "
+    "second state was built out of the first by moving a part of it.")
+
+
 def _weights_asked(arguments: dict) -> bool:
     """Whether this call asks for a weight that is not the default 1.
 
@@ -1814,6 +1845,7 @@ def fold_design(context: ToolContext, args: dict) -> dict:
                                 else {"weight": entry["weight"]})})
         runner = str(args.get("runner") or context.config.runner)
         _refuse_mock(context, runner, "choosing a sequence")
+        _refuse_rigid_states(prepared)
         try:
             spec = validate_spec(build_multistate_fold_spec(
                 prepared, {**settings, "model": runner}))
@@ -1911,6 +1943,48 @@ def _weights_note(spec: dict, prepared: list | None = None) -> dict:
         "asks it to disfavour that conformation, and the magnitude is how much. All "
         "weights positive is COMPATIBILITY with every state, which is not a switch.")
     return out
+
+
+def _refuse_rigid_states(prepared: list) -> None:
+    """Refuse a tied job on a pair that differs only by a rigid-body move.
+
+    Only when every weight is positive. A negative weight makes the request
+    coherent -- penalising a conformation is something a sequence can do -- so
+    Change 1's case is let through, and this catches the one that is not.
+
+    The geometry is the viewer's own, through `compare_states`, so this and the
+    comparison the agent can run by hand cannot disagree about what rigid
+    means. When node is not installed the check cannot run; the job then goes
+    ahead rather than being refused on a question nobody could ask, which is
+    reported by `available()` elsewhere and not worth a second warning here.
+    """
+    if any(float(state.get("weight", 1) or 0) < 0 for state in prepared):
+        return
+    if not headless.available()[0]:
+        return
+    for position in range(len(prepared) - 1):
+        first, second = prepared[position], prepared[position + 1]
+        try:
+            said = headless.compare_states(
+                first["pdb"], second["pdb"],
+                closed_name=first["name"], open_name=second["name"])
+        except HeadlessError:
+            # Unpairable states are a different complaint, and the spec builder
+            # makes it with the chain and residue counts in hand.
+            return
+        rigid = said.get("rigid_body") or {}
+        if not rigid.get("rigid_body_only"):
+            continue
+        if rigid.get("identical"):
+            raise ToolError(f"{first['name']} and {second['name']}: " + RIGID_STATES_SAME)
+        raise ToolError(
+            f"{first['name']} and {second['name']} differ only by a rigid-body turn of one "
+            f"part against the other: {rigid.get('held_residues')} residues hold still and "
+            f"fit to {rigid.get('held_fit')} A, and the remaining "
+            f"{rigid.get('moving_residues')} fit THEMSELVES to "
+            f"{rigid.get('moving_fit')} A, so neither part changed shape. "
+            + (RIGID_STATES_BUILT + " " if rigid.get("same_coordinates") else "")
+            + RIGID_STATES)
 
 
 def _sequencer_note(context: ToolContext, runner: str, spec: dict) -> dict:

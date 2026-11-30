@@ -1853,6 +1853,29 @@ section('scoring a site goes through the browser agent too');
         && pairs(python, /"(\w+)": "(\w+)"/g).length > 100);
 }
 
+/**
+ * Turn part of a structure about z, by an angle that may vary along the chain.
+ *
+ * Two uses, and the difference between them is the whole of what the
+ * rigid-body refusal is for. A constant angle above some residue is a rigid
+ * turn of one part against another -- what `place` and `merge_structures`
+ * produce, and what is refused. An angle that grows along the chain twists it
+ * progressively, so no contiguous part is rigid against any other, which is
+ * what a sampled second conformation looks like and is allowed through.
+ */
+const bend = (text, angleOf) => text.split('\n').map((line) => {
+  if (!line.startsWith('ATOM')) return line;
+  const turn = angleOf(parseInt(line.slice(22, 26), 10)) * Math.PI / 180;
+  if (!turn) return line;
+  const c = Math.cos(turn);
+  const s = Math.sin(turn);
+  const x = parseFloat(line.slice(30, 38));
+  const y = parseFloat(line.slice(38, 46));
+  const z = parseFloat(line.slice(46, 54));
+  return line.slice(0, 30) + (x * c - y * s).toFixed(3).padStart(8)
+    + (x * s + y * c).toFixed(3).padStart(8) + z.toFixed(3).padStart(8) + line.slice(54);
+}).join('\n');
+
 /* what chooses the sequence: the mirror of `sequencer` in agent_tools.py */
 section('choosing the sequence goes through the browser agent too');
 {
@@ -1895,7 +1918,11 @@ section('choosing the sequence goes through the browser agent too');
   const [route, payload] = api.sent[api.sent.length - 1];
   check('a workspace file carries it in the settings of the fold route',
         route === 'fold' && payload.settings.sequencer === 'proteinmpnn', route);
-  await fold({ states: [{ file: 'ring.pdb', chains: 'A' }, { file: 'ring.pdb', chains: 'A' }],
+  await campaign.writeFile('ring-twisted.pdb',
+                           bend(readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8'),
+                                (n) => n * 0.9));
+  await fold({ states: [{ file: 'ring.pdb', chains: 'A' },
+                        { file: 'ring-twisted.pdb', chains: 'A' }],
                sequencer: 'ligandmpnn' });
   check('and so do several states',
         api.sent[api.sent.length - 1][1].settings.sequencer === 'ligandmpnn');
@@ -1944,7 +1971,9 @@ section('a state can be weighted, and negatively');
   const context = contextFor(campaign, api);
   const pdb = readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8');
   await campaign.writeFile('closed.pdb', pdb);
-  await campaign.writeFile('open.pdb', pdb);
+  // Progressively twisted, so this is a second state the rigid-body refusal
+  // has no business stopping -- these tests are about the weights.
+  await campaign.writeFile('open.pdb', bend(pdb, (n) => n * 0.9));
   const fold = async (args) => {
     context.approved.add(tools.approvalKey('fold_design', args));
     return tools.runTool(context, 'fold_design', args);
@@ -2063,6 +2092,120 @@ section('a state can be weighted, and negatively');
   check('the brief describes the weight and says what all-positive weights are',
         /weight/.test(brief) && /COMPATIBILITY/.test(brief)
         && /DISFAVOUR|disfavour/.test(brief));
+}
+
+/* the refusal that stops the documented failure: a second state that was typed */
+section('a tied job on a pair that only turned is refused, unless a weight is negative');
+{
+  const campaign = await freshCampaign();
+  const api = fakeApi();
+  const context = contextFor(campaign, api);
+  const ubq = readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8');
+
+  await campaign.writeFile('closed.pdb', ubq);
+  // Half of it turned 40 degrees: a rigid-body pair, and built rather than sampled.
+  await campaign.writeFile('turned.pdb', bend(ubq, (n) => (n >= 40 ? 40 : 0)));
+  // Twisted progressively along the chain, so no contiguous part is rigid
+  // against any other: what a sampled second conformation looks like.
+  await campaign.writeFile('sampled.pdb', bend(ubq, (n) => n * 0.9));
+  await campaign.writeFile('same.pdb', ubq);
+
+  const fold = async (args) => {
+    context.approved.add(tools.approvalKey('fold_design', args));
+    return tools.runTool(context, 'fold_design', args);
+  };
+  const refusalFor = async (args) => {
+    const before = api.sent.length;
+    try {
+      await fold(args);
+      return { refused: false, queued: api.sent.length > before };
+    } catch (error) {
+      if (!(error instanceof tools.ToolError)) throw error;
+      return { refused: true, message: error.message, queued: api.sent.length > before };
+    }
+  };
+
+  const turned = [{ file: 'closed.pdb', chains: 'A' }, { file: 'turned.pdb', chains: 'A' }];
+  const said = await refusalFor({ states: turned });
+  check('a pair built by turning part of one structure is refused', said.refused, said.message);
+  check('and it is refused before anything is queued', !said.queued);
+  check('the message says a sequence cannot prefer a placement',
+        /cannot be designed to prefer a rigid-body placement/.test(said.message || ''),
+        (said.message || '').slice(0, 120));
+  check('and names the negative weight as the way forward',
+        /NEGATIVE `weight`/.test(said.message || ''));
+  check('and names sampling the second state as the other way forward',
+        /`partial` diffusion/.test(said.message || ''));
+  check('and says the second state was built rather than sampled, since it was',
+        /built out of the first/.test(said.message || ''));
+  check('and reports the two fits it decided on',
+        /residues hold still and fit to/.test(said.message || '')
+        && /fit THEMSELVES to/.test(said.message || ''));
+
+  // Change 1 makes this case legitimate: penalising a placement is coherent.
+  const weighted = await refusalFor({
+    states: [{ file: 'closed.pdb', chains: 'A', weight: 1 },
+             { file: 'turned.pdb', chains: 'A', weight: -0.5 }] });
+  check('the same pair with a negative weight proceeds', !weighted.refused && weighted.queued,
+        weighted.message);
+  check('but all-positive explicit weights are still refused',
+        (await refusalFor({ states: [{ file: 'closed.pdb', chains: 'A', weight: 1 },
+                                     { file: 'turned.pdb', chains: 'A', weight: 2 }] })).refused);
+
+  // A genuinely sampled pair is nobody's business to refuse.
+  const sampled = [{ file: 'closed.pdb', chains: 'A' }, { file: 'sampled.pdb', chains: 'A' }];
+  check('a genuinely sampled pair proceeds with all-positive weights',
+        !(await refusalFor({ states: sampled })).refused);
+  check('and proceeds with a negative weight too',
+        !(await refusalFor({ states: [{ file: 'closed.pdb', chains: 'A', weight: 1 },
+                                      { file: 'sampled.pdb', chains: 'A', weight: -0.5 }] })).refused);
+
+  // Two copies of one conformation get their own sentence, because the
+  // rigid-body one would be wrong about them.
+  const twice = await refusalFor({ states: [{ file: 'closed.pdb', chains: 'A' },
+                                            { file: 'same.pdb', chains: 'A' }] });
+  check('two files of one conformation are refused as one conformation, not as a turn',
+        twice.refused && /the same conformation/.test(twice.message || '')
+        && !/rigid-body turn/.test(twice.message || ''), twice.message);
+
+  // `compare_states` has to be able to answer this with no selection, because
+  // that is where the refusal gets its answer.
+  const compared = await tools.runTool(context, 'compare_states',
+                                       { file: 'closed.pdb', open_file: 'turned.pdb' });
+  check('compare_states reports the rigid-body split with no hold_still given',
+        compared.rigid_body && compared.rigid_body.rigid_body_only === true,
+        JSON.stringify(compared.rigid_body || null));
+  check('and works out which part held still rather than being told',
+        compared.rigid_body.held_residues + compared.rigid_body.moving_residues
+          === compared.rigid_body.paired_residues,
+        JSON.stringify(compared.rigid_body));
+  check('and reports no angle, since this split chose its own frame',
+        !('rotation' in compared.rigid_body)
+        && /No angle is reported here/.test(compared.rigid_body.note || ''));
+  const comparedSampled = await tools.runTool(context, 'compare_states',
+                                              { file: 'closed.pdb', open_file: 'sampled.pdb' });
+  check('and says nothing about a rigid body when there is not one',
+        !comparedSampled.rigid_body, JSON.stringify(comparedSampled.rigid_body || null));
+
+  // Three sentences in two files: they have to be the same sentences.
+  const python3 = readFileSync(join(root, 'proteincad/agent_tools.py'), 'utf8');
+  const script3 = readFileSync(join(root, 'web/src/agent/tools.js'), 'utf8');
+  const lift = (text, start, quote) => {
+    const block = text.slice(text.indexOf(start));
+    // The Python constants here sit one after another, separated by a comment
+    // rather than by blank lines, so the end of the block is its closing paren
+    // -- a blank-line scan runs straight on into the next constant and reports
+    // a mismatch that is really two constants concatenated.
+    const end = quote === '"' ? block.indexOf('")\n') + 1 : block.indexOf(';\n');
+    return [...block.slice(0, end).matchAll(quote === '"' ? /"((?:[^"\\]|\\.)*)"/g : /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g)]
+      .map((m) => (m[1] ?? m[2]).replace(/\\'/g, "'")).join('').replace(/\s+/g, ' ').trim();
+  };
+  for (const name of ['RIGID_STATES', 'RIGID_STATES_SAME', 'RIGID_STATES_BUILT']) {
+    const fromPython = lift(python3, `${name} = (`, '"');
+    check(`${name} is one sentence in the agent and the browser`,
+          fromPython.length > 80 && fromPython === lift(script3, `const ${name} =`, "'"),
+          fromPython.slice(0, 70));
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -750,6 +750,25 @@ survives superposing the moving part on ITSELF, and near zero means that part
 did not change shape, it was carried. The reply names the angle and refuses to
 read it as a stroke. Read that before anything else in the reply.
 
+**And `fold_design` now refuses that pair outright, so the sequence step above
+is no longer reachable.** It runs the same check on its own `states` before it
+queues anything: every split point along the chain is tried, and if some split
+leaves both sides landing on themselves, the two states differ only by a turn of
+one part against the other and the job is refused. No `hold_still` is needed --
+`compare_states` reports the same thing under `rigid_body` with nothing but two
+files, and that is where the refusal gets its answer, so the two cannot disagree.
+`same_coordinates` in that block is the sharper fact: it means the shared part is
+not merely similar but the SAME atoms, which sampling does not produce, so the
+second state was built out of the first.
+
+The refusal applies only when every weight is positive. A NEGATIVE weight on
+that state is let through, because penalising a conformation is a coherent thing
+to ask of a sequence even when the pair is rigid -- it is claiming a PREFERENCE
+for a placement that is not. So the refusal names the negative weight as one way
+on and sampling as the other. Two files of one conformation get their own
+refusal, since "they differ only by a turn" would be wrong about a pair that does
+not differ at all.
+
 So make the second state a sampled conformation rather than a placed one:
 
   * `submit_design` mode `partial` on the first state, `partialT` stepped from

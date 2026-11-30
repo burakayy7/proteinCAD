@@ -927,6 +927,73 @@ const NO_LIGANDMPNN_WEIGHTS = 'LigandMPNN cannot weight a conformation. It runs 
   + 'weighted multi-state job, and keep LigandMPNN for the unweighted ligand-aware pass.';
 
 /**
+ * The invariant half of the rigid-state refusal; the measured numbers go in
+ * front of it. Word for word the Python's `RIGID_STATES` in agent_tools.py.
+ */
+const RIGID_STATES = 'A sequence cannot be designed to prefer a rigid-body placement; '
+  + 'that is not a property a sequence has. Tying positions across this pair with '
+  + 'all-positive weights therefore asks for a sequence compatible with two placements '
+  + 'of one shape, and every sequence is -- the job would finish, report good numbers, '
+  + 'and mean nothing. Two ways on. Sample the second conformation instead of building '
+  + "it, so the moving part's own geometry differs: `partial` diffusion from the first "
+  + 'state. Or, if you do mean to design against this placement, give that state a '
+  + 'NEGATIVE `weight` -- penalising a conformation is something a sequence can do, and '
+  + 'a weighted job on this pair is allowed through for exactly that reason.';
+
+/**
+ * Word for word the Python's `RIGID_STATES_SAME`. Its own sentence, because
+ * "they differ only by a rigid-body turn" is wrong about a pair that does not
+ * differ, and the way out of it is different.
+ */
+const RIGID_STATES_SAME = 'These two states are the same conformation: superposed, '
+  + 'nothing in either moves as much as a quarter of an angstrom from the other. There is '
+  + 'no second state here to design for or against, whatever the weights say. Sample one.';
+
+/** Word for word the Python's `RIGID_STATES_BUILT`. Only sometimes true. */
+const RIGID_STATES_BUILT = 'The part that holds still is not merely similar between the '
+  + 'two states, it is the same coordinates: sampling does not reproduce a backbone to '
+  + 'that precision, so this second state was built out of the first by moving a part of it.';
+
+/**
+ * Refuse a tied job on a pair that differs only by a rigid-body move.
+ *
+ * Only when every weight is positive: a negative weight makes the request
+ * coherent, so Change 1's case goes through and this catches the one that does
+ * not. The geometry is `compare_states`' own, so the refusal and the comparison
+ * the agent can run by hand cannot disagree about what rigid means.
+ */
+function refuseRigidStates(prepared) {
+  if (prepared.some((state) => state.weight < 0)) return;
+  for (let at = 0; at < prepared.length - 1; at++) {
+    const first = prepared[at];
+    const second = prepared[at + 1];
+    let said;
+    try {
+      said = ACTIONS.compare_states({
+        closed: { text: first.pdb, name: first.name },
+        open: { text: second.pdb, name: second.name },
+      });
+    } catch (error) {
+      // Unpairable states are a different complaint, and the spec builder makes
+      // it with the chain and residue counts in hand.
+      if (error instanceof Fault) return;
+      throw error;
+    }
+    const rigid = said.rigid_body || {};
+    if (!rigid.rigid_body_only) continue;
+    if (rigid.identical) {
+      throw new ToolError(`${first.name} and ${second.name}: ${RIGID_STATES_SAME}`);
+    }
+    throw new ToolError(`${first.name} and ${second.name} differ only by a rigid-body turn `
+      + `of one part against the other: ${rigid.held_residues} residues hold still and fit `
+      + `to ${rigid.held_fit} A, and the remaining ${rigid.moving_residues} fit THEMSELVES `
+      + `to ${rigid.moving_fit} A, so neither part changed shape. `
+      + (rigid.same_coordinates ? `${RIGID_STATES_BUILT} ` : '')
+      + RIGID_STATES);
+  }
+}
+
+/**
  * A state's or tie group's weight, as a finite number. Default 1.
  *
  * Validated here rather than left to the server because a weight that is not a
@@ -1054,6 +1121,7 @@ body('fold_design', async (context, args) => {
     if (prepared.some((s) => s.weight !== 1) && settings.sequencer === 'ligandmpnn') {
       throw new ToolError(NO_LIGANDMPNN_WEIGHTS);
     }
+    refuseRigidStates(prepared);
     const queued = await context.api.fold({ states: prepared, settings });
     return {
       job: queued.id, status: queued.status, stage: 'fold',
