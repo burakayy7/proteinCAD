@@ -924,7 +924,13 @@ const NO_LIGANDMPNN_WEIGHTS = 'LigandMPNN cannot weight a conformation. It runs 
   + 'every state -- which is not a switch -- while the reply called it a preference. '
   + "ProteinMPNN carries weights: its tied decoding sums the states' logits and a "
   + 'negative weight subtracts one. Name `proteinmpnn` as the `sequencer` for a '
-  + 'weighted multi-state job, and keep LigandMPNN for the unweighted ligand-aware pass.';
+  + 'weighted multi-state job. But a weight is not the only way to tell two states '
+  + 'apart, and for an ion it is not the best one: LigandMPNN conditions each residue '
+  + 'on the ligand atoms nearest it, and the states go into the file clear of one '
+  + 'another, so an ion placed in one state alone makes that state holo and the other '
+  + 'apo in a single UNWEIGHTED tied job. That asks for one sequence suiting the '
+  + 'closed state with its ion and the open state without it, which is what a '
+  + 'conditional crosslink is -- and it keeps the model that can see the ion.';
 
 /**
  * The invariant half of the rigid-state refusal; the measured numbers go in

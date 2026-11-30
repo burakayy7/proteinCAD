@@ -1687,14 +1687,31 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
     states. A negative weight on the state the design should not adopt is what
     turns compatibility into a preference.
 
-    Measured, 30 Nov 2026, apo calmodulin (1CFC models 1 and 2, 148 residues
-    tied): weights [1, 1] gave a sequence scoring 1.4205 against state 1 and
-    1.4091 against state 2 -- the same to within 0.012, which is what
-    compatibility looks like. Weights [1, -1], same seed, gave a different
-    sequence scoring 2.7898 and 2.9443, so the negatively weighted state became
-    the worse of the two by 0.1545 where before it was level. The sign is
-    therefore not inverted. Both numbers are LigandMPNN autoregressive scores
-    (mean negative log probability, lower better), not fold checks.
+    Measured, 30 Nov 2026. Apo calmodulin, 1CFC model 1 (148 residues), against
+    the same chain bent 40 degrees about z through residue 76 -- a TYPED second
+    state, which is exactly what `switch_evidence` exists to reject; it is used
+    here to test whether the weight reaches the model, not as a design. States
+    separated, seed 37, T = 0.1, scored with ProteinMPNN `--score_only` over 8
+    decoding orders, control the mean of 5 shuffles of each design:
+
+        w2      mpnn   state 0   state 1   margin   control         realized
+        +1     0.938    0.9801    0.9862   0.0060   0.0859+-0.0511   -0.0799
+         0     0.971    1.0130    1.0276   0.0146   0.0685+-0.0372   -0.0539
+        -0.5   1.184    1.1875    1.2477   0.0601   0.0631+-0.0360   -0.0030
+        -1     3.545    3.5022    3.5928   0.0906   0.0293+-0.0281   +0.0613
+
+    The margin rises monotonically as the weight falls, so the sign is not
+    inverted and the weight does reach the model. But only w2 = -1 produced a
+    margin its own shuffled control did not also produce, and only just
+    (+0.0613 against 0.0559 of noise) -- while the sequence stopped being
+    protein-like, its own design score going from 0.938 to 3.545. At w2 = -0.5,
+    the value this docstring used to recommend, the design showed NO preference
+    that shuffling its own residues did not show.
+
+    So a negative weight is a real mechanism with a narrow useful range on a
+    pair this similar, and `realized_preference` in colab_worker.py is what
+    says which side of that range a given job landed on. Do not read a weight
+    as a preference without it.
     """
     prepared = []
     for position, state in enumerate(states):
@@ -1833,6 +1850,13 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
             # Recorded either way, so a result says which geometry it was
             # designed against rather than leaving it to be inferred.
             "statesSuperposed": together,
+            # Which chains of the joined file are which state's, state by state.
+            # Said explicitly because it cannot be inferred: a ring of three
+            # subunits and a three-state design both arrive as one tie group
+            # three chains wide, and only one of them has conformations to
+            # score a sequence against separately.
+            "stateChains": [[mapping[c] for c in state["chains"]]
+                            for state, mapping in zip(prepared, renamed)],
             **({"membrane": settings["membrane"]} if settings.get("membrane") else {}),
             **fold_check(settings),
         },

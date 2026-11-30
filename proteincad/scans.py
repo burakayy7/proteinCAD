@@ -32,7 +32,7 @@ from pathlib import Path
 
 from .landscape import (
     BACKENDS, LandscapeError, angle_list, backend_catalogue, descriptors,
-    done_angles, request_digest, rise_list,
+    done_angles, mechanics, request_digest, rise_list,
 )
 
 QUEUED = "queued"
@@ -189,6 +189,12 @@ class ScanStore:
             reply["descriptors"] = descriptors(rows, expected) if rows else {"minima": [],
                                                                              "complete": False}
             reply["backend"] = _backend_detail(request.get("backend"))
+            # The derivatives of the same curve, in the unit the backend that
+            # produced it reports in -- which is what decides whether they can
+            # be stated as a torque or only as a shape.
+            reply["mechanics"] = (mechanics(rows, reply["backend"].get("unit") or "")
+                                  if rows else {"complete": False,
+                                                "why": "nothing has been scored yet"})
         return reply
 
     def cancel(self, scan_id: str) -> dict:
@@ -232,6 +238,16 @@ def _clean(payload: dict) -> dict:
     if not ready:
         raise LandscapeError(why)
 
+    # Part of the request, so it is part of the hash: a scan with the side
+    # chains rebuilt is a different curve from one without, and caching the two
+    # under one id would serve whichever was computed first.
+    repack = bool(payload.get("repack"))
+    if repack and backend != "rosetta":
+        raise LandscapeError(
+            f"the {backend} backend cannot repack side chains: it does not have any. "
+            "Repacking is what the rosetta backend is for -- ask for that, or drop "
+            "`repack`")
+
     try:
         step = round(float(payload.get("step") or 5.0), 6)
     except (TypeError, ValueError) as error:
@@ -248,6 +264,7 @@ def _clean(payload: dict) -> dict:
         "step": step,
         "rise": rise,
         "backend": backend,
+        **({"repack": True} if repack else {}),
     }
     axis = payload.get("axis")
     if axis and axis.get("direction"):

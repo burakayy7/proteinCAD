@@ -16,9 +16,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
 
-from . import api
+from . import api, cognito
+from .agent import AgentStore
 from .config import ROOT, Config, from_env
-from .design import build_runners
+from .design import REAL_RUNNERS, build_runners, preferred_runner
 from .jobs import JobQueue
 from .scans import ScanStore
 
@@ -44,17 +45,35 @@ class Server(ThreadingHTTPServer):
 
 
 class Context:
-    """What every request handler gets: settings, the job queue, the scans."""
+    """What every request handler gets: settings, the job queue, the scans,
+    and the agent campaigns."""
 
     def __init__(self, config: Config):
         config.ensure_dirs()
         self.config = config
+        # Where the hosted deployment is, if this checkout was the one that
+        # deployed it. Public values, recorded once in the file the website is
+        # served with; reading them beats making somebody retype an API
+        # Gateway hostname they already have written down.
+        if not config.cloud_url:
+            config.cloud_url = cognito.read_web_config(config.web_dir).get("api", "")
+        self.cloud = cognito.from_config(config)
+        runners = build_runners(config, self.cloud)
         self.jobs = JobQueue(
-            build_runners(config),
+            runners,
             jobs_dir=config.jobs_dir,
             max_designs=config.max_designs,
         )
+        # What a job goes to when it does not name one. Settled here, now that
+        # the runners are built and it is known which of them this deployment
+        # actually has: everything downstream reads `config.runner`, so this is
+        # the one place that has to decide.
+        config.runner = preferred_runner(config.runner, runners)
         self.scans = ScanStore(config.scans_dir)
+        # The agent drives the two above through the same functions the API
+        # does, so it is built last and handed this Context: it is a client of
+        # this server, not a part of it.
+        self.agents = AgentStore(config.agents_dir, context=self)
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -261,9 +280,32 @@ def serve(
         print()
 
     print(f"proteinCAD running at {url}")
-    print(f"design runners: {', '.join(httpd.context.jobs.runner_names())}")
-    if not config.compute_url:
-        print("no compute endpoint set (PROTEINCAD_COMPUTE_URL) -- mock runner only")
+    names = list(httpd.context.jobs.runner_names())
+    print(f"design runners: {', '.join(names)}")
+    # Reported from the runners that actually built, not from one setting.
+    # This used to warn "mock runner only" whenever PROTEINCAD_COMPUTE_URL was
+    # unset -- which, once signing in to the hosted deployment became a way to
+    # get a GPU, was printed directly underneath a line listing `cloud`. Two
+    # adjacent lines contradicting each other, and the false one is the one
+    # that sounds like a problem.
+    real = [name for name in names if name in REAL_RUNNERS]
+    if real:
+        print(f"designs run on {config.runner} by default"
+              + (f" (also: {', '.join(n for n in real if n != config.runner)})"
+                 if len(real) > 1 else ""))
+        # `forge` is a real model and a narrow one, and the narrowness is the
+        # surprising half: it designs ESM3 backbones and cannot run the
+        # sequence-and-fold stage. Better said once here than discovered by a
+        # refused job.
+        if "forge" in real:
+            print("  `forge` is ESM3 over the hosted API: no GPU, backbones only "
+                  "(no folding check).")
+    else:
+        print("no real design runner: every design would be placeholder geometry.")
+        print("  sign in to the hosted deployment for `cloud`, or set "
+              "PROTEINCAD_COMPUTE_URL for your own GPU endpoint.")
+        print("  for a GPU-free option, put an ESM3 API token in "
+              "~/.proteincad/esm3-token (forge.evolutionaryscale.ai).")
     print("press ctrl-c to stop")
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

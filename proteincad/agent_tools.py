@@ -333,8 +333,13 @@ NO_LIGANDMPNN_WEIGHTS = (
     "would quietly return a sequence compatible with every state -- which is not a "
     "switch -- while the reply called it a preference. ProteinMPNN carries weights: its "
     "tied decoding sums the states' logits and a negative weight subtracts one. Name "
-    "`proteinmpnn` as the `sequencer` for a weighted multi-state job, and keep LigandMPNN "
-    "for the unweighted ligand-aware pass.")
+    "`proteinmpnn` as the `sequencer` for a weighted multi-state job. But a weight is not "
+    "the only way to tell two states apart, and for an ion it is not the best one: "
+    "LigandMPNN conditions each residue on the ligand atoms nearest it, and the states go "
+    "into the file clear of one another, so an ion placed in one state alone makes that "
+    "state holo and the other apo in a single UNWEIGHTED tied job. That asks for one "
+    "sequence suiting the closed state with its ion and the open state without it, which "
+    "is what a conditional crosslink is -- and it keeps the model that can see the ion.")
 
 
 def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> None:
@@ -1590,14 +1595,18 @@ disfavour that conformation, and the magnitude is how much. For a hinge that
 should sit closed, pass the closed state at 1 and the open state at something
 negative:
 `states=[{"file": closed, "weight": 1}, {"file": open, "weight": -0.5}]`.
-Start around -0.5. A weight as negative as the positive one asks a sequence to
-fit one state and actively break the other, which for two similar states is near
-a contradiction and comes back with a much lower confidence. Measured on apo
-calmodulin, 30 Nov 2026: [1, 1] scored 1.4205 and 1.4091 against the two states
--- level, which is what compatibility looks like -- while [1, -1] on the same
-seed scored 2.7898 and 2.9443, so the negatively weighted state became the worse
-of the two. `weights` and `weights_by_state` come back in the reply, so report
-what was asked for rather than what was meant.
+A weight as negative as the positive one asks a sequence to fit one state and
+actively break the other, which for two similar states is near a contradiction.
+Measured on a 40-degree calmodulin hinge, 30 Nov 2026, as the weight on the
+second state went +1, 0, -0.5, -1: the sequence's margin between the two states
+rose 0.0060, 0.0146, 0.0601, 0.0906, so the weight does act and its sign is not
+inverted -- but its own design score went 0.938, 0.971, 1.184, 3.545, and only
+-1 beat its shuffled control, by +0.0613 against 0.0559 of noise. At -0.5 the
+design showed no preference that shuffling its own residues did not show.
+So the useful range is narrow and the cost is steep: read `preference` on each
+design, never the weight, to say whether a sequence prefers a state.
+`weights` and `weights_by_state` come back in the reply, so report what was
+asked for rather than what was meant.
 
 Weights need `sequencer: proteinmpnn`. LigandMPNN runs here through Foundry's
 sampler, which ties chains by name and takes no per-chain coefficient, so a
@@ -1605,6 +1614,29 @@ weighted job naming it is refused rather than quietly returning a compatibility
 sequence. That is a real cost for an ion site, which LigandMPNN is otherwise the
 right model for: the way round it is an unweighted LigandMPNN pass to see the
 ion and a weighted ProteinMPNN pass for the preference, read together.
+
+Every design of a multi-state job carries `preference`, which is the
+measurement the weight does not make for itself. It scores that design against
+each state ON ITS OWN FILE -- so it is the one number here the states sharing a
+file cannot distort -- and reports `states` (one score each), `prefers` (the
+state the sequence actually suits, lowest score winning), `margin` (how far
+clear of the next), `control` (the same margin for several shuffles of the same
+sequence, mean and spread) and `realized` = margin - control margin, with a
+`verdict` in words.
+
+Read `realized`, not `margin`. The control holds composition fixed and destroys
+the arrangement, so a margin the control reproduces belongs to the two
+backbones -- one conformation is simply easier to write any sequence for -- and
+not to the design. `verdict` says `within noise` when `realized` does not clear
+the control's scatter plus the decoding-order spread, and that is the common
+case: say so rather than quoting the margin.
+
+The number is a mean negative log likelihood per residue, lower better. It is
+NOT a free energy, not an affinity and not a fold check, and it comes from the
+same model family that chose the sequence -- a model preferring its own output
+is the weakest evidence there is, which is why the control is beside it. For a
+LigandMPNN design it carries a `caveat`: the scorer is ProteinMPNN, which
+cannot see the ion, so the number is backbone preference only.
 
 `tie_groups` entries take the same weights, in the object form
 `{"chains": [...], "weights": [...]}` -- one per chain, in the chains' order,

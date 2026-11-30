@@ -24,6 +24,11 @@ DONE = "done"
 FAILED = "failed"
 CANCELLED = "cancelled"
 
+# Runners that are a copy of colab_worker.py installed somewhere else, and so
+# can be a different version from this one. `mock` is in this process and
+# `forge` is somebody else's API, which is not that file at all.
+ELSEWHERE = ("cloud", "remote", "ec2")
+
 
 class Job:
     def __init__(self, job_id: int, spec: dict, directory: Path):
@@ -41,6 +46,11 @@ class Job:
         # way to tell a setting that was applied from one the endpoint was too
         # old to have heard of.
         self.command = ""
+        # Which copy of the model code the runner ran, when it says. A runner
+        # that owns its own GPU is running the file in this checkout; a cloud
+        # job runs whatever was last baked into a container image, which is a
+        # separate step and can be months behind. See `worker` in to_dict().
+        self.worker = ""
         self.total = int(spec.get("run", {}).get("numDesigns", 1) or 1)
         self.designs: list[dict] = []
         self.error = ""
@@ -91,7 +101,33 @@ class Job:
             return None
         return self.dir / self.designs[index]["file"]
 
+    def worker_mismatch(self) -> str:
+        """Why this job's answer may not be this code's answer.
+
+        A job runs somewhere else. When that somewhere else reports which copy
+        of the model code it had and it is not the copy here, every conclusion
+        drawn from the result is about different code -- including a refusal
+        for a reason this version no longer has. That happened: a standalone
+        oligomer was refused by a container image built a fortnight before the
+        fix, and from the submitting side the two were indistinguishable.
+
+        Empty when they agree, or when the runner does not say.
+
+        The sentences are in `colab_worker.worker_mismatch`, not here. They
+        were here, and the hosted API -- which answers the browser agent, and
+        is the only path a cloud job actually takes -- had no copy of them, so
+        it reported `worker` and never a mismatch. The agent is told to read
+        the absence of one as "this refusal is this code's", and read it that
+        way about an image that predated the engine it was asked for.
+        """
+        from .colab_worker import worker_mismatch
+        return worker_mismatch(self.worker,
+                               finished=self.status in (DONE, FAILED),
+                               elsewhere=self.model in ELSEWHERE,
+                               runner=self.model)
+
     def to_dict(self) -> dict:
+        mismatch = self.worker_mismatch()
         return {
             "id": self.id,
             "status": self.status,
@@ -112,6 +148,15 @@ class Job:
                 {"name": d["name"], "metrics": d["metrics"], "atoms": d["atoms"]}
                 for d in self.designs
             ],
+            # What a fold job will score as it designs, when it was asked to.
+            # Absent rather than empty on a job that was not, so the panel can
+            # tell "no site number was asked for" from "one was asked for and
+            # has not arrived".
+            **({"scoring": self.spec["score"]} if self.spec.get("score") else {}),
+            # Only when the runner said, so the field's absence means "it did
+            # not report one" rather than "it matched".
+            **({"worker": self.worker} if self.worker else {}),
+            **({"worker_mismatch": mismatch} if mismatch else {}),
         }
 
 
@@ -129,6 +174,11 @@ class JobQueue:
 
     def runner_names(self) -> list:
         return sorted(self.runners)
+
+    def runner(self, name: str):
+        """One runner by name, or None. For asking it what it can do -- which
+        engines it has, whether it can fold -- before a job is built for it."""
+        return self.runners.get(name)
 
     def submit(self, spec: dict) -> Job:
         model = spec.get("model", "mock")

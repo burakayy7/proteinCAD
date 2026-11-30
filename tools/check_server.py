@@ -3284,6 +3284,95 @@ check("and a group whose weights do not match its chains is refused",
           tie_groups_for, [{"chains": ["A", "B"], "weights": [1]}], ["A", "B"], "x"),
       _refused(tie_groups_for, [{"chains": ["A", "B"], "weights": [1]}], ["A", "B"], "x"))
 
+# A weight is an objective; `realized_preference` is the measurement of whether
+# the sequence that came back has the preference the weight asked for. Scored
+# with a stub here -- the arithmetic and the verdict are what these check, and
+# the model itself is checked by tools/check_ligandmpnn.py --run and by the
+# numbers in docs/status.md.
+class _Scorer:
+    """Returns a fixed score per state, so the margins are known in advance."""
+
+    def __init__(self, table):
+        self.table = table
+        self.seen = []
+
+    def score_only(self, path, chains, asked, work, seed=0, orders=8):
+        self.seen.append({"path": path, "chains": list(chains), "asked": len(asked),
+                          "text": path.read_text()})
+        state = len(self.seen) - 1
+        return [{"score": self.table[state][n], "spread": 0.001, "orders": orders}
+                for n in range(len(asked))]
+
+
+_three = {"run": {"stateChains": [["A"], ["B"]]}}
+# One part per chain, both the same because the states are tied together.
+_seqs = [(["AAACCCGGG", "AAACCCGGG"], 0.5)]
+
+# One design, three shuffles: the design prefers state 0 by 0.20 and every
+# shuffle of it prefers state 0 by 0.05, so 0.15 is the design's own.
+_pref = worker.realized_preference(
+    _Scorer({0: [1.00, 1.00, 1.00, 1.00], 1: [1.20, 1.05, 1.05, 1.05]}),
+    "\n".join(f"ATOM  {n + 1:5d}  CA  GLY {c}{n + 1:4d}    "
+               f"{n * 3.0:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00  0.00           C  "
+               for c in "AB" for n in range(9)),
+    _three["run"], _seqs, ["A", "B"], Path(tempfile.mkdtemp()), seed=1, shuffles=3)
+check("a realized preference names the state the sequence actually suits",
+      _pref[0]["prefers"] == 0 and _pref[0]["margin"] == 0.2, str(_pref[0]["margin"]))
+check("the control is the mean over several shuffles, not one",
+      _pref[0]["control"]["shuffles"] == 3
+      and _pref[0]["control"]["margin"] == 0.05, str(_pref[0]["control"]))
+check("and what is realized is the design's margin less its control's",
+      _pref[0]["realized"] == 0.15, str(_pref[0]["realized"]))
+check("a preference that clears the noise is reported as one",
+      "prefers state 0" in _pref[0]["verdict"], _pref[0]["verdict"])
+check("the score is a likelihood and the field says so, not a free energy",
+      "not a free energy" in _pref[0]["units"])
+
+# The same margin in the control as in the design is the backbones being
+# unequal, not a design that did anything.
+_flat = worker.realized_preference(
+    _Scorer({0: [1.00, 1.00, 1.00, 1.00], 1: [1.05, 1.05, 1.05, 1.05]}),
+    "\n".join(f"ATOM  {n + 1:5d}  CA  GLY {c}{n + 1:4d}    "
+               f"{n * 3.0:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00  0.00           C  "
+               for c in "AB" for n in range(9)),
+    _three["run"], _seqs, ["A", "B"], Path(tempfile.mkdtemp()), seed=1, shuffles=3)
+check("a margin its own shuffled control reproduces is reported as noise",
+      "within noise" in _flat[0]["verdict"], _flat[0]["verdict"])
+
+# Each state is scored on a file holding only that state's chains: the one
+# measurement here that the states sharing a file cannot distort.
+_scorer = _Scorer({0: [1.0, 1.0, 1.0, 1.0], 1: [1.1, 1.1, 1.1, 1.1]})
+worker.realized_preference(
+    _scorer, "\n".join(f"ATOM  {n + 1:5d}  CA  GLY {c}{n + 1:4d}    "
+                        f"{n * 3.0:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00  0.00           C  "
+                        for c in "AB" for n in range(9)),
+    _three["run"], _seqs, ["A", "B"], Path(tempfile.mkdtemp()), seed=1, shuffles=3)
+check("each state is scored against its own chains alone",
+      [call["chains"] for call in _scorer.seen] == [["A"], ["B"]]
+      and all(set(line[21] for line in call["text"].splitlines()
+                  if line.startswith("ATOM")) == set(call["chains"])
+              for call in _scorer.seen))
+check("and the designs and all their shuffles go in one call per state",
+      [call["asked"] for call in _scorer.seen] == [4, 4])
+
+check("a job with no states has no preference to report",
+      worker.realized_preference(_Scorer({}), "", {}, _seqs, ["A", "B"],
+                                 Path(tempfile.mkdtemp())) == [])
+check("nor has one with a single state: there is nothing to compare it to",
+      worker.realized_preference(_Scorer({}), "", {"stateChains": [["A"]]}, _seqs,
+                                 ["A", "B"], Path(tempfile.mkdtemp())) == [])
+
+# The control has to differ from the design in arrangement and nothing else, or
+# it is measuring amino-acid content rather than design.
+check("a shuffled control keeps the composition exactly",
+      sorted(worker.scrambled(["ACDEFGH", "KLM"], 4)[0]) == sorted("ACDEFGH"))
+check("and the chain lengths, because a score is taken per backbone",
+      [len(p) for p in worker.scrambled(["ACDEFGH", "KLM"], 4)] == [7, 3])
+check("and shuffles within a chain, not across them",
+      sorted(worker.scrambled(["AAAA", "CCCC"], 7)[1]) == list("CCCC"))
+check("a different seed gives a different arrangement",
+      worker.scrambled(["ACDEFGHIKLMNP"], 1) != worker.scrambled(["ACDEFGHIKLMNP"], 2))
+
 # The states of a multi-state job are alternatives, not an assembly, and for a
 # year they went into the file at their own coordinates -- which for two
 # conformations of one protein means superposed. ProteinMPNN builds one

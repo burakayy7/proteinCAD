@@ -9568,6 +9568,80 @@ class ProteinMPNN:
             raise SetupError("ProteinMPNN wrote no sequences:\n" + "\n".join(tail))
         return self.read_fasta(fasta.read_text(), lengths)
 
+    # ------------------------------------------------ scoring a given sequence
+    #
+    # Read in ProteinMPNN's own interpreter rather than this one, because that
+    # is where numpy is: the worker itself is standard library, and reading the
+    # real arrays beats parsing the four-decimal line it prints to stdout.
+    SCORE_READER = (
+        "import json, sys, numpy as np\n"
+        "out = []\n"
+        "for path in sys.argv[1:]:\n"
+        "    d = np.load(path)\n"
+        "    s = np.asarray(d['score'])\n"
+        "    out.append({'score': float(s.mean()), 'spread': float(s.std()),\n"
+        "                'orders': int(s.size)})\n"
+        "print('SCORES ' + json.dumps(out))\n")
+
+    def score_only(self, pdb_path: Path, chains: list, sequences: list, work: Path,
+                   seed: int = 0, orders: int = 8) -> list:
+        """The mean negative log probability of each sequence, given this backbone.
+
+        ProteinMPNN's `--score_only`, which reads sequences from a fasta and
+        writes one `.npz` for each. Lower is better: it is the mean over the
+        designed residues of -log p(residue), so it is a likelihood under the
+        design model -- NOT a free energy, an affinity, or a fold check.
+
+        The fasta records are the designed chains joined by `/`, in
+        ALPHABETICAL order of chain id. That is ProteinMPNN's convention, not a
+        choice: `tied_featurize` does `masked_chains.sort()` and the run script
+        then fills the sequence in from position zero with
+        `S[:,:input_seq_length] = S_input`. A fasta written in the order the
+        caller happened to name the chains would score a permuted sequence and
+        return a perfectly plausible number for it.
+
+        `orders` is `--num_seq_per_target`, which under `--score_only` is how
+        many random decoding orders each sequence is scored in rather than how
+        many sequences to make. An autoregressive score depends on the order it
+        decodes in, so the mean over several is the number to report and the
+        spread says how much the order mattered.
+        """
+        order = sorted(chains)
+        # Its own directory, because a caller scoring several states wants one
+        # per state and should not have to make them.
+        work.mkdir(parents=True, exist_ok=True)
+        fasta = work / "score_in.fa"
+        fasta.write_text("".join(
+            f">seq_{n}\n" + "/".join(parts[chains.index(c)] for c in order) + "\n"
+            for n, parts in enumerate(sequences)))
+        out = work / "score_out"
+        done = subprocess.run(
+            [self.python, str(self.script),
+             "--pdb_path", str(pdb_path),
+             "--pdb_path_chains", " ".join(order),
+             "--out_folder", str(out),
+             "--score_only", "1",
+             "--path_to_fasta", str(fasta),
+             "--num_seq_per_target", str(orders),
+             "--seed", str(seed),
+             "--batch_size", "1"],
+            cwd=str(self.repo), capture_output=True, text=True)
+        # One file per fasta record, numbered from 1; `_pdb` is the structure's
+        # own sequence, which is not what was asked about.
+        made = [out / "score_only" / f"{pdb_path.stem}_fasta_{n + 1}.npz"
+                for n in range(len(sequences))]
+        missing = [path for path in made if not path.is_file()]
+        if missing:
+            tail = ((done.stdout or "") + (done.stderr or "")).strip().splitlines()[-12:]
+            raise SetupError("ProteinMPNN scored no sequences:\n" + "\n".join(tail))
+        read = subprocess.run([self.python, "-c", self.SCORE_READER] + [str(p) for p in made],
+                              capture_output=True, text=True)
+        for line in reversed((read.stdout or "").splitlines()):
+            if line.startswith("SCORES "):
+                return json.loads(line[7:])
+        tail = ((read.stdout or "") + (read.stderr or "")).strip().splitlines()[-8:]
+        raise SetupError("could not read the scores back:\n" + "\n".join(tail))
+
     @staticmethod
     def fixed_file(pdb_path: Path, fixed: dict, chains: list, work: Path) -> Path:
         """ProteinMPNN's fixed-positions file: which residues of a designed
@@ -9780,6 +9854,160 @@ def chain_residues(pdb_text: str) -> dict:
     return out
 
 
+# ------------------------------------ did the design realize the preference?
+#
+# A weight is an objective, not a measurement. `tiedWeights` asks the sampler
+# to favour one conformation over another, and until now nothing in the reply
+# said whether the sequence that came back actually does -- so "designed with
+# weight -0.5" was being read as "prefers the closed state". Those are two
+# different claims and the second one needs a number.
+#
+# The number is ProteinMPNN's `--score_only` against each state on its own: the
+# mean negative log probability of the sequence given that backbone, averaged
+# over random decoding orders. Lower means the sequence suits that backbone
+# better, so a design that realized its preference scores LOWER on the state it
+# was weighted towards.
+#
+# Two things it is not. It is not a free energy -- there is no ensemble here and
+# no solvent, and the difference between two of these numbers is not a
+# delta-delta-G in any units. And it is the same model family that chose the
+# sequence, so a model preferring its own output is the weakest evidence there
+# is.
+#
+# Which is why the control is reported beside it. The control is the designed
+# sequence shuffled: same residues, same composition, arrangement destroyed. If
+# the control shows the same gap then the gap belongs to the two backbones and
+# not to the design -- one conformation is simply easier to write any sequence
+# for -- and the design has realized nothing. The gap that means something is
+# the design's minus the control's, which is what `realized` reports.
+NO_PREFERENCE_SCORE = (
+    "LigandMPNN cannot score a sequence it was given. It runs here through Foundry's "
+    "`MPNNInferenceEngine`, which designs and returns its own confidence but exposes no "
+    "score-a-given-sequence entry, so a realized preference for a LigandMPNN design is "
+    "measured with ProteinMPNN instead -- which cannot see the ion. For a switch that "
+    "turns on a bound ion, read the number as backbone preference only.")
+
+
+def scrambled(parts: list, seed: int) -> list:
+    """The same residues in a shuffled order, chain by chain.
+
+    Within each chain rather than across them, so the chain lengths survive: a
+    score is taken against one backbone and a sequence of the wrong length for
+    it cannot be scored at all. Composition is held fixed on purpose -- the
+    control has to differ from the design in arrangement and nothing else, or
+    it is measuring amino-acid content instead of design.
+    """
+    rng = random.Random(seed)
+    out = []
+    for part in parts:
+        letters = list(part)
+        rng.shuffle(letters)
+        out.append("".join(letters))
+    return out
+
+
+def realized_preference(mpnn, pdb_text: str, run: dict, sequences: list, chains: list,
+                        work: Path, seed: int = 0, designed_by: str = "proteinmpnn",
+                        shuffles: int = 3) -> list:
+    """One `preference` block per design, or `[]` when there is nothing to compare.
+
+    `run["stateChains"]` is what says this is a multi-state job at all. It
+    cannot be inferred from the tie groups: a ring of three subunits and a
+    three-state design both arrive as one group three chains wide, and only one
+    of them has conformations to score a sequence against separately.
+
+    Each state is scored on its own file, holding only that state's chains. That
+    is deliberate -- it is the one measurement in this pipeline that the states
+    being in one file cannot distort, because it never reads the joined file.
+    """
+    states = [[c for c in group if c in chains]
+              for group in (run.get("stateChains") or [])
+              if isinstance(group, (list, tuple))]
+    states = [group for group in states if group]
+    if len(states) < 2 or not sequences:
+        return []
+
+    lines = list(atom_lines(pdb_text))
+    designs = [list(parts) for parts, _ in sequences]
+    # Several shuffles per design, not one. Measured on a 40-degree calmodulin
+    # hinge, 30 Nov 2026: one shuffle gave control margins scattered between
+    # 0.02 and 0.135 with no trend in the weight, which is wider than every
+    # margin it was supposed to be the baseline for -- so a single shuffle
+    # turned a real signal into noise and `realized` into a coin toss. The mean
+    # over `shuffles` is the baseline and the spread over them says whether it
+    # is resolved at all.
+    shuffles = max(1, int(shuffles))
+    controls = [scrambled(parts, seed + 31 * n + k)
+                for n, parts in enumerate(designs) for k in range(shuffles)]
+
+    per_state: list = []
+    for index, group in enumerate(states):
+        path = work / f"preference_state_{index}.pdb"
+        path.write_text("\n".join(
+            line for line in lines if line[21] in group) + "\nEND\n")
+        asked = [[parts[chains.index(c)] for c in group] for parts in designs + controls]
+        try:
+            scored = mpnn.score_only(path, group, asked, work / f"preference_{index}",
+                                     seed=seed)
+        except SetupError as error:
+            return [{"not_computed": str(error).splitlines()[0][:240]}] * len(designs)
+        per_state.append(scored)
+
+    def margin_of(scores: list) -> float:
+        """How far the best state is clear of the next best. Lower is better, so
+        the preferred state is the lowest-scoring one."""
+        ordered = sorted(scores)
+        return ordered[1] - ordered[0]
+
+    out = []
+    for n in range(len(designs)):
+        mine = [{"state": k, "chains": states[k], **per_state[k][n]}
+                for k in range(len(states))]
+        # Each shuffle of this design, scored against every state.
+        shuffled = [[per_state[k][len(designs) + n * shuffles + i]["score"]
+                     for k in range(len(states))] for i in range(shuffles)]
+        margins = [margin_of(row) for row in shuffled]
+        mean = sum(margins) / len(margins)
+        spread = (sum((m - mean) ** 2 for m in margins) / len(margins)) ** 0.5
+        block = {
+            "scorer": "proteinmpnn",
+            "states": mine,
+            "prefers": min(mine, key=lambda x: x["score"])["state"],
+            "margin": round(margin_of([x["score"] for x in mine]), 4),
+            "control": {
+                "shuffles": shuffles,
+                "margin": round(mean, 4),
+                "spread": round(spread, 4),
+                "prefers": [sorted(range(len(states)), key=lambda k: row[k])[0]
+                            for row in shuffled],
+            },
+            "units": "mean negative log likelihood per residue, lower is better; "
+                     "not a free energy",
+        }
+        # What the design did that shuffling its own residues would not. A
+        # margin the control reproduces belongs to the pair of backbones rather
+        # than to the design.
+        block["realized"] = round(block["margin"] - mean, 4)
+        # The honest reading, so a small number is not quoted as a preference.
+        # Two spreads to clear: the control's scatter and the decoding order's.
+        noise = spread + max(x.get("spread") or 0.0 for x in mine)
+        if abs(block["realized"]) <= noise:
+            block["verdict"] = (f"within noise: {block['realized']:+.4f} against {noise:.4f} "
+                                "of control scatter and decoding-order spread, so this design "
+                                "shows no preference that shuffling its own residues would not")
+        elif block["realized"] > 0:
+            block["verdict"] = (f"prefers state {block['prefers']} by {block['realized']:+.4f} "
+                                f"beyond its shuffled control ({noise:.4f} of noise)")
+        else:
+            block["verdict"] = (f"more even-handed than its own shuffled control by "
+                                f"{-block['realized']:.4f}, which is what compatibility "
+                                "across the states looks like")
+        if designed_by != "proteinmpnn":
+            block["caveat"] = NO_PREFERENCE_SCORE
+        out.append(block)
+    return out
+
+
 # Word for word the Python's, and the JS's: `NO_LIGANDMPNN_WEIGHTS` in
 # agent_tools.py and in web/src/agent/tools.js say the same sentence, because a
 # refusal worded twice is a refusal that will eventually disagree with itself.
@@ -9789,8 +10017,13 @@ NO_LIGANDMPNN_WEIGHTS = (
     "would quietly return a sequence compatible with every state -- which is not a "
     "switch -- while the reply called it a preference. ProteinMPNN carries weights: its "
     "tied decoding sums the states' logits and a negative weight subtracts one. Name "
-    "`proteinmpnn` as the `sequencer` for a weighted multi-state job, and keep LigandMPNN "
-    "for the unweighted ligand-aware pass.")
+    "`proteinmpnn` as the `sequencer` for a weighted multi-state job. But a weight is not "
+    "the only way to tell two states apart, and for an ion it is not the best one: "
+    "LigandMPNN conditions each residue on the ligand atoms nearest it, and the states go "
+    "into the file clear of one another, so an ion placed in one state alone makes that "
+    "state holo and the other apo in a single UNWEIGHTED tied job. That asks for one "
+    "sequence suiting the closed state with its ion and the open state without it, which "
+    "is what a conditional crosslink is -- and it keeps the model that can see the ion.")
 
 
 def ligandmpnn_plan(residues: dict, chains: list, tied=None, fixed=None, weights=None) -> dict:
@@ -11717,6 +11950,20 @@ class FoldGenerator(Generator):
                                 "what it designed is not what was asked for")
                 return
 
+            # A weighted multi-state job asked for a preference; this is the
+            # measurement of whether it got one. Done before folding because it
+            # is seconds of CPU and the fold is minutes of GPU -- a design whose
+            # preference went the wrong way is worth seeing early.
+            preference: list = []
+            if run.get("stateChains"):
+                job["stage"] = "scoring each design against each state"
+                try:
+                    preference = realized_preference(
+                        self.mpnn, pdb_text, run, sequences, chains, work,
+                        seed=seed, designed_by=sequencer)
+                except SetupError as error:
+                    print(f"[proteincad] realized preference: {error}", flush=True)
+
             folded, why = [], ""
             subunit = False
             if job["cancel"]:
@@ -11794,6 +12041,8 @@ class FoldGenerator(Generator):
                 # and what it could see. Nothing for ProteinMPNN, whose designs
                 # carry what they always did.
                 metrics.update(getattr(sequences[index], "extra", None) or {})
+                if index < len(preference):
+                    metrics["preference"] = preference[index]
                 if sequencer_note:
                     metrics["sequencer_note"] = sequencer_note
                 if run.get("fixedPositions"):

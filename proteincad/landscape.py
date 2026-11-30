@@ -333,6 +333,15 @@ class LandscapeError(ValueError):
 # assumed, and the two components' independent answers are compared.
 
 
+def _rebase(atoms: dict) -> dict:
+    """The same atoms, numbered from this chain's own first residue."""
+    if not atoms:
+        return atoms
+    first = min(seq for seq, _, _ in atoms)
+    return {(seq - first, name, atom): point
+            for (seq, name, atom), point in atoms.items()}
+
+
 def component_axis(component: Component):
     """The symmetry axis of one component, from its own chains.
 
@@ -359,10 +368,23 @@ def component_axis(component: Component):
             continue
         other = component.by_chain[chain]
         shared = [key for key in reference_atoms if key in other]
+        here, there = reference_atoms, other
+        if len(shared) < 4:
+            # Nothing paired on absolute residue number. A symmetric assembly
+            # out of RFdiffusion numbers straight through its chains -- A is
+            # 1-120, B is 121-240 -- so a copy shares no residue number with its
+            # own mate and the superposition that would recover the symmetry has
+            # nothing to superpose. Every de novo ring this pipeline makes
+            # arrives that way, and the fold came back 0 for all of them.
+            # Counting from each chain's own first residue pairs them; it is
+            # tried second so an experimental entry with genuinely matching
+            # numbering keeps pairing the way it always has.
+            here, there = _rebase(reference_atoms), _rebase(other)
+            shared = [key for key in here if key in there]
         if len(shared) < 4:
             continue
-        moving = [reference_atoms[key] for key in shared]
-        fixed = [other[key] for key in shared]
+        moving = [here[key] for key in shared]
+        fixed = [there[key] for key in shared]
         _, angle, axis = kabsch_rotation(moving, fixed)
         if angle < 1.0 or angle > 359.0:
             continue  # the same chain again, or a translation-only mate
@@ -994,9 +1016,14 @@ class RosettaScorer(Scorer):
     wants_transform = True
 
     NOT_INSTALLED = (
-        "PyRosetta is not installed. It is a free download for academic and non-profit use "
-        "(about 1.5 GB) and needs no credentials: run `python3 -m proteincad.landscape "
-        "setup-rosetta`. The licence is non-commercial -- see " + ROSETTA_LICENCE
+        "PyRosetta is not installed, so there is no energy function here -- only the "
+        "geometric backend, which measures clash and contact and cannot give you a ddG. "
+        "It is a free download for academic and non-profit use (about 1.5 GB) and needs "
+        "no credentials: `python3 -m proteincad.landscape setup-rosetta`. That is an "
+        "install on somebody's machine and an acceptance of a non-commercial licence, so "
+        "it is a thing to ask the person for rather than a thing to work around: say that "
+        "one command, and say that energies are blocked until it is run. The licence is "
+        "non-commercial -- see " + ROSETTA_LICENCE
     )
 
     def __init__(self, pack_separated: bool = ROSETTA_PACK_SEPARATED):
@@ -1143,18 +1170,29 @@ def backend_catalogue() -> list[dict]:
 
 
 def scan(rotor: Component, axle: Component, axis: dict, angles, rises=(0.0,),
-         backend: str = "geometric"):
+         backend: str = "geometric", repack: bool = False):
     """Score every (angle, rise) in turn, yielding one row each.
 
     A generator because a fine scan is slow and the caller writes each row to
     disk as it arrives: that is what makes the job resumable and what lets the
     panel draw a partial curve rather than a spinner.
+
+    `repack` rebuilds the side chains in the separated state at every point,
+    which is what makes the number comparable with a published ddG rather than
+    a reading of the same steric wall the geometric score already gives. It
+    costs one to two orders of magnitude more time, so it is asked for rather
+    than assumed, and only the Rosetta backend can do it at all.
     """
     factory = BACKENDS.get(backend)
     if factory is None:
         raise LandscapeError(f"no scoring backend called {backend!r}; "
                              f"have {', '.join(sorted(BACKENDS))}")
-    scorer = factory()
+    if repack and factory is not RosettaScorer:
+        raise LandscapeError(
+            f"the {backend} backend cannot repack side chains: it does not have any. "
+            "Repacking is what the rosetta backend is for -- ask for that, or drop "
+            "`repack`")
+    scorer = RosettaScorer(pack_separated=True) if repack else factory()
     ready, why = scorer.available()
     if not ready:
         raise LandscapeError(why)
@@ -1468,6 +1506,264 @@ def _peak_between(scores, start: int, stop: int, direction: int) -> float:
     return peak
 
 
+# ------------------------------------------------------------ the mechanics
+#
+# The curve `descriptors()` reads is a potential, and a potential's derivatives
+# are the mechanics. The slope is a torque. The curvature at the bottom of a
+# well is a torsional spring constant. The spacing of the wells is a step. The
+# depth of one is the work it costs to leave it. Along the rise -- the second
+# coordinate a two-dimensional scan has -- the same three derivatives are an
+# axial force, an axial stiffness and a travel, which is the vocabulary a
+# piston is specified in rather than a rotor.
+#
+# Nothing here is a new measurement. Every number is arithmetic on a scan that
+# has already run, which is the point: a design has to be judged on its
+# landscape, and "four deep wells 90 degrees apart, 12 units to climb out of,
+# stiffest at the bottom" is the judgement. Before this the panel reported the
+# wells and left the derivatives to the reader's eye.
+#
+# Two honesties, both load-bearing.
+#
+# **The unit is the scorer's.** With `GeometricScorer` it is arbitrary, and a
+# torque in arbitrary units per degree is a shape, not a torque: ratios between
+# two orientations of one design mean something, the absolute number does not,
+# and it is comparable with no published measurement whatsoever. So the unit is
+# carried in the reply beside every field that has one, and `physical` stays
+# None unless the backend actually produced kcal/mol -- which today means
+# PyRosetta, installed, on the local server.
+#
+# **These are rigid-body derivatives.** A real rotor's side chains move out of
+# the way as it turns. These cannot, because nothing in a geometric scan
+# repacks anything, so every stiffness here is an upper bound and so is every
+# barrier. Repacking is what the rosetta backend is for.
+
+# 1 kcal/mol is 4184 / 6.02214076e23 = 6.9477e-21 J. Read over an angle that is
+# a torque and over a length a force, so these two constants are one number
+# twice:
+#     1 kcal/mol/rad = 6.9477e-21 J          = 6.9477 pN nm
+#     1 kcal/mol/A   = 6.9477e-21 J / 1e-10 m = 69.477 pN
+KCAL_IN_PN_NM = 6.9477
+KCAL_PER_A_IN_PN = 69.477
+
+# The share of the whole depth range a part may slide through and still count as
+# travel rather than as climbing. The same tenth `descriptors()` cuts deep wells
+# from shallow ones at, and reported for the same reason: it is arbitrary, it has
+# to be something, and a reader may want to re-cut it.
+TRAVEL_SHARE = 0.1
+
+
+def mechanics(points: list[dict], unit: str = "") -> dict:
+    """Torque, stiffness, step and travel, differentiated off a finished scan.
+
+    `unit` is whichever scorer produced the scores -- `backend_catalogue()` has
+    it -- and it is what decides whether `physical` can be filled in.
+
+    Mirrored by `mechanics()` in web/src/core/landscape-descriptors.js, and the
+    two are held together by the same fixture that holds the descriptors
+    together: tools/check_server.py asserts this side, tools/check.mjs asserts
+    the other, both against tools/fixtures/landscape-d8c4.json.
+
+    Incomplete rather than wrong when it cannot answer. A derivative needs an
+    even grid, and a resumed scan that is still missing angles does not have
+    one -- so `complete` is False and `why` says which it was, instead of a
+    slope taken across a gap.
+    """
+    # The same reduction `descriptors()` makes, so both describe one curve: the
+    # best rise at each angle, which for a one-dimensional scan is each angle.
+    by_angle: dict = {}
+    for row in points:
+        angle = row["angle"]
+        current = by_angle.get(angle)
+        if current is None or row["score"] < current["score"]:
+            by_angle[angle] = row
+    ordered = [by_angle[a] for a in sorted(by_angle)]
+    n = len(ordered)
+    if n < 4:
+        return {"complete": False,
+                "why": "fewer than four angles: there is no slope to take yet"}
+
+    # A central difference is only a derivative on an even grid, and the grid
+    # here is the whole turn divided n ways. A partial scan fails this and is
+    # told so rather than differentiated across its gaps.
+    step = 360.0 / n
+    angles = [row["angle"] for row in ordered]
+    if any(abs(angles[i] - i * step) > 1e-6 for i in range(n)):
+        return {"complete": False,
+                "why": f"the {n} angles scanned are not an even grid, so a slope along "
+                       "them would be taken across gaps -- let the scan finish"}
+
+    scores = [row["score"] for row in ordered]
+
+    # Deep wells are not re-defined here. `descriptors()` owns what counts as
+    # one and the panel prints its threshold; asking it is how the two cannot
+    # disagree about which wells a stroke is measured between.
+    read = descriptors(points, 0.0)
+    span = read["range"]
+    deep = [m for m in read["minima"] if m["deep"]]
+
+    # Torque is minus the slope: the curve pushes downhill. Circular, because
+    # the last angle is adjacent to the first.
+    torque = [-(scores[(i + 1) % n] - scores[i - 1]) / (2.0 * step) for i in range(n)]
+    peak = max(range(n), key=lambda i: abs(torque[i]))
+
+    index_of = {angle: i for i, angle in enumerate(angles)}
+    wells = []
+    for well in deep:
+        i = index_of.get(well["angle"])
+        if i is None:
+            continue
+        wells.append({
+            "angle": well["angle"],
+            # d2G/dtheta2 at the bottom: the torsional spring constant of the well.
+            "stiffness": round(
+                (scores[(i + 1) % n] - 2.0 * scores[i] + scores[i - 1]) / (step * step), 6),
+            "work_to_leave": well["prominence"],
+        })
+
+    # The step: how far round it is from one deep well to the next. One well a
+    # turn is a stroke of the whole turn, which is why a zero gap reads as 360
+    # rather than as nothing.
+    stroke = None
+    if deep:
+        gaps = []
+        for position, well in enumerate(deep):
+            ahead = deep[(position + 1) % len(deep)]
+            gap = (ahead["angle"] - well["angle"]) % 360.0
+            gaps.append(gap or 360.0)
+        stroke = round(sum(gaps) / len(gaps), 3)
+
+    work = round(sum(w["work_to_leave"] for w in wells) / len(wells), 4) if wells else None
+    stiffnesses = [w["stiffness"] for w in wells]
+
+    axial = _axial(points, span)
+    physical = _physical(unit, abs(torque[peak]), work, axial)
+
+    return {
+        "complete": True,
+        "unit": unit or "a.u.",
+        "torque_unit": f"{unit or 'a.u.'}/deg",
+        "stiffness_unit": f"{unit or 'a.u.'}/deg²",
+        "peak_torque": round(abs(torque[peak]), 6),
+        "peak_torque_angle": angles[peak],
+        "wells": wells,
+        "mean_stiffness": round(sum(stiffnesses) / len(stiffnesses), 6) if stiffnesses else None,
+        "stroke": stroke,
+        "steps_per_turn": len(deep),
+        "work_per_step": work,
+        "axial": axial,
+        "physical": physical,
+        "note": (
+            "in kcal/mol off a rigid scan: nothing repacked, so every barrier and "
+            "stiffness here is an upper bound on the real one"
+            if unit == "kcal/mol" else
+            f"in {unit or 'arbitrary units'}, so only the shape means anything -- ratios "
+            "between orientations of one design are real, the absolute numbers are not, "
+            "and none of it compares with a measured torque. The rosetta backend is what "
+            "puts kcal/mol on this."),
+    }
+
+
+def _axial(points: list[dict], span: float) -> dict | None:
+    """The same three derivatives along the rise, which is a piston's coordinate.
+
+    Read down one angle rather than averaged over all of them, because a slide
+    happens at an orientation: a part free to move axially only where it is
+    also turned correctly is the interesting case, and a mean over angles is
+    exactly what hides it. The angle chosen is the best one in the scan, and the
+    reply says so.
+
+    None for a scan with no rise in it. Two heights give a force; three give a
+    curvature as well.
+    """
+    rises = sorted({row.get("rise", 0.0) for row in points})
+    if len(rises) < 2:
+        return None
+
+    best = min(points, key=lambda row: row["score"])
+    at = best["angle"]
+    column = sorted((row for row in points if row["angle"] == at),
+                    key=lambda row: row.get("rise", 0.0))
+    heights = [row.get("rise", 0.0) for row in column]
+    if len(heights) < 2:
+        return None
+    dz = heights[1] - heights[0]
+    if dz <= 0 or any(abs(heights[i] - (heights[0] + i * dz)) > 1e-6 for i in range(len(heights))):
+        return {"at_angle": at, "complete": False,
+                "why": "the heights scanned at this angle are not an even grid"}
+
+    values = [row["score"] for row in column]
+    count = len(values)
+    lowest = min(range(count), key=lambda i: values[i])
+
+    # Interior central differences only. A one-sided difference at the end of a
+    # scanned range is a different quantity with the same name, and the ends are
+    # where a rise scan is least likely to mean anything anyway.
+    force = None
+    force_at = None
+    for i in range(1, count - 1):
+        value = -(values[i + 1] - values[i - 1]) / (2.0 * dz)
+        if force is None or abs(value) > abs(force):
+            force, force_at = value, heights[i]
+
+    stiffness = None
+    if 0 < lowest < count - 1:
+        stiffness = round(
+            (values[lowest + 1] - 2.0 * values[lowest] + values[lowest - 1]) / (dz * dz), 6)
+
+    # Travel: how far it slides from the bottom before it has paid a tenth of
+    # the whole depth range. The contiguous run around the minimum, so a second
+    # well further up the axis is not counted as somewhere this one can reach.
+    threshold = values[lowest] + TRAVEL_SHARE * span
+    low = high = lowest
+    while low > 0 and values[low - 1] <= threshold:
+        low -= 1
+    while high < count - 1 and values[high + 1] <= threshold:
+        high += 1
+
+    return {
+        "complete": True,
+        "at_angle": at,
+        "rise_span": [heights[0], heights[-1]],
+        "rise_step": round(dz, 4),
+        "rise_at_minimum": heights[lowest],
+        "force_peak": None if force is None else round(abs(force), 6),
+        "force_peak_at_rise": force_at,
+        "stiffness": stiffness,
+        "travel": round(heights[high] - heights[low], 4),
+        "travel_threshold": round(TRAVEL_SHARE * span, 4),
+        "clipped": low == 0 or high == count - 1,
+        "note": "read down the best angle, not averaged over them: a slide happens at an "
+                "orientation" + (
+                    ", and this one runs to the end of the heights scanned, so the travel is "
+                    "a lower bound -- widen the rise range"
+                    if low == 0 or high == count - 1 else
+                    # A travel of zero is a statement about the scan as much as about the
+                    # assembly: the neighbouring height already costs more than the
+                    # threshold, so whatever it can slide is finer than one step.
+                    f". The travel is under one {dz:g} A step, which is as fine as this scan "
+                    "can say -- scan a smaller rise step to resolve it"
+                    if high == low else ""),
+    }
+
+
+def _physical(unit: str, peak_torque: float, work, axial) -> dict | None:
+    """The same numbers in pN nm, when the scorer produced kcal/mol.
+
+    None otherwise, and that is the whole reason this is a separate field: a
+    packing score converted into piconewtons would look exactly like a
+    measurement and be nothing of the kind.
+    """
+    if unit != "kcal/mol":
+        return None
+    force = (axial or {}).get("force_peak")
+    return {
+        "torque_peak_pn_nm": round(peak_torque * (180.0 / math.pi) * KCAL_IN_PN_NM, 4),
+        "work_per_step_pn_nm": None if work is None else round(work * KCAL_IN_PN_NM, 4),
+        "axial_force_peak_pn": None if force is None else round(force * KCAL_PER_A_IN_PN, 4),
+        "note": "1 kcal/mol is 6.9477 pN nm; over an Angstrom, 69.477 pN",
+    }
+
+
 # -------------------------------------------------------------- the subprocess
 #
 # A scan is minutes of CPU, so it does not run inside the server process: that
@@ -1555,7 +1851,9 @@ def run(directory: Path) -> int:
         todo = [a for a in angles if any((a, r) not in already for r in rises)]
 
         with points_path.open("a", buffering=1) as sink:
-            for row in scan(rotor, axle, axis, todo, rises, request.get("backend") or "geometric"):
+            for row in scan(rotor, axle, axis, todo, rises,
+                            request.get("backend") or "geometric",
+                            repack=bool(request.get("repack"))):
                 if (row["angle"], row["rise"]) in already:
                     continue
                 sink.write(json.dumps(row) + "\n")
