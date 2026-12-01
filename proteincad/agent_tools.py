@@ -3423,6 +3423,91 @@ def symmetry_axis(context: ToolContext, args: dict) -> dict:
 
 
 @tool(
+    "place_ion",
+    """Put an ion in the coordinates, so the tools that need one have one.
+
+Everything here that reads a metal site reads it from the file: `metal_site`
+refuses a structure with no ion in it, `score_site`'s ligand protocol
+re-predicts a ligand that is already there and cannot dock a new one, and an
+RFdiffusion3 or RFdiffusionAA spec names a residue the file has to contain. But
+a backbone comes back from a model that cannot see ligands, so the site it was
+asked to hold has no metal in it -- and until now the only way to get a
+coordinated ion was to find a deposited structure that happened to have one.
+That is why the record holds a measurement of E-cadherin's calcium and none of
+a design's.
+
+This writes ONE atom as a HETATM record -- correct element column, residue name
+and chain -- into a new workspace file, and returns where it went, what is
+nearest to it, and how many donor atoms are within 3 angstroms. It designs
+nothing, docks nothing and moves no side chain: the point is the one you named.
+
+Say where in one of two ways, never both:
+
+    at         a selection whose centroid the ion goes to. Atom by atom, which
+               is NOT how the other tools read a selection and is the whole
+               point: "(resi 20,22,24 and name OD1) or (resi 26 and name O)"
+               means those four oxygens. Residue labels as a LIST -- ["A20",
+               "A22"] -- mean whole residues, backbone included.
+    position   an explicit [x, y, z] in angstroms, for a point measured
+               somewhere else: the middle of a pore, a point on an axis.
+
+Name the coordinating ATOMS, not their residues. On calmodulin's first EF hand
+the centroid of the six coordinating oxygens lands 0.38 A from where the
+crystal puts the calcium, and `metal_site` reads the result at coordination
+number 6, bond-valence sum 2.2, inside CheckMyMetal's acceptable band. The
+centroid of the same five residues taken whole lands 1.69 A from one of their
+own oxygens -- impossible, and refused.
+
+A placement that clashes is refused and the message names the atoms, with the
+distance and the floor each one broke. There are two floors, because an ion is
+not a protein atom: O, N and S are refused only below the distance at which one
+bond would carry the ion's whole formal charge (1.71 A for calcium-oxygen),
+since a donor at 2.4 A is the point of the exercise; everything else is refused
+below 2.5 A. Clear means the placement is possible. Whether the shell is any
+good is `metal_site`'s question, on the file this writes.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "The workspace file to put it in"},
+            "ion": {"type": "string",
+                    "description": "The ion, by the residue name it will carry in the "
+                                   "coordinates: CA for a calcium, ZN, MG. Single-atom "
+                                   "ions only, and FE is refused for not saying which "
+                                   "iron -- write FE2 or FE3."},
+            "at": {"description": "A selection whose centroid the ion goes to, read atom "
+                                  "by atom, or residue labels as a list (whole residues). "
+                                  "Give this or `position`.",
+                   "anyOf": [{"type": "string"},
+                             {"type": "array", "items": {"type": "string"}}]},
+            "position": {"type": "array", "items": {"type": "number"},
+                         "description": "Instead of `at`: an explicit [x, y, z] in "
+                                        "angstroms"},
+            "name": {"type": "string", "description": "What to call the new file"},
+        },
+        "required": ["file", "ion"],
+    },
+)
+def place_ion(context: ToolContext, args: dict) -> dict:
+    source = _name(args.get("file"))
+    text = _text(context, source)
+    ion = str(args.get("ion") or "").strip()
+    try:
+        built = headless.place_ion(text, name=source, ion=ion, at=args.get("at"),
+                                   position=args.get("position"))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+    stem = source.rsplit(".", 1)[0]
+    out = _name(args.get("name") or f"{stem}-{ion.lower()}.pdb")
+    path = context.campaign.write_file(out, _carry(context, built["pdb"], source))
+    reply = {"file": path.name,
+             **{key: value for key, value in built.items() if key != "pdb"}}
+    note = _placeholder_note(context, source)
+    if note:
+        reply["placeholder_input"] = True
+        reply["warning"] = note
+    return reply
+@tool(
     "metal_site",
     """Is this ion actually coordinated, and does its shell reach BOTH sides?
 
@@ -3850,6 +3935,33 @@ score is not deciding and something else should; one clear winner is a result.
 `clash_free` out of `arrangements` says how much of the space was even
 available.
 
+`require` is how you make your own criteria decide, instead of reading the
+shortlist and measuring each row by hand. Give the conditions the arrangement
+has to meet and every one of them is tested on EVERY arrangement in the sweep,
+before the ranking:
+
+    require: [{"between": ["A45"], "and": ["B12"], "max_distance": 6},
+              {"between": "chain A and resi 30-60", "and": "chain B",
+               "min_contacts": 20}]
+
+Each side is named the way `measure_interface` names one: chain ids ("B"), a
+selection ("chain A and resi 30-60"), or a list of residue labels
+(["A45", "A47"]) -- a single residue is a LIST, not the string "A45". Then
+`max_distance` (they come at least this close), `min_distance` (they stay at
+least this far apart) and `min_contacts` (this many heavy-atom pairs within
+`cutoff`, 4.5 A by default) -- at least one, in any combination. Distances are
+the closest approach between heavy atoms, measured exactly at any separation.
+
+With `require` given, `best_clear` means the best-packing arrangement that is
+clash-free AND meets everything; `top` ranks only those, and `top_is` says so.
+Read `required` either way: each entry carries how many arrangements met it, and
+`across_the_sweep` -- the closest, the furthest and the most contacts any
+arrangement in the whole sweep reached. When nothing passes, that is which
+condition excluded it and by how much, so the next call is a decision rather
+than another guess. A side must be wholly on the part that moves or wholly on
+the part that stays; both sides on one part is a constant, and the reply says so
+rather than filtering on it.
+
 This is arrangement, not design. The score is geometry -- buried area against
 overlap, arbitrary units, lower is better packed -- so it says which
 arrangements *fit*, and nothing at all about whether an interface designed there
@@ -3875,6 +3987,32 @@ the parts moved, and giving it a sequence is fold_design's job.""",
             "axis": {"type": "object",
                      "description": "Override the axis: {direction: [x,y,z], point: [x,y,z]}. "
                                     "Defaults to the assembly's measured symmetry axis."},
+            "require": {
+                "type": "array",
+                "description": "Conditions every arrangement is tested against before the "
+                               "ranking. Each is {between, and} plus at least one of "
+                               "max_distance, min_distance, min_contacts.",
+                "items": {"type": "object", "properties": {
+                    "between": {"description": "One side: chain ids, a selection, or a "
+                                               "list of residue labels",
+                                "anyOf": [{"type": "string"},
+                                          {"type": "array", "items": {"type": "string"}}]},
+                    "and": {"description": "The other side, written the same way",
+                            "anyOf": [{"type": "string"},
+                                      {"type": "array", "items": {"type": "string"}}]},
+                    "max_distance": {"type": "number",
+                                     "description": "Closest heavy-atom approach must be "
+                                                    "no more than this, in angstroms"},
+                    "min_distance": {"type": "number",
+                                     "description": "... and no less than this"},
+                    "min_contacts": {"type": "integer",
+                                     "description": "Heavy-atom pairs within `cutoff` "
+                                                    "must be at least this many"},
+                    "cutoff": {"type": "number",
+                               "description": "What counts as a contact, in angstroms "
+                                              "(default 4.5)"},
+                }, "required": ["between", "and"]},
+            },
             "keep": {"type": "integer",
                      "description": "How many of the ranking to return, 1-40 (default 5)"},
             "name": {"type": "string", "description": "What to call the file written"},
@@ -3890,7 +4028,8 @@ def find_placement(context: ToolContext, args: dict) -> dict:
         found = headless.fit(text, name=source, move=args.get("move"),
                              radius=args.get("radius"), turn=args.get("turn"),
                              rise=args.get("rise"), axis=args.get("axis"),
-                             keep=_as_int(args.get("keep")) or 5)
+                             keep=_as_int(args.get("keep")) or 5,
+                             require=args.get("require"))
     except HeadlessError as error:
         raise ToolError(str(error)) from error
 

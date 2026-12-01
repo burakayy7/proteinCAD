@@ -1462,6 +1462,53 @@
       "cost": "none"
     },
     {
+      "name": "place_ion",
+      "description": "Put an ion in the coordinates, so the tools that need one have one.\n\nEverything here that reads a metal site reads it from the file: `metal_site`\nrefuses a structure with no ion in it, `score_site`'s ligand protocol\nre-predicts a ligand that is already there and cannot dock a new one, and an\nRFdiffusion3 or RFdiffusionAA spec names a residue the file has to contain. But\na backbone comes back from a model that cannot see ligands, so the site it was\nasked to hold has no metal in it -- and until now the only way to get a\ncoordinated ion was to find a deposited structure that happened to have one.\nThat is why the record holds a measurement of E-cadherin's calcium and none of\na design's.\n\nThis writes ONE atom as a HETATM record -- correct element column, residue name\nand chain -- into a new workspace file, and returns where it went, what is\nnearest to it, and how many donor atoms are within 3 angstroms. It designs\nnothing, docks nothing and moves no side chain: the point is the one you named.\n\nSay where in one of two ways, never both:\n\n    at         a selection whose centroid the ion goes to. Atom by atom, which\n               is NOT how the other tools read a selection and is the whole\n               point: \"(resi 20,22,24 and name OD1) or (resi 26 and name O)\"\n               means those four oxygens. Residue labels as a LIST -- [\"A20\",\n               \"A22\"] -- mean whole residues, backbone included.\n    position   an explicit [x, y, z] in angstroms, for a point measured\n               somewhere else: the middle of a pore, a point on an axis.\n\nName the coordinating ATOMS, not their residues. On calmodulin's first EF hand\nthe centroid of the six coordinating oxygens lands 0.38 A from where the\ncrystal puts the calcium, and `metal_site` reads the result at coordination\nnumber 6, bond-valence sum 2.2, inside CheckMyMetal's acceptable band. The\ncentroid of the same five residues taken whole lands 1.69 A from one of their\nown oxygens -- impossible, and refused.\n\nA placement that clashes is refused and the message names the atoms, with the\ndistance and the floor each one broke. There are two floors, because an ion is\nnot a protein atom: O, N and S are refused only below the distance at which one\nbond would carry the ion's whole formal charge (1.71 A for calcium-oxygen),\nsince a donor at 2.4 A is the point of the exercise; everything else is refused\nbelow 2.5 A. Clear means the placement is possible. Whether the shell is any\ngood is `metal_site`'s question, on the file this writes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The workspace file to put it in"
+          },
+          "ion": {
+            "type": "string",
+            "description": "The ion, by the residue name it will carry in the coordinates: CA for a calcium, ZN, MG. Single-atom ions only, and FE is refused for not saying which iron -- write FE2 or FE3."
+          },
+          "at": {
+            "description": "A selection whose centroid the ion goes to, read atom by atom, or residue labels as a list (whole residues). Give this or `position`.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "description": "Instead of `at`: an explicit [x, y, z] in angstroms"
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call the new file"
+          }
+        },
+        "required": [
+          "file",
+          "ion"
+        ]
+      },
+      "cost": "none"
+    },
+    {
       "name": "metal_site",
       "description": "Is this ion actually coordinated, and does its shell reach BOTH sides?\n\nThe instrument for the thresholds this brief has been quoting at you. Calcium\nwants six to eight oxygens at about 2.4 angstroms and CheckMyMetal reads a site\nby bond-valence sum -- and until now nothing here computed a bond-valence sum,\na coordination number, or which side of a hinge the donors came from, so a\ndesign reported the distances that `fixedAtoms` had pinned and called that\nintact coordination geometry. Free, no GPU, no approval.\n\n`across` is the argument that matters and the reason to reach for this tool.\nName one side of the boundary -- the selection language, so `resi 1-75` or\n`chain A` -- and `across_split` says how many PROTEIN donors fall either side\nof it. **A shell with every donor on one side cannot close a hinge however\nwell it coordinates.** It will have a perfect bond-valence sum, a textbook\ncoordination number and ideal distances, and it will hold nothing together.\nThat is the first line of the verdict, before any other number. Waters are\ncounted apart and never count towards spanning: a water is not the other side\nof a hinge, and a designed backbone has none.\n\n`bond_valence_sum` is the sum of exp((R0 - Ri) / B) over the donors, B = 0.37,\nR0 per ion-donor pair from Brese & O'Keeffe (1991), which supplements Brown &\nAltermatt (1985). It lands near the ion's formal charge when the site is built\nright: too low and the shell is too far out or too sparse, too high and the\ndonors are packed closer than that ion holds them. For CALCIUM the reply reads\nit against CheckMyMetal's published band -- 1.7 to 2.3 acceptable, 1.4 to 2.6\nborderline. For every other ion the sum is reported WITHOUT a band, because\nCheckMyMetal's bands are set per ion and are not a fixed fraction of the formal\ncharge, so calcium's cannot be scaled across. Compare it with the formal charge\nyourself and say that is what you did.\n\nAn ion with no parameters here is refused by name rather than scored with a\nneighbour's R0, and `FE` is refused because it does not say which iron it is.\nBoth because a sum computed with the wrong R0 looks exactly like one computed\nwith the right one.\n\nWhat it does NOT tell you: whether the ion binds. A geometrically ideal shell\nis geometry. There is no affinity number in this build, and whether the site\nforms at all, what the ion pays to shed its water, and what the protein pays to\nhold the donors in place are free energies that are not in these coordinates.\nNor can it tell whether the geometry is an INPUT: if the ion and its donors\nwere held by `fixedAtoms` or `motifAtoms`, these distances are the ones that\nwere pinned and the tool is measuring its own input. That is a run setting and\nlives in the job, not in the file, so go and look before reading any of this as\na property of the design.",
       "parameters": {
@@ -1699,7 +1746,7 @@
     },
     {
       "name": "find_placement",
-      "description": "Where does this part go? Sweep the arrangement and score every one, rather\nthan guessing one and checking it.\n\n`place` puts a part at one radius, turn and rise and counts the clashes there.\nIts own description then says \"sweep the radius and keep the smallest that\nclears\" -- which is this, done properly: every combination scored by the same\npacking measure the rotational landscape uses, ranked, and the best clash-free\none written out as a file ready for fold_design.\n\nSaid in the frame a motor is described in, which is the frame `place` and\n`residue_geometry` both use: a radius out from the axis, an angle round it, a\nrise along it.\n\nDefaults sweep the radius from a little inside where the part sits to well\noutside it, and a whole turn at 15 degrees. Two things to know about that.\nA part whose centroid is already *on* the axis -- a ring, as opposed to a stator\nstanding off one -- has its radius left alone, because sweeping it would shift\nthe whole ring sideways off its own axle; the reply says when it did this.\nAnd `rise` defaults to nothing, so give it for anything that has to sit at a\nparticular height: a stator against a membrane-embedded rotor is clear only at\nthe right height, and a sweep that holds the height fixed cannot find that.\n\nWhat comes back: `best_clear` is the answer -- the best-packing arrangement with\nno clashes -- and `top` is the ranking, which is worth reading rather than\nskipping. Several arrangements within a few per cent of each other means the\nscore is not deciding and something else should; one clear winner is a result.\n`clash_free` out of `arrangements` says how much of the space was even\navailable.\n\nThis is arrangement, not design. The score is geometry -- buried area against\noverlap, arbitrary units, lower is better packed -- so it says which\narrangements *fit*, and nothing at all about whether an interface designed there\nwould bind. Nothing has been designed when this returns: the file it writes is\nthe parts moved, and giving it a sequence is fold_design's job.",
+      "description": "Where does this part go? Sweep the arrangement and score every one, rather\nthan guessing one and checking it.\n\n`place` puts a part at one radius, turn and rise and counts the clashes there.\nIts own description then says \"sweep the radius and keep the smallest that\nclears\" -- which is this, done properly: every combination scored by the same\npacking measure the rotational landscape uses, ranked, and the best clash-free\none written out as a file ready for fold_design.\n\nSaid in the frame a motor is described in, which is the frame `place` and\n`residue_geometry` both use: a radius out from the axis, an angle round it, a\nrise along it.\n\nDefaults sweep the radius from a little inside where the part sits to well\noutside it, and a whole turn at 15 degrees. Two things to know about that.\nA part whose centroid is already *on* the axis -- a ring, as opposed to a stator\nstanding off one -- has its radius left alone, because sweeping it would shift\nthe whole ring sideways off its own axle; the reply says when it did this.\nAnd `rise` defaults to nothing, so give it for anything that has to sit at a\nparticular height: a stator against a membrane-embedded rotor is clear only at\nthe right height, and a sweep that holds the height fixed cannot find that.\n\nWhat comes back: `best_clear` is the answer -- the best-packing arrangement with\nno clashes -- and `top` is the ranking, which is worth reading rather than\nskipping. Several arrangements within a few per cent of each other means the\nscore is not deciding and something else should; one clear winner is a result.\n`clash_free` out of `arrangements` says how much of the space was even\navailable.\n\n`require` is how you make your own criteria decide, instead of reading the\nshortlist and measuring each row by hand. Give the conditions the arrangement\nhas to meet and every one of them is tested on EVERY arrangement in the sweep,\nbefore the ranking:\n\n    require: [{\"between\": [\"A45\"], \"and\": [\"B12\"], \"max_distance\": 6},\n              {\"between\": \"chain A and resi 30-60\", \"and\": \"chain B\",\n               \"min_contacts\": 20}]\n\nEach side is named the way `measure_interface` names one: chain ids (\"B\"), a\nselection (\"chain A and resi 30-60\"), or a list of residue labels\n([\"A45\", \"A47\"]) -- a single residue is a LIST, not the string \"A45\". Then\n`max_distance` (they come at least this close), `min_distance` (they stay at\nleast this far apart) and `min_contacts` (this many heavy-atom pairs within\n`cutoff`, 4.5 A by default) -- at least one, in any combination. Distances are\nthe closest approach between heavy atoms, measured exactly at any separation.\n\nWith `require` given, `best_clear` means the best-packing arrangement that is\nclash-free AND meets everything; `top` ranks only those, and `top_is` says so.\nRead `required` either way: each entry carries how many arrangements met it, and\n`across_the_sweep` -- the closest, the furthest and the most contacts any\narrangement in the whole sweep reached. When nothing passes, that is which\ncondition excluded it and by how much, so the next call is a decision rather\nthan another guess. A side must be wholly on the part that moves or wholly on\nthe part that stays; both sides on one part is a constant, and the reply says so\nrather than filtering on it.\n\nThis is arrangement, not design. The score is geometry -- buried area against\noverlap, arbitrary units, lower is better packed -- so it says which\narrangements *fit*, and nothing at all about whether an interface designed there\nwould bind. Nothing has been designed when this returns: the file it writes is\nthe parts moved, and giving it a sequence is fold_design's job.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1736,6 +1783,63 @@
           "axis": {
             "type": "object",
             "description": "Override the axis: {direction: [x,y,z], point: [x,y,z]}. Defaults to the assembly's measured symmetry axis."
+          },
+          "require": {
+            "type": "array",
+            "description": "Conditions every arrangement is tested against before the ranking. Each is {between, and} plus at least one of max_distance, min_distance, min_contacts.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "between": {
+                  "description": "One side: chain ids, a selection, or a list of residue labels",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "and": {
+                  "description": "The other side, written the same way",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "max_distance": {
+                  "type": "number",
+                  "description": "Closest heavy-atom approach must be no more than this, in angstroms"
+                },
+                "min_distance": {
+                  "type": "number",
+                  "description": "... and no less than this"
+                },
+                "min_contacts": {
+                  "type": "integer",
+                  "description": "Heavy-atom pairs within `cutoff` must be at least this many"
+                },
+                "cutoff": {
+                  "type": "number",
+                  "description": "What counts as a contact, in angstroms (default 4.5)"
+                }
+              },
+              "required": [
+                "between",
+                "and"
+              ]
+            }
           },
           "keep": {
             "type": "integer",

@@ -174,10 +174,16 @@ def geometry(text: str, *, name: str = "structure.pdb", chains=None, site=None,
 
 
 def fit(text: str, *, move, name: str = "structure.pdb", radius=None, turn=None,
-        rise=None, axis=None, keep: int = 5) -> dict:
-    """Sweep where a part can sit about the axis, and score every arrangement."""
+        rise=None, axis=None, keep: int = 5, require=None) -> dict:
+    """Sweep where a part can sit about the axis, and score every arrangement.
+
+    `require` is the caller's own criteria -- a distance that has to hold, a
+    contact that has to be made -- applied to every arrangement in the sweep
+    rather than to the shortlist the ranking happens to return.
+    """
     return call("fit", structure={"text": text, "name": name}, move=move,
-                radius=radius, turn=turn, rise=rise, axis=axis, keep=keep)
+                radius=radius, turn=turn, rise=rise, axis=axis, keep=keep,
+                require=require)
 
 
 def modes(text: str, *, name: str = "structure.pdb", chains=None, count: int = 6,
@@ -206,6 +212,22 @@ def metal_site(text: str, *, ion: str, across=None, cutoff=None,
     if cutoff not in (None, ""):
         request["cutoff"] = cutoff
     return call("metal_site", structure={"text": text, "name": name}, **request)
+
+
+def place_ion(text: str, *, ion: str, at=None, position=None,
+              name: str = "structure.pdb") -> dict:
+    """Write one ion into a structure, at a centroid or at coordinates.
+
+    `at` is a selection whose centroid the ion goes to and `position` is an
+    explicit [x, y, z]; the core refuses both at once and refuses a placement
+    that clashes, naming the atoms it is too close to.
+    """
+    request: dict = {"ion": ion}
+    if at not in (None, ""):
+        request["at"] = at
+    if position not in (None, ""):
+        request["position"] = position
+    return call("place_ion", structure={"text": text, "name": name}, **request)
 
 
 def switch_evidence(states: list, predictions: list, *, decoys=None,

@@ -46,7 +46,7 @@ ESMFold rows ran on the classic image from 22 October, on both cards. `build-25`
 | fold check | ESMFold | **runs.** 24 Nov: 0.45 Å / pLDDT 92 and 0.79 Å / pLDDT 95 on two designs |
 | fold check | Boltz-1 | **runs.** One job, 29 Nov, over a two-state design: 53 Å from the backbone, pLDDT 71, so the design failed the check |
 | predict a complex | Boltz-1 | **runs.** Four jobs, 29 Nov: two 140-residue designs, each with and without calcium, two samples a job, 89 s a job. No protein–protein interface has been predicted on it yet |
-| score a site | PLACER | **failed once; fixed, not deployed.** One job, 29 Nov: `KeyError: 'N'`, because the image lacked three libraries openbabel needs. The cause is reproduced and fixed, with a second fault that rejected most PDB entries with a ligand. Both protocols run on an Apple M4 over ten inputs; CUDA needs the image rebuilt. See [placer.md](placer.md) |
+| score a site | PLACER | **runs; `pocket` only.** One job succeeded 30 Nov on a T4 (worker `eab185ebf93e`): site B-36, 30 samples, 3 kept, best prmsd 0.52 Å, 13 minutes from submit on a new split-boot machine. `pocket` excludes ligands, so it says nothing about a bound ion. `ligand` has not run on CUDA since the 29 Nov job failed with `KeyError: 'N'` (three libraries openbabel needs, plus a second fault that rejected most PDB entries with a ligand; both reproduced and fixed). Both protocols run on an Apple M4 over ten inputs. See [placer.md](placer.md) |
 
 ## Putting parts together
 
@@ -57,9 +57,35 @@ ESMFold rows ran on the classic image from 22 October, on both cards. `build-25`
 Two things nothing here computes: an affinity, and whether a design works in a
 tube.
 
+### Criteria inside the sweep, 30 November
+
+`find_placement` ranked arrangements by packing and returned a shortlist, which
+put the caller's own criterion outside the search: the only way to ask "and the
+two donors that share the calcium must end up within 5 Å" was to read the five
+rows the ranking returned, measure each with `measure_interface`, and sweep
+again. It now takes `require` — conditions tested on every arrangement before
+the ranking.
+
+| | state |
+|---|---|
+| `require` on `find_placement`: `max_distance`, `min_distance`, `min_contacts` between two named sides | in the tree, 17 checks in `tools/check_agent.mjs`. Reaches the browser agent with `tools/push-adumbra.sh`; the Lambda does not run this code and needs no deploy |
+
+Measured on the C4 rotor fixture (`data/agents/345cad555c8642f3`), one subunit
+placed against the other three, a whole turn at 30°: **192 arrangements, 83
+clash-free, 60 of those** also keeping A10 at least 25 Å from C10. The
+best-packing clear arrangement, score −4.88, does **not** meet that; the best
+that does scores −1.85. Those two numbers are the whole point — before this, the
+first one was the answer and nothing in the reply said the criterion had been
+missed.
+
+Cost: 192 arrangements with two named residues a side is 180 ms, the same as the
+sweep without them. A named site against a whole chain over 3231 arrangements is
+1.6 s. Two whole chains over the same sweep is 2.2 billion atom pairs and is
+refused, with the spelling that is not.
+
 ## The agent
 
-48 tools, the same set for the server agent and the browser one. Twelve campaigns
+49 tools, the same set for the server agent and the browser one. Twelve campaigns
 from October are written up in [`report/`](../report/README.md), and their
 finding still stands: of 68 structures they produced, **one** was a complete
 design. A later one, on 29 November, designed a calcium hinge whose second state
@@ -72,6 +98,7 @@ was a rotation the agent had typed in; that is why `switch_evidence` exists.
 | Per-state `weight` on `fold_design`, negatives meaningful | in the tree, measured against a real model |
 | `fold_design` refuses a rigid-body-only state pair unless a weight is negative | in the tree |
 | `metal_site` — donors, coordination number, bond-valence sum, `across_split` | in the tree |
+| `place_ion` — one HETATM at a centroid or at coordinates, clash refused | in the tree, 52 checks in `tools/check_agent.mjs` and 12 in `tools/check_agent.py`. Reaches the browser agent with `tools/push-adumbra.sh`; the Lambda does not run this code and needs no deploy |
 | States translated apart in the joined file, `keep_states_superposed` to undo | in the tree; **needs `cdk deploy`** to reach the hosted API, since it is `design.py` and so runs in the Lambda |
 | `preference` on every multi-state design — realized preference against a shuffled control | in the tree; **needs an image rebuild**, since it is `colab_worker.py` |
 | `group_distance` / `group_rotation` guiding potentials | implemented and gradient-tested; **needs an image rebuild** |
@@ -82,6 +109,34 @@ was a rotation the agent had typed in; that is why `switch_evidence` exists.
 the CDK diff is asset-hash churn only, no resource or permission changes — but
 the deploy was not run, so the live site is still on the previous Lambda and the
 `build-25` image.
+
+#### An ion can be put into a design, 30 November
+
+Nothing here could put an ion in a file, which is why the record holds a
+measurement of E-cadherin's calcium and none of a design's: `metal_site`
+refuses a file with no ion in it, PLACER's `ligand` protocol cannot dock a new
+molecule, and a backbone from any engine but RFdiffusionAA or RFdiffusion3 comes
+back without the metal it was meant to hold. `place_ion` writes one.
+
+Measured against a crystal, on the fixture the `metal_site` checks already use
+(`tools/fixtures/calmodulin-1cll.pdb`, PDB 1CLL, four EF-hand calciums). The
+four calciums, the ethanol and the waters were stripped, leaving the apo
+protein, and a calcium was placed back at the centroid of the six oxygens that
+coordinate the first site — A20 OD1, A22 OD1, A24 OD1, A26 O, A31 OE1 and OE2:
+
+| | |
+|---|---|
+| placed at | 0.38 Å from where 1CLL puts that calcium |
+| `metal_site` on the result | coordination number 6, bond-valence sum **2.20**, inside CheckMyMetal's acceptable band (1.7–2.3) |
+| `across: resi 1-25` | 3 donors either side, `spans: true` — the hinge question, asked of a design rather than of a crystal |
+| the same five residues taken WHOLE | 1.69 Å from A20 OD1 against a floor of 1.71, refused |
+
+The round trip, not the record, is what says the tool works, so all three
+readers run on the file it writes: `metal_site` as above, the PLACER `ligand`
+spec through `validate_spec` with the one HETATM in its subject, and an
+RFdiffusion3 `enzyme` spec naming `CA`, which resolves to A301 and comes back
+with the ion as `Z1` in the document the model would read. None of this has run
+on a GPU: the design that would use it has not been submitted.
 
 #### What the weight actually does
 
@@ -149,7 +204,7 @@ hinge; `keep_states_superposed` reproduces it.
 | core image | 4.35 GB compressed; RFdiffusion3, ProteinMPNN, Boltz-1 |
 | classic image | `build-25`, 22.1 GB compressed; all five engines, ESMFold, PLACER |
 | power-on to ready | **173 s**, measured once, split. About 9 minutes classic |
-| classic image fetched on demand | seen once, 29 Nov: the PLACER job above, on a machine booted split |
+| classic image fetched on demand | seen on a machine booted split: the PLACER jobs of 29 and 30 Nov. On 30 Nov the pull took about 7 minutes (still pulling 396 s into the job, past it by 455 s) |
 | weights published | RFdiffusion, ProteinMPNN, ESMFold, ESM3, Proteina (`binder`), RFdiffusionAA, RFdiffusion3, Boltz-1: 32.8 GB |
 | cards | `g4dn.xlarge` (T4), `g6.xlarge` (L4); both have run jobs. The core image has only run on the T4 |
 | cardless fleet | configured (`c7i.2xlarge`, `c7i.4xlarge`); CloudTrail shows none ever started |

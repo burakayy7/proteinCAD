@@ -243,6 +243,96 @@ section('the budget bounds attempts, not successes');
         campaign.state.status === 'blocked', campaign.state.error.slice(0, 48));
 }
 
+section('a working campaign does not end on its first paragraph');
+{
+  const note = (n) => ({ calls: [{ call_id: `n${n}`, name: 'record_note',
+                                   arguments: '{"text":"working"}' }] });
+  const seven = Array.from({ length: 7 }, (_, n) => note(n));
+
+  // The shape of the 30 Nov stop: real work, then a report that asks leave.
+  const campaign = await freshCampaign('work a hard problem');
+  const model = fakeModel([
+    ...seven,
+    { text: 'The route is blocked. May I use the other protocol instead?' },
+    { text: 'Still blocked. If you agree I will go on. May I?' },
+    { text: 'Understood. Should I proceed?' },
+    { text: '(the script ran out)' },
+  ]);
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).run();
+  const nudges = (await campaign.events(0, 1000)).filter((e) => e.type === 'nudge');
+  check('asking leave after real work is pushed back, twice and no more',
+        nudges.length === 2 && campaign.state.status === 'idle',
+        `${nudges.length} nudges, ${campaign.state.status}`);
+  check('the first is the stop check and the second says the gate is the veto',
+        nudges[0].prompt === loop.STOP_CHECK && nudges[1].prompt === loop.ASKED_AGAIN);
+  check('each is in the record, where the panel can draw it',
+        nudges.every((e) => /^stop check/.test(e.text)), nudges[0] && nudges[0].text);
+  check('and the panel does draw it', /case 'nudge'/.test(
+    readFileSync(join(root, 'web/src/ui/agent.js'), 'utf8')));
+  check('the turn after a push thinks at full depth, and the others do not',
+        JSON.stringify(model.asked.map((r) => r.effort))
+          === JSON.stringify([...Array(8).fill(''), 'high', 'high']),
+        JSON.stringify(model.asked.map((r) => r.effort)));
+  const replay = await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS)
+    .transcript();
+  check('a replay of the record carries the nudges',
+        replay.filter((i) => i.role === 'user'
+          && JSON.stringify(i.content).includes('not the person')).length === 2);
+
+  // A short exchange is a conversation, not a campaign.
+  const chat = await freshCampaign('what is in the library?');
+  await new loop.Agent(chat, contextFor(chat),
+    fakeModel([note(90), note(91), { text: 'That is the answer. Want me to look further?' }]),
+    INSTRUCTIONS).run();
+  check('two calls and a question is left alone',
+        !(await chat.events(0, 1000)).some((e) => e.type === 'nudge'));
+
+  // Done is allowed to be done: one check, a one-line answer, finished.
+  const done = await freshCampaign('finish the thing');
+  await new loop.Agent(done, contextFor(done), fakeModel([
+    ...Array.from({ length: 6 }, (_, n) => note(100 + n)),
+    { text: 'Every gate passed; the files are saved.' }, { text: 'Stands.' },
+  ]), INSTRUCTIONS).run();
+  check('a finished campaign costs one extra turn and is then finished',
+        (await done.events(0, 1000)).filter((e) => e.type === 'nudge').length === 1
+          && done.state.spent.turns === 8 && done.state.status === 'idle',
+        `${done.state.spent.turns} turns`);
+
+  // A person speaking starts the count again.
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const agent = new BrowserAgent({ owner: 'nudge-1', hosted: true });
+  agent.wake = () => {};
+  campaign.state.exchange = { calls: 9, pushes: 2 };
+  await agent.message(campaign, 'go on');
+  check("a person's message starts the count again",
+        campaign.state.exchange.calls === 0 && campaign.state.exchange.pushes === 0);
+
+  check('the default reasoning effort is high, and a floor only ever raises',
+        llm.DEFAULT_EFFORT === 'high' && llm.atLeast('low', 'high') === 'high'
+          && llm.atLeast('high', 'low') === 'high' && llm.atLeast('none', '') === 'none');
+}
+
+
+section('the stop check says the same thing in both backends');
+{
+  // Two copies of a prompt are two agents. The long reasoning lives once, in
+  // the shared instructions; what is repeated here is the short note that
+  // points at it, and it is compared with the Python one by running Python.
+  const { execFileSync } = await import('node:child_process');
+  const py = JSON.parse(execFileSync('python3', ['-c',
+    'import json,sys; sys.path.insert(0,"."); from proteincad import agent as a; '
+    + 'print(json.dumps([a.STOP_CHECK, a.ASKED_AGAIN, a.STOP_CHECK_AFTER_CALLS, '
+    + 'a.MAX_PUSHES, a.ASKS_LEAVE.pattern]))'], { cwd: root, encoding: 'utf8' }));
+  check('the stop check is the same words', py[0] === loop.STOP_CHECK);
+  check('and so is the second push', py[1] === loop.ASKED_AGAIN);
+  check('with the same thresholds',
+        py[2] === loop.STOP_CHECK_AFTER_CALLS && py[3] === loop.MAX_PUSHES);
+  check('and the same idea of asking leave', loop.ASKS_LEAVE.source === py[4],
+        `${loop.ASKS_LEAVE.source.slice(0, 40)} / ${py[4].slice(0, 40)}`);
+  check('what both point at is in the instructions they share',
+        /STOP CHECK/.test(INSTRUCTIONS) && /WORKING A PROBLEM, NOT A RECIPE/.test(INSTRUCTIONS));
+}
+
 section('the approval gate');
 {
   const campaign = await freshCampaign('design a real C4 rotor');
@@ -477,6 +567,131 @@ section('arrangement is searched rather than guessed');
   check('and so is a sweep too big to be worth running in one call',
         huge instanceof tools.ToolError && /more than the 4000/.test(huge.message),
         huge && huge.message.slice(0, 40));
+
+  // Criteria applied to the whole sweep, which is the difference between the
+  // agent searching a space and a person hand-checking its shortlist. Before
+  // `require` the only way to ask "and the two residues that share the calcium
+  // must end up within 6 angstroms" was to read the five rows `keep` returned,
+  // measure each one, and sweep again -- so the answer was whatever happened to
+  // rank into the first five.
+  const held = await tools.runTool(context, 'find_placement', {
+    file: 'ring.pdb', move: 'A', turn: { min: 0, max: 330, step: 30 }, keep: 6,
+    require: [{ between: ['A10'], and: ['C10'], min_distance: 25 }],
+  });
+  // Read defensively all through this: a path that dropped `require` comes
+  // back shaped like the old reply, with no `required` and no `measured`, and
+  // that has to read as a failed check rather than as a crash halfway through
+  // the suite.
+  const far = (row) => (((row || {}).measured || {})['A10 to C10'] || {}).distance;
+  check('a requirement is measured on every arrangement, not on the shortlist',
+        (held.required || [{}])[0].met > 6
+        && (held.required || [{}])[0].met < held.swept.arrangements,
+        `met by ${(held.required || [{}])[0].met} of ${held.swept.arrangements}`);
+  check('and only arrangements that meet it are ranked',
+        held.top.length > 1 && held.top.every((row) => row.meets && far(row) >= 25),
+        held.top.map(far).join(', '));
+  check('each row carries what was measured on it, so the filter can be read back',
+        typeof far(held.top[0]) === 'number'
+        && typeof (held.top[0].measured || {})['A10 to C10'].contacts === 'number',
+        JSON.stringify(held.top[0].measured));
+  // The whole point: the arrangement that wins is not the arrangement that
+  // would have won, and the one that would have fails the requirement.
+  const won = held.best_clear || {};
+  const anyway = held.best_ignoring_requirements || {};
+  check('the winner is the best that meets it, not the best packing',
+        won.clashes === 0 && won.meets === true && anyway.meets === false
+        && anyway.score < won.score,
+        `${won.score} meeting it against ${anyway.score} ignoring it`);
+  check('and it is still the arrangement that got written',
+        held.fit.clashes === held.chose.clashes && held.chose.meets === true,
+        `place says ${held.fit.clashes}, the sweep said ${held.chose.clashes}`);
+
+  // A whole chain on one side, counted as contacts rather than as a distance.
+  const touching = await tools.runTool(context, 'find_placement', {
+    file: 'ring.pdb', move: 'A', turn: { min: 0, max: 330, step: 30 },
+    require: [{ between: ['A45', 'A48'], and: 'B', min_contacts: 4 }],
+  });
+  const met = (touching.required || [{}])[0];
+  const pairs = (row) => (((row || {}).measured || {})['A45+A48 to chain B'] || {}).contacts;
+  check('contacts between named groups are a requirement too',
+        met.met > 0 && touching.top.every((row) => pairs(row) >= 4),
+        String(met.verdict).slice(0, 48));
+  check('and each side says how it was read',
+        (met.read_as || {}).between === 'selection' && (met.read_as || {}).and === 'chains',
+        JSON.stringify(met.read_as));
+
+  // Nothing passes. The reply has to say which requirement excluded everything
+  // and how far off the sweep got, because "0 of 192" on its own is another
+  // round of guessing -- which is the thing this exists to stop.
+  const impossible = await tools.runTool(context, 'find_placement', {
+    file: 'ring.pdb', move: 'A', turn: { min: 0, max: 330, step: 30 },
+    require: [{ between: ['A45'], and: ['B45'], max_distance: 1 }],
+  });
+  const nothing = (impossible.required || [{}])[0];
+  check('a requirement nothing meets claims no winner',
+        impossible.best_clear === null && impossible.meets_requirements === 0
+        && /NONE of these/.test(impossible.top_is), impossible.top_is);
+  check('and says which requirement it was, and how close the sweep came',
+        /^NOT MET/.test(String(nothing.verdict))
+        && (nothing.across_the_sweep || {}).closest > 1
+        && /never comes within 1 Å/.test(impossible.verdict),
+        impossible.verdict.slice(0, 72));
+  check('and does not tell you to sweep the same space again',
+        /same sweep will give the same answer/.test(String(nothing.verdict)),
+        String(nothing.verdict).slice(-60));
+
+  // Both sides on the part that stays put: constant across the sweep, so it
+  // filters nothing. Said plainly rather than quietly passing everything.
+  const constant = await tools.runTool(context, 'find_placement', {
+    file: 'ring.pdb', move: 'A', turn: { min: 0, max: 330, step: 30 },
+    require: [{ between: ['B45'], and: ['C45'], max_distance: 60 }],
+  });
+  const fixed = (constant.required || [{}])[0];
+  check('a requirement both of whose sides hold still says so',
+        fixed.carried_by_the_arrangement === 'neither side'
+        && /cannot tell arrangements apart/.test(String(fixed.verdict)),
+        String(fixed.verdict).slice(0, 60));
+
+  for (const [why, bad, expected] of [
+    ['a side half on the part that moves is refused',
+     { between: 'resi 45', and: ['B12'], max_distance: 6 },
+     /on the part that moves and 3 on the part that stays/],
+    ['a residue label written as a string gets the spelling that works',
+     { between: 'A45', and: ['B45'], max_distance: 6 }, /pass \["A45"\]/],
+    ['a requirement with no condition is refused',
+     { between: ['A45'], and: ['B45'] }, /does not say what has to be true/],
+    ['bounds nothing can satisfy are refused before the sweep runs',
+     { between: ['A45'], and: ['B45'], min_distance: 9, max_distance: 4 },
+     /which nothing can be/],
+    ['and so is a side measured against itself',
+     { between: ['A45'], and: ['A45'], max_distance: 6 }, /on both sides/],
+  ]) {
+    let refused = null;
+    try {
+      await tools.runTool(context, 'find_placement', {
+        file: 'ring.pdb', move: 'A', turn: { min: 0, max: 330, step: 30 }, require: [bad],
+      });
+    } catch (error) { refused = error; }
+    check(why, refused instanceof tools.ToolError && expected.test(refused.message),
+          refused ? refused.message.slice(0, 64) : 'accepted');
+  }
+
+  // Measuring two whole chains on every arrangement of a fine sweep is
+  // hundreds of millions of atom pairs. Refused with the spelling that is not,
+  // rather than run for a minute.
+  let costly = null;
+  try {
+    await tools.runTool(context, 'find_placement', {
+      file: 'ring.pdb', move: 'A',
+      radius: { min: 28, max: 44, step: 2 }, turn: { min: 0, max: 358, step: 1 },
+      require: [{ between: 'A', and: 'B, C, D', min_contacts: 40 }],
+    });
+  } catch (error) { costly = error; }
+  check('two whole chains over a fine sweep is refused, with what to write instead',
+        costly instanceof tools.ToolError
+        && /million atom pairs/.test(costly.message)
+        && /Name a site rather than a whole chain/.test(costly.message),
+        costly && costly.message.slice(0, 56));
 }
 
 section('the modes say where it bends, and whether it is a joint');
@@ -2263,6 +2478,341 @@ section('an ion site is measured, and the side its donors come from is the verdi
   const guide = readFileSync(join(root, 'web/agent-instructions.md'), 'utf8');
   check('the brief points at metal_site where it quotes CheckMyMetal',
         /metal_site/.test(guide) && /CheckMyMetal/.test(guide));
+}
+
+/* the step that had no tool: putting the ion into the file the readers read */
+section('an ion is placed, and the readers read the file it writes');
+{
+  const { IONS } = await import('../web/src/core/structure.js');
+  const { elementIndex } = await import('../web/src/core/elements.js');
+  const campaign = await freshCampaign();
+  const api = fakeApi();
+  const context = contextFor(campaign, api);
+  const full = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  // Calmodulin with its four calciums, its ethanol and its waters taken out.
+  // That is the shape a design comes back in -- a backbone from a model that
+  // cannot see ligands -- and it is the file nothing here could put a metal
+  // into. The crystal's own answer for the first EF hand is kept to check the
+  // placement against.
+  const apo = full.split('\n').filter((line) => !line.startsWith('HETATM')).join('\n');
+  const CRYSTAL = [1.708, 47.776, 24.197];
+  const DONORS = '(resi 20,22,24 and name OD1) or (resi 26 and name O) '
+    + 'or (resi 31 and name OE1,OE2)';
+  await campaign.writeFile('apo.pdb', apo);
+
+  // Every call below goes through this. A refusal comes back as a value rather
+  // than as a throw, so a host that drops an argument -- which is what this
+  // file is for -- reads as failed checks and not as a stack trace halfway
+  // through the suite.
+  const tried = async (tool, args) => {
+    try { return await tools.runTool(context, tool, args); }
+    catch (error) {
+      if (!(error instanceof tools.ToolError)) throw error;
+      return { refused: error.message };
+    }
+  };
+  const put = (args) => tried('place_ion', { file: 'apo.pdb', ...args });
+  const refusalOf = async (args) => (await put(args)).refused || '';
+  const away = (point) => {
+    const got = Array.isArray(point) ? point : [99, 99, 99];
+    return Math.hypot(got[0] - CRYSTAL[0], got[1] - CRYSTAL[1], got[2] - CRYSTAL[2]);
+  };
+
+  const placed = await put({ ion: 'CA', at: DONORS, name: 'holo.pdb' });
+  const ion = placed.ion || {};
+  const where = placed.where || {};
+  const donors = placed.donors_within || {};
+  check('the centroid of the coordinating atoms lands where the crystal puts the calcium',
+        away(placed.position) < 0.5,
+        placed.refused || `${away(placed.position).toFixed(2)} A from 1CLL's`);
+  check('and the reply says how many atoms it averaged, since that is the whole question',
+        where.atoms_averaged === 6 && /atom level/.test(where.read_as || ''),
+        String(where.atoms_averaged));
+  check('it is labelled the way every later call has to name it',
+        ion.label === 'A-CA-301' && ion.element === 'CA' && ion.formal_charge === 2,
+        JSON.stringify(ion));
+  check('and it joined the chain the site is in rather than a chain of its own',
+        ion.chain === 'A' && /the chain `at` named/.test(ion.chain_from || ''),
+        String(ion.chain_from));
+  check('the donors are counted at the distance metal_site uses, and no further',
+        donors.cutoff === 3.0 && donors.count === 6, JSON.stringify(donors.residues));
+  check('the verdict refuses to call a donor count a good site',
+        /shell to measure, not a shell that is right/.test(placed.verdict || '')
+        && /metal_site/.test(placed.verdict || ''), (placed.verdict || '').slice(-80));
+
+  // The record itself, column by column. An element column written wrong is
+  // the one mistake here that nothing downstream can see: `CA` is calcium in a
+  // HETATM and an alpha carbon in an ATOM, and the column is what says which.
+  const written = (await campaign.readFile('holo.pdb')) || '';
+  const record = written.split('\n').find((line) => line.startsWith('HETATM')) || '';
+  check('it wrote a HETATM record, not an ATOM record', record.length >= 78,
+        record.slice(0, 30));
+  check('with the element in columns 77-78 and the formal charge in 79-80',
+        record.slice(76, 78) === 'CA' && record.slice(78, 80) === '2+',
+        JSON.stringify(record.slice(76, 80)));
+  check('and the atom name starting in column 13, as a two-letter element must',
+        record.slice(12, 16) === 'CA  ' && record.slice(17, 20) === ' CA',
+        JSON.stringify(record.slice(12, 20)));
+  check('the chain and number are in their own columns',
+        record.slice(20, 22) === ' A' && record.slice(22, 26) === ' 301',
+        JSON.stringify(record.slice(20, 26)));
+  check('the coordinates it reports are the coordinates it wrote',
+        record.length >= 54 && [30, 38, 46].every((at, i) =>
+          Math.abs(parseFloat(record.slice(at, at + 8))
+                   - Number((placed.position || [])[i])) < 0.001),
+        record.slice(30, 54));
+
+  // Read back. The reader starts a new chain at every change of chain id in
+  // file order, so an ion appended at the end of the file would be a second
+  // chain -- and here, a second chain also called A.
+  const read = (text, as = 'read.pdb') => (text
+    ? core.ACTIONS.summary({ structure: { text, name: as } })
+    : { chain_count: 0, chains: [], ligands: {}, atoms: 0 });
+  const back = read(written);
+  check('reading the file back gives one chain, not two called A',
+        back.chain_count === 1, `${back.chain_count} chains`);
+  check('and the new residue is classified as an ion',
+        ((back.chains[0] || {}).kinds || {}).ion === 1 && back.ligands.CA === 1,
+        JSON.stringify((back.chains[0] || {}).kinds));
+  check('the polymer is untouched: same atoms, same sequence',
+        back.atoms === read(apo).atoms + 1
+        && String((back.chains[0] || {}).sequence)
+          .startsWith('LTEEQIAEFKEAFSLFDKDGDGTITTKELGTVMRSL'),
+        String(back.atoms));
+
+  // Two chains, which the one-chain fixture above cannot test. The record has
+  // to go in after chain A's own atoms: appended at the end of the file
+  // instead, the reader -- which starts a new chain at every change of chain
+  // id in file order -- would hand back THREE chains, A, B and a second A.
+  const pair = (() => {
+    const lines = ['HEADER    TWO CHAINS'];
+    let serial = 0;
+    for (const [chain, offset] of [['A', 0], ['B', 30]]) {
+      for (let residue = 1; residue <= 6; residue += 1) {
+        for (const [atom, element] of [['N', 'N'], ['CA', 'C'], ['C', 'C'], ['O', 'O']]) {
+          serial += 1;
+          lines.push('ATOM  ' + String(serial).padStart(5) + ' ' + atom.padEnd(4)
+            + ` GLY ${chain}` + String(residue).padStart(4) + '    '
+            + (residue * 3.8).toFixed(3).padStart(8)
+            + (offset + (atom === 'O' ? 1.2 : 0)).toFixed(3).padStart(8)
+            + '   0.000  1.00  0.00          ' + element.padStart(2));
+        }
+      }
+      lines.push('TER   ' + String(serial + 1).padStart(5));
+    }
+    return lines.concat('END').join('\n');
+  })();
+  await campaign.writeFile('pair.pdb', pair);
+  const between = await tried('place_ion', { file: 'pair.pdb', ion: 'CA',
+                                             position: [11.4, -4, 0], name: 'pair-ca.pdb' });
+  const pairBack = read((await campaign.readFile('pair-ca.pdb')) || '');
+  check('in a two-chain file the ion joins a chain instead of making a third',
+        pairBack.chain_count === 2
+        && pairBack.chains.map((chain) => chain.chain).join('') === 'AB',
+        between.refused || `${pairBack.chain_count} chains: `
+          + pairBack.chains.map((chain) => chain.chain).join(''));
+  check('and it is in the chain it was put next to, numbered past both of them',
+        (between.ion || {}).label === 'A-CA-301'
+        && ((pairBack.chains[0] || {}).kinds || {}).ion === 1,
+        JSON.stringify((between.ion || {}).label));
+
+  // An mmCIF source, which is the common case and not an edge one: the RCSB
+  // hands back .cif, so the hinge template this campaign works from arrives
+  // that way. There is no HETATM record to splice into one, so the structure
+  // is written out as PDB with the ion in it, and the reply has to say so
+  // rather than quietly changing the format of somebody's file.
+  const asCif = (() => {
+    const tags = ['group_PDB', 'id', 'type_symbol', 'label_atom_id', 'label_comp_id',
+                  'label_asym_id', 'label_seq_id', 'Cartn_x', 'Cartn_y', 'Cartn_z'];
+    const rows = apo.split('\n').filter((line) => line.startsWith('ATOM  '))
+      .map((line, at) => ['ATOM', at + 1, line.slice(76, 78).trim() || 'C',
+                          line.slice(12, 16).trim(), line.slice(17, 20).trim(),
+                          line.slice(21, 22).trim() || 'A',
+                          parseInt(line.slice(22, 26), 10),
+                          line.slice(30, 38).trim(), line.slice(38, 46).trim(),
+                          line.slice(46, 54).trim()].join(' '));
+    return ['data_APO', 'loop_'].concat(tags.map((tag) => `_atom_site.${tag}`), rows, '#')
+      .join('\n');
+  })();
+  await campaign.writeFile('apo.cif', asCif);
+  const fromCif = await tried('place_ion', { file: 'apo.cif', ion: 'CA',
+                                             position: CRYSTAL, name: 'from-cif.pdb' });
+  const cifOut = (await campaign.readFile('from-cif.pdb')) || '';
+  check('an mmCIF source works, and the reply says the file was rewritten as PDB',
+        fromCif.rewritten_as_pdb === true && /CIF/.test(fromCif.rewritten_why || ''),
+        fromCif.refused || String(fromCif.rewritten_as_pdb));
+  // Atom for atom against the mmCIF it came from, not against the PDB: this
+  // test's own conversion carries no alternate locations, which the PDB reader
+  // drops and the CIF reader keeps, so the two sources differ by three atoms
+  // before place_ion is involved at all.
+  check('and what it wrote is a PDB holding the same atoms plus the ion',
+        read(cifOut).atoms === read(asCif, 'read.cif').atoms + 1
+        && cifOut.includes('CA A 301')
+        && read(cifOut).chain_count === 1,
+        `${read(cifOut).atoms} atoms in ${read(cifOut).chain_count} chain`);
+  const cifShell = await tried('metal_site', { file: 'from-cif.pdb', ion: 'CA' });
+  // The same point, from the PDB copy of the same structure: the two files
+  // have to give one answer, or the format decided the measurement.
+  await put({ ion: 'CA', position: CRYSTAL, name: 'same-point.pdb' });
+  const pdbShell = await tried('metal_site', { file: 'same-point.pdb', ion: 'CA' });
+  check('and metal_site reads the same site on it as on the PDB-sourced file',
+        cifShell.coordination_number === pdbShell.coordination_number
+        && cifShell.bond_valence_sum === pdbShell.bond_valence_sum
+        && cifShell.coordination_number === 6,
+        cifShell.refused || `CN ${cifShell.coordination_number}, `
+          + `BVS ${cifShell.bond_valence_sum} against ${pdbShell.bond_valence_sum}`);
+
+  // Reader one: metal_site, on the file place_ion wrote.
+  const shell = await tried('metal_site', { file: 'holo.pdb', ion: 'CA' });
+  check('metal_site reads the ion this put there',
+        (shell.ion || {}).label === 'A-CA-301' && shell.coordination_number === 6,
+        shell.refused || `CN ${shell.coordination_number}`);
+  check('and the shell it finds is inside CheckMyMetal’s band for calcium',
+        shell.bond_valence_sum === 2.2
+        && (shell.bond_valence_band || {}).verdict === 'acceptable',
+        `BVS ${shell.bond_valence_sum}`);
+  // And now the question the campaign exists to ask can be asked of a design
+  // rather than of a crystal: do the donors come from both sides of a line?
+  const across = await tried('metal_site',
+                             { file: 'holo.pdb', ion: 'CA', across: 'resi 1-25' });
+  const split = across.across_split || {};
+  check('and `across` works on it, which is the measurement the hinge needs',
+        split.spans === true && split['resi 1-25'] === 3, JSON.stringify(split));
+
+  // Reader two: PLACER's ligand protocol, which re-places a ligand that is
+  // already in the file and cannot dock a new one. The spec is built and
+  // refused on the server, so what is checked here is that the file and the
+  // ligand name reached it; tools/check_agent.py validates the spec itself.
+  context.approved.add(tools.approvalKey('score_site', { file: 'holo.pdb', ligand: 'CA' }));
+  const scored = await tried('score_site', { file: 'holo.pdb', ligand: 'CA' });
+  const sentToPlacer = (api.sent[api.sent.length - 1] || ['', {}])[1] || {};
+  check('score_site runs on it with the ligand protocol',
+        scored.protocol === 'ligand'
+        && ((sentToPlacer.site || {}).predictLigand || [])[0] === 'CA',
+        scored.refused || JSON.stringify(sentToPlacer.site));
+  check('and the ion travels with the structure it was put in',
+        String(sentToPlacer.pdb).includes('HETATM')
+        && String(sentToPlacer.pdb).includes('CA A 301'),
+        String(String(sentToPlacer.pdb).includes('HETATM')));
+
+  // Reader three: an RFdiffusion3 redesign around the ion. `enzyme` with the
+  // ion as the ligand is what the campaign brief says this is, and the ligand
+  // has to resolve to the copy that was just placed.
+  const redesign = await tried('build_spec', {
+    engine: 'rfdiffusion3', mode: 'enzyme', file: 'holo.pdb', ligand: 'CA',
+    site: 'resi 20,22,24,26,31', length_min: 148, length_max: 148,
+  });
+  const validated = (api.sent[api.sent.length - 1] || ['', {}])[1] || {};
+  const ligands = (validated.target || {}).ligands || [];
+  check('an RFdiffusion3 spec naming that ligand is accepted',
+        ligands.length === 1 && ligands[0].seq === 301 && ligands[0].name === 'CA',
+        redesign.refused || JSON.stringify(ligands));
+  check('and the spec names it as the one copy in the file, with none dropped',
+        ((redesign.spec || {}).chose || []).join(',') === 'CA A301'
+        && ((redesign.spec || {}).dropped || []).length === 0,
+        JSON.stringify([(redesign.spec || {}).chose, (redesign.spec || {}).dropped]));
+
+  // `position`, for a point measured somewhere else.
+  const typed = await put({ ion: 'CA', position: CRYSTAL, name: 'typed.pdb' });
+  check('coordinates given directly are used exactly',
+        away(typed.position) === 0 && (typed.where || {}).how === 'position',
+        typed.refused || JSON.stringify(typed.position));
+  check('and the chain is the one the nearest atom is in',
+        (typed.ion || {}).chain === 'A' && /nearest atom/.test((typed.ion || {}).chain_from),
+        String((typed.ion || {}).chain_from));
+
+  // What it refuses. Each of these is a file that would read as a site.
+  const wholeResidues = await refusalOf({ ion: 'CA', at: ['A20', 'A22', 'A24', 'A26', 'A31'] });
+  check('the centroid of whole residues is refused, naming the atom it is inside',
+        /too close to 1 atom/.test(wholeResidues) && /A20 ASP OD1 at 1.69 A/.test(wholeResidues)
+        && /floor 1.71/.test(wholeResidues), wholeResidues.slice(0, 90));
+  check('and the refusal says what to do instead: name the coordinating atoms',
+        /over WHOLE residues, backbone included/.test(wholeResidues)
+        && /name OD1/.test(wholeResidues), wholeResidues.slice(-110));
+  check('nothing is written when it refuses',
+        (await campaign.readFile('apo-ca.pdb')) === null);
+  const oneCarboxylate = await refusalOf({ ion: 'CA', at: 'resi 20 and name OD1,OD2' });
+  check('the midpoint of one carboxylate is refused, with its own hint',
+        /A20 ASP CG at 0.54 A/.test(oneCarboxylate)
+        && /two oxygens of one carboxylate/.test(oneCarboxylate),
+        oneCarboxylate.slice(0, 80));
+  const buried = await refusalOf({ ion: 'ZN', at: ['A70'] });
+  check('an ion inside a residue is refused by the general floor, not the donor one',
+        /A70 THR CA at 0.69 A \(floor 2.5\)/.test(buried)
+        && /1.45 A for O/.test(buried), buried.slice(0, 80));
+  check('and the floors quoted are the ones that ion has, not calcium’s',
+        /Zn\(II\)/.test(buried) && !/Ca\(II\)/.test(buried));
+
+  for (const [what, args, pattern] of [
+    ['no ion at all', {}, /`ion` is which ion to place/],
+    ['an iron that does not say which', { ion: 'FE', at: ['A20'] },
+     /does not say which oxidation state/],
+    ['an ion that is a molecule', { ion: 'SO4', at: ['A20'] }, /sulfate, five atoms/],
+    ['a name with no element here', { ion: 'XX', at: ['A20'] }, /cannot place XX/],
+    ['both ways of saying where', { ion: 'CA', at: ['A20'], position: CRYSTAL },
+     /two answers to one question/],
+    ['neither way', { ion: 'CA' }, /say where the ion goes/],
+    ['a position that is not three numbers', { ion: 'CA', position: [1, 2] },
+     /three numbers in angstroms/],
+    ['a label written as a string', { ion: 'CA', at: 'A20' }, /is a LIST/],
+    ['a residue that is not there', { ion: 'CA', at: ['A999'] }, /no residue A999/],
+  ]) {
+    const said = await refusalOf(args);
+    check(`refused: ${what}`, pattern.test(said), said.slice(0, 70));
+  }
+
+  // Every ion the tool offers, through the round trip, against the reader's
+  // own tables. The list comes out of the refusal, so this cannot drift from
+  // the table it is testing.
+  const offered = (await refusalOf({ ion: 'XX', at: ['A20'] }))
+    .replace(/^[\s\S]*element \n?symbol for: /, '').replace(/\..*$/s, '')
+    .split(', ').map((one) => one.trim()).filter((one) => /^[A-Z0-9]{1,3}$/.test(one));
+  check('the list of placeable ions is in the refusal, and is not empty',
+        offered.length >= 20 && offered.includes('CA') && offered.includes('ZN'),
+        `${offered.length} ions`);
+  const roundTrip = [];
+  for (const one of offered) {
+    const far = await put({ ion: one, position: [200, 200, 200], name: `far-${one}.pdb` });
+    const text = (await campaign.readFile(`far-${one}.pdb`)) || '';
+    const line = text.split('\n').find((row) => row.startsWith('HETATM')) || '';
+    const kinds = read(text);
+    roundTrip.push({
+      one,
+      ion: IONS.has(one),
+      element: elementIndex(line.slice(76, 78).trim()) !== 0,
+      classified: kinds.ligands[one] === 1
+        && kinds.chains.some((chain) => (chain.kinds || {}).ion === 1),
+      charged: /^[0-9][+-]$/.test(line.slice(78, 80)),
+      said: (far.ion || {}).element === line.slice(76, 78).trim(),
+    });
+  }
+  const broken = (key) => roundTrip.filter((row) => !row[key]).map((row) => row.one);
+  check('every ion it places is one the reader classifies as an ion',
+        roundTrip.length === offered.length && broken('ion').length === 0,
+        broken('ion').join(', '));
+  check('every element symbol it writes is one this build knows',
+        broken('element').length === 0, broken('element').join(', '));
+  check('and every one of them reads back as an ion of that name',
+        broken('classified').length === 0, broken('classified').join(', '));
+  check('each carries a formal charge, and the reply agrees with the record',
+        broken('charged').length === 0 && broken('said').length === 0,
+        `${broken('charged').join(', ')} ${broken('said').join(', ')}`);
+
+  // The schema and the brief: a tool nobody is told about is not used.
+  const listed = Array.isArray(TABLE) ? TABLE : TABLE.tools;
+  const entry = listed.find((one) => one.name === 'place_ion') || { parameters: {} };
+  check('place_ion is exported to the browser agent', Boolean(entry.name));
+  check('its schema takes the four arguments and insists on two',
+        ['file', 'ion', 'at', 'position']
+          .every((key) => key in (entry.parameters.properties || {}))
+        && (entry.parameters.required || []).join(',') === 'file,ion',
+        JSON.stringify(Object.keys(entry.parameters.properties || {})));
+  check('and its description says to name the atoms rather than the residues',
+        /Name the coordinating ATOMS/.test(entry.description || '')
+        && /0\.38 A/.test(entry.description || ''), '');
+  check('the brief tells the agent the ion has to be in the file first',
+        /place_ion/.test(INSTRUCTIONS)
+        && /place_ion[\s\S]{0,900}metal_site/.test(INSTRUCTIONS));
 }
 
 /* the refusal that stops the documented failure: a second state that was typed */

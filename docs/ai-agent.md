@@ -1,220 +1,1361 @@
-# Putting an agent behind proteinCAD
+# The design agent
 
-Notes toward a version of this that designs proteins on its own: an agent that
-can look at what is on screen, decide what to build, write the job, run it, read
-the number that comes back and decide what to do next.
+Prompt it, and it researches, builds a job, runs it, measures what came back and
+hands you a PDB file. It drives the same API the panels drive — there is no
+privileged path to the GPU — and it keeps its working-out in a directory, so a
+campaign outlives the tab, the context window and this process.
 
-Nothing here is implemented. This is the shape of the problem and which parts of
-the existing code already solve bits of it, written down while it is fresh.
-
----
-
-## The short version
-
-The hard parts of an agent that drives a design tool are usually *actions* and
-*guard rails* — how does it say what it wants, and how do you stop it saying
-something impossible. This codebase already answers both, for reasons that had
-nothing to do with agents:
-
-- **`RFDIFFUSION_OPTIONS` in `proteincad/colab_worker.py`** is a typed, grouped,
-  documented catalogue of every setting the model accepts, served to the browser
-  over `/api/design/options` and checked against RFdiffusion's own `base.yaml`
-  in both directions by `tools/check_server.py`. That is a tool schema. An agent
-  handed it cannot invent a flag, and a flag RFdiffusion adds or removes shows up
-  as a failing test rather than as a run that dies a minute in.
-
-- **`validate_spec()` in `proteincad/design.py`** is imported by both the local
-  server (`api.py`) and the Lambda (`cloud_api.py`). An agent becomes a third
-  caller through the same door. It gets no privileged path and cannot express a
-  job a human could not.
-
-So what is left is mostly **state and memory**, which is where the work is.
-
-One more thing that falls out for free: the job spec is the contract between
-*deciding what to build* and *computing it* (the `Runner` interface in
-`design.py`). An agent is another producer of specs. It goes where the Design
-panel is, not where the model is — **the GPU path does not change at all.**
+**It runs in two places.** On the website it runs in the page, with a key you
+paste in; see [Two agents, one design](#two-agents-one-design). On your own
+machine it runs in the server and is switched off until it has a key; the
+checklist below is for that one. What each tool has and has not been run against
+is in [status.md](status.md).
 
 ---
 
-## Where the agent lives
+## Start here: switching it on
 
-The first real decision, and the one everything else depends on.
+Six steps, about five minutes, and only the first one costs anything.
 
-| | sees what the user sees | survives a closed tab | cost |
-| --- | --- | --- | --- |
-| in the browser, calling `App` | exactly | no | trivial to start, dead end |
-| server-side, its own headless scene | needs rebuilding | yes | needs the scene model server-side |
-| server-side, browser as a view | through sync | yes | a sync protocol to design |
+**1. Put credit on the OpenAI account.** A key on an account with no credit is
+not enough — the API bills separately from a ChatGPT subscription. Without
+credit every turn fails with `insufficient_quota`, which the panel reports in
+those words. [platform.openai.com/settings/organization/billing](https://platform.openai.com/settings/organization/billing)
 
-Overnight campaigns rule out the first. The catch is that the scene model is
-JavaScript — `web/src/core/` and `web/src/io/` — while `proteincad/structure.py`
-is a much thinner server-side parser meant for measuring, not editing.
+**2. Make an API key** at [platform.openai.com/api-keys](https://platform.openai.com/api-keys).
 
-Three ways out:
+**3. Save it to a file outside this repository, and lock it down.**
 
-1. **Run the JS core in node as a sidecar.** Those two directories never import
-   three.js and never import `api.js`; `node tools/check.mjs` already exercises
-   the parsers, DSSP, bond perception, the selection language and the spec
-   builder with no browser. This is the least new code and the least drift.
-2. Port what the agent needs into Python, and accept two implementations.
-3. Keep the agent reasoning over *derived facts* rather than a live scene, and
-   let the browser stay the only place a scene exists.
+```sh
+mkdir -p ~/.proteincad
+printf %s "sk-…" > ~/.proteincad/openai-key
+chmod 600 ~/.proteincad/openai-key
+```
 
-(1) is the recommendation. The headless half of this app already exists; it just
-has no front door.
+A file rather than an environment variable, for two reasons: every child process
+inherits the environment, and a key typed into a shell outlives the session in
+its history. `.gitignore` refuses `*openai-key*` and `*.key` as a backstop, but
+the right place is out of the tree entirely.
 
----
+**4. Start proteinCAD with it.**
 
-## What is missing
+```sh
+cd ~/Documents/gitclones/proteinCAD
+PROTEINCAD_OPENAI_KEY_FILE=~/.proteincad/openai-key python3 -m proteincad
+```
 
-### A scene that outlives a tab
+**5. Open the viewer — with `?local=1`.**
 
-`POST /api/session` currently accepts the viewer's description of the scene and
-throws it away — the docstring says as much. For an agent the scene has to
-become a persisted, versioned, addressable object: load this, move that, crop
-here, and afterwards be able to say what it did and why.
+```
+http://127.0.0.1:8080/?local=1
+```
 
-This is the single biggest gap. Everything else waits on it.
+This matters in *this* checkout. `web/config.json` exists here because the app
+is also deployed, and that file points the viewer at the deployed API on AWS,
+which has no agent routes. Without `?local=1` the page falls back to the agent
+that runs in the browser: it works, but it asks for a key of its own, keeps its
+campaigns in that browser, and uses the hosted GPU and quota rather than the
+server you just started.
 
-### A tool surface shaped like intentions
+**6. Agent tab → Test the connection.** That asks the provider which models this key
+can actually use and whether the configured one is among them. Worth doing once,
+because the alternative is finding out three tool calls into a campaign, where a
+wrong model name reads as the agent being broken.
 
-The REST API assumes a browser holding the scene in memory. Agent tools want to
-be coarse and intention-shaped — *crop around these residues at this radius*,
-*what touches this patch*, *what length does this volume imply* — not a hundred
-fine-grained getters. Few, large, well-described tools beat many small ones, and
-each should answer with numbers rather than prose.
+Then type a goal and press Start.
 
-The selection language is already most of this. `byres (within 4.5 of resn HEM)`
-is a text interface to 3D state, which is exactly what an agent wants.
+### Giving it a GPU
 
-### Episodic memory, as a first-class object
+Steps 1–6 get you an agent that can research, crop, build and validate jobs,
+scan landscapes and run designs on the `mock` runner — the whole pipeline, with
+placeholder geometry and no GPU. For real RFdiffusion, ESM3 or
+Proteina-Complexa it needs a model to run on, and the easiest one is the GPU
+you already have: the deployed proteinCAD's.
 
-Jobs are a flat list today. An agent needs a **campaign**: a goal, a budget, and
-a chain of hypothesis -> spec -> result -> verdict -> next hypothesis.
+Signing in makes this copy one of that deployment's users. Same queue, same
+quotas, same on-demand instance, same idle shutdown — nothing extra is started
+and nothing extra is billed. It appears as a `cloud` runner here.
 
-It has to live on disk, not in context. A campaign runs for days and will exceed
-any context window; the campaign record *is* the memory and the context is only
-a working set. Design for the agent crashing between any two steps.
+**On the website**, signed in, open the Agent tab and press **Copy token for
+the local agent**.
 
-### Research, in a different trust zone
+**On your machine**, in the Agent tab's **GPU** box, paste it and press **Use
+the hosted GPU**. That is the whole handshake.
 
-The model container runs `--network=none`, read-only, with no credentials
-(`proteincad/sqs_worker.py`). That is deliberate, and it means retrieval — the
-PDB, UniProt, literature — can never happen where the model runs. It belongs on
-the API side, cached, with every fetched fact carrying its source.
+The token is checked before it is kept, so a bad paste is a message rather than
+a runner that fails on the first job. It is written to `<data>/cloud-token`
+with owner-only permissions, never returned to the browser, and good for about
+a month — Cognito's refresh tokens last 30 days here, id tokens 8 hours, and the
+refreshing is automatic.
 
-The architecture already enforces this separation. Do not erode it.
+Why a paste rather than a Sign in button: the deployment's user pool registers
+`https://adumbra.burakayy.com/proteincad/` as its callback, so a page served
+from `127.0.0.1` cannot complete the browser flow. Registering a localhost
+callback would make a proper `proteincad login` command possible, and it is a
+small CDK change — but it needs a `cdk deploy`, and this does not.
 
-### An objective function and a budget
+If you would rather not borrow it, the two alternatives are
+`PROTEINCAD_EC2_INSTANCE` (an instance this server starts and stops for itself,
+which needs AWS credentials and boto3 locally) and `PROTEINCAD_COMPUTE_URL` (any
+worker already serving the contract, such as a Colab tunnel).
 
-Autonomy without a stopping condition is an expensive loop.
+### Or no GPU at all
 
-The number already exists: `rmsd_to_backbone` and `plddt` from the fold stage,
-with `contacts` and `hotspot_contacts` beside them, and the usual bar of **under
-2 A with a confidence above 80** (`foldVerdict` in `web/src/ui/design.js`). Make
-it explicit — what counts as success, how many attempts, how many GPU-dollars,
-and what *give up and report* looks like.
+ESM3 is served over HTTP by the people who trained it, so there is a fourth
+option that involves no GPU anywhere. Get a token from
+[forge.evolutionaryscale.ai](https://forge.evolutionaryscale.ai) and write it to
+`~/.proteincad/esm3-token` (mode 600, outside the repository, and `.gitignore`
+has a `*-token` backstop for the day it is not). A `forge` runner appears, and
+on a machine with no GPU it becomes the default — so the agent designs with a
+real model rather than falling back to placeholder geometry.
 
-### Approval gates and blast radius
+It is the narrowest runner here and the agent is told so in `design_catalogue`,
+under `runner_limits`:
 
-Every run is real money on a `g4dn.xlarge`. The quota machinery in
-`cloud_api.py` — per-user daily, concurrent, global daily, machine starts — is
-the right hook. Give the agent its own quota identity rather than borrowing a
-user's, plus a hard spend ceiling and a kill switch.
+- it runs **ESM3 only**. An RFdiffusion job is refused by name, before the
+  approval is asked for, rather than quietly run as something else.
+- it **cannot fold**. ProteinMPNN and ESMFold are not models it has, so
+  `fold_design` is refused too. ESM3 returns its own `ptm` and `plddt` with
+  every design, and the agent is told to report those as the model's confidence
+  in its own answer rather than as an independent check — because that is what
+  they are.
 
-Then decide which actions are autonomous (crop, measure, propose, fold) and
-which need a human (spend GPU time, publish, export).
+So `forge` designs backbones with a number attached, and closing the loop with
+a second model's opinion still needs a GPU. That is a real limit and it is
+stated rather than papered over.
 
-### Screening and audit
+The same token works on a GPU box. Set `PROTEINCAD_ESM3_TOKEN` on the worker and
+it calls the hosted model instead of loading the 5.5 GB cache — which is 5.5 GB
+that never has to be published to S3 first. The local path is unchanged, so the
+offline container still works offline.
 
-Autonomous generative protein design wants a sequence-screening step before
-results leave the system, and an append-only record of what was asked and why.
+### First campaign: spend nothing
 
-Half of it exists: every job carries `job.log`, the exact `run_inference.py`
-line it ran. Extend the habit — every artifact carries what produced it. That is
-also what makes the agent debuggable, so it is not pure overhead.
+A campaign that names no runner goes to the best **real** one this deployment
+has — `cloud` if you are signed in, else `remote`, else `ec2`, and `mock` only
+when it has none. That is `preferred_runner`, resolved once at startup against
+the runners that actually built, and `PROTEINCAD_RUNNER` overrides it.
 
----
+It used to be a constant `mock`, which reads as right and is not: a server with
+a working GPU was telling its own agent that placeholder geometry was the house
+default, so designing for real was something the agent had to reach for
+deliberately rather than the thing that happens by default. Nothing is spent by
+this — the approval gate is per job and still asks every time.
 
-## The loop, and why time is the hard part
+To spend nothing, the dry run is `build_spec`, not a mock job. It is free and
+instant and it runs the same validator the real job runs, so "accepted" means
+accepted. A mock run checks nothing `build_spec` has not already checked and
+leaves a placeholder structure behind that can be read later as a result:
 
-> perceive -> propose -> validate -> run -> measure -> decide -> repeat
+> Open 1UBQ, find the hydrophobic patch around L44, and build a binder spec
+> against it with build_spec. Tell me the contig and the hotspots it chose.
 
-Four of those six map onto code that already exists: `app.session()` for
-perception, `buildJobSpec` for the proposal, `validate_spec` for the check, and
-the fold metrics for the measurement.
+For the real thing, just ask, and it will pause for approval before spending:
 
-The trap is **duration**. A backbone run is minutes, a fold is minutes more, a
-cold machine is five, a campaign is days. A chat-style loop holding a session
-open across that will die, and re-running it burns the context re-deriving what
-it already knew.
+> Design a binder against the exposed face of 1UBQ, fold-check the best designs,
+> and give me the one with the lowest RMSD as a PDB.
 
-So the agent has to be **resumable and event-driven**: wake on a job-completion
-event, read the campaign record, decide one step, write the decision down, exit.
-The conversation is not the state. The campaign is.
+And the one this was built for:
 
----
-
-## On "viewing" the protein
-
-Mostly not pixels.
-
-The useful perception is structured — sequence, chains, components, secondary
-structure, what lies within 4.5 A of a patch, buried surface, the contig that
-would be generated. All of it is computed already.
-
-Rendered snapshots are worth having for two narrower jobs: a human skimming what
-the agent did, and a gross sanity check ("is the binder inside the target?").
-Neither is the primary channel.
-
----
-
-## Build order
-
-1. **Persist the scene.** Make `/api/session` real and versioned. Everything
-   else waits on this.
-2. **Expose the headless core as a tool server** — spec building, cropping,
-   measuring. It already runs in node.
-3. **Serve the option catalogue as the tool schema.** It is already the right
-   shape; it needs converting, not designing.
-4. **Define the campaign object** — goal, budget, attempts, metrics, verdict.
-5. **Write the loop as resumable steps**, driven by job events, campaign on disk.
-6. **Gate the spend** — agent quota, approval before GPU, kill switch.
-7. *Then* widen to research and retrieval.
-
-The demo that proves the whole thing is the agent version of the bar this
-prototype already sets: **give it a target and a goal, let it run unattended,
-and have it come back with the best RMSD and pLDDT and the exact commands that
-produced them.** Everything above serves that. Anything that does not can wait.
+> Fetch 7CGO, work out which chains are the rotor and which are the axle, scan
+> the rotational landscape, and tell me the barrier and whether the period
+> matches the symmetry.
 
 ---
 
-## What will bite
+## If something is wrong
 
-- **Context is not memory.** If the campaign lives in the conversation, day two
-  is a different agent.
-- **Non-determinism meets a metered GPU.** Log the full basis of each decision
-  or no run is ever reproducible.
-- **The scene is in the browser and the agent is not.** This is the gap that
-  gets underestimated.
-- **Validation is the safety net.** Never give the agent a path that goes round
-  `validate_spec`, however convenient it looks.
-- **Build it against `mock` first.** The mock runner exercises the whole
-  workflow — spec, transport, placement, rendering — with no GPU and no money.
-  Debug the entire loop there before spending a cent.
+| what you see | what it means |
+| --- | --- |
+| the panel has a **Your API key** section on a copy you are running yourself | the viewer is talking to the deployed API, so the browser agent is driving. Add `?local=1` — see step 5 |
+| "This server does not have the agent API" | the server was started from an older checkout. Stop it and run `python3 -m proteincad` again |
+| `insufficient_quota` | the OpenAI account has no credit. Step 1 |
+| "this key cannot use 'gpt-5.1'" | your account does not have that model. The message lists related ones it does have; pick another from the Model menu, or set `PROTEINCAD_AGENT_MODEL` |
+| a Claude model is greyed out in the menu | no Anthropic key. Set `PROTEINCAD_ANTHROPIC_KEY_FILE` (or `PROTEINCAD_ANTHROPIC_KEY`) and reload — both keys can be set at once |
+| "no API key is set" | step 3 or 4. The key is re-read when the page is reloaded, so you do not have to restart the server after adding one |
+| "that sign-in has expired or been revoked" | the hosted-GPU token is older than 30 days, or you signed out. Copy a fresh one from the website |
+| the agent only offers the `mock` runner, or every design comes back as poly-glycine | it has no real runner, so there is nothing else for a job to go to. Almost always an expired hosted-GPU sign-in: `design_catalogue` lists `real_runners`, and if that is empty, copy a fresh token from the website. See *Giving it a GPU* |
+| "node is not installed" | the structural tools need it (see *The gap* below). Everything else still works. Install Node.js, or set `PROTEINCAD_NODE` |
+| the campaign says "waiting for you" | it wants an approval, or it ran out of budget. Both are buttons in the Campaign section |
+| a campaign reopened "blocked" after a restart | normal. It was mid-turn when the process stopped; say anything to it and it continues from the record |
+
+### Settings
+
+All optional; all configuration, never source.
+
+| | | |
+| --- | --- | --- |
+| `PROTEINCAD_OPENAI_KEY_FILE` | a file holding the OpenAI key | unset |
+| `PROTEINCAD_OPENAI_KEY` | or the key itself | unset |
+| `PROTEINCAD_ANTHROPIC_KEY_FILE` | a file holding the Anthropic key | unset |
+| `PROTEINCAD_ANTHROPIC_KEY` | or the key itself | unset |
+| `PROTEINCAD_AGENT_MODEL` | model id; pins it, and the panel says so | `gpt-5.1` |
+| `PROTEINCAD_AGENT_BASE_URL` | API root | each provider's own |
+| `PROTEINCAD_AGENT_EFFORT` | reasoning effort: `none`…`high` | `medium` |
+| `PROTEINCAD_AGENT_WEB_SEARCH` | let it search the web | on |
+| `PROTEINCAD_AGENT_STORE` | use the provider's thread | on |
+| `PROTEINCAD_AGENT_TIMEOUT` | seconds per request | 300 |
+| `PROTEINCAD_AGENT_MAX_TOKENS` | reply cap; Messages API only | 32000 |
+| `PROTEINCAD_NODE` | which `node` to run the viewer core with | from `PATH` |
+| `PROTEINCAD_CLOUD_URL` | the hosted API to borrow a GPU from | from `web/config.json` |
+| `PROTEINCAD_CLOUD_TOKEN_FILE` | a file holding its refresh token | `<data>/cloud-token` |
+
+`PROTEINCAD_AGENT_BASE_URL` pointing somewhere other than the provider's own
+address is deliberately allowed: anything speaking one of these APIs answers,
+and nothing here assumes whose it is.
+
+### Choosing an effort
+
+`PROTEINCAD_AGENT_EFFORT` was the only way to set it: the panel printed `effort
+medium` in the status line, which reads as a setting, and there was no control
+anywhere to change it. The route existed on the server shim and `setEffort`
+existed in the browser agent — only the control was missing.
+
+There is a picker now, next to the model, and it follows the same rules: a
+preference, remembered across restarts, refused with the reason when the
+deployment names one in the environment.
+
+Behind it was a second bug that would have made the control useless. `refresh()`
+rebuilds `Settings` from the environment, and it runs whenever the panel asks
+about an agent with no key — every page load. The model was already carried
+through that rebuild after exactly this bug; the effort was not, so a chosen
+effort lasted until the next reload. Nothing had noticed, because there was no
+way to choose one.
+
+And the preference file was written as `{"model": name}` over the whole file,
+which was fine while the model was the only preference and would have dropped
+the effort the first time either changed. It merges now.
+
+### Choosing a model
+
+The menu is built from three things: the key's own answer about what it can
+call, the short catalogue in `llm.py`, and whatever is configured right now. The
+first wins when it exists, and getting it to exist is the part that kept going
+wrong.
+
+Three separate bugs made a newly released model invisible, and each needed its
+own fix.
+
+**The list was only fetched when somebody pressed *Test the connection*.** Until
+then the menu was `SUGGESTED` — a handful of names written into `llm.py` months
+earlier — and nothing in the panel said so. The panel now asks the key once, by
+itself, as soon as there is a key to ask with, and labels the fallback *built-in
+list, asking the key…* while it waits. A short menu has three different
+meanings — no key, not asked yet, and genuinely short — and they are no longer
+rendered identically.
+
+**The deny-list matched substrings.** `NOT_AGENTS` exists so that speech, image
+and embedding models do not clutter a menu of things that can hold a tool loop,
+and it names what a model *is* rather than listing what is allowed, because an
+allow-list is how a model released this morning is invisible this morning. But a
+substring test calls `aurora-olive` an audio model, because "live" is inside
+"olive". It matches whole hyphen-separated words now.
+
+**And it hid what it matched.** That is the same failure mode as an allow-list,
+only rarer and therefore harder to notice: these are matched against a *name*,
+and a name is not a specification. So nothing is dropped any more —
+`sorted_models` returns two lists, and the menu shows the second under *probably
+not agents*. Being wrong about a name now costs an ordering rather than a model.
+
+**And when asking the key failed, nothing said so.** `_ensure_models` swallows
+its exception on purpose — a key with no credit should not make the whole agent
+section fail to load — but it swallowed the *reason* too, so the panel fell back
+to the built-in catalogue and looked exactly like an account with nothing newer
+on it. It records why now, and the menu says `built-in list: cannot reach
+https://… : timed out` instead of silently showing four stale names. A short
+menu has four different meanings — no key, not asked yet, asked and refused, and
+genuinely short — and they used to render identically.
+
+A fourth thing was not a bug but had the same effect. A family whose name no
+version can be read out of used to sort *below* everything, which on a
+hundred-model key is the bottom of the menu underneath the models it replaced —
+indistinguishable from not being offered. Those sort first now (`UNVERSIONED`),
+on the grounds that an unfamiliar shape is far likelier to be new than ancient,
+and that the two mistakes do not cost the same.
+
+
+
+Two providers, and the model **name** picks between them — `claude-…` goes to
+Anthropic over the Messages API, anything else to OpenAI over the Responses
+API. Both keys may be set at once, and the one used follows the name, so
+switching is a click in the panel rather than an edit and a restart.
+
+One model is not enough for this. Choosing a protocol or reasoning about a
+mechanism is a different kind of work from assembling a spec, and putting a
+stronger model on the hard half is worth more than any amount of prompting.
+The menu fills itself on first load — one `GET /models` per provider per
+server start — so it shows what the key actually has without anyone pressing a
+button. `llm.SUGGESTED` is only the fallback for before that answer arrives,
+and the live list replaces it entirely. There is a text box beside the menu
+for any id at all, because a model released this morning is usable this
+morning and should not have to wait for a list to be updated. A provider you
+have no key for is listed too, greyed, with the variable to set.
+
+Two things that list used to get wrong, and both made the panel look like
+proof the account had nothing good: it was cut to the first 60 ids and it was
+sorted alphabetically. On a key with 136 models the cut landed on `gpt-5.2`,
+so every model newer than 5.1 was simply absent. Now nothing is truncated,
+`model_rank` orders by what the version means rather than by spelling, and
+`agent_capable` drops the entries that could never drive a tool loop — speech,
+images, embeddings, moderation, video — by what they are rather than by an
+allow-list, since an allow-list is exactly how a new model stays invisible.
+
+What the two providers do not share is handled rather than hidden:
+
+| | Responses (OpenAI) | Messages (Anthropic) |
+| --- | --- | --- |
+| server-side thread | yes — only new items are sent | **no** — the campaign log is replayed each turn, which is the same path as `STORE=off`, and prompt caching is what makes it cheap |
+| hosted web search | `web_search` | `web_search_20250305` |
+| reasoning | `reasoning.effort` | `thinking.budget_tokens`, mapped from the same effort dial |
+| reply cap | not required | `max_tokens`, required |
+
+Extended thinking has rules about being handed back its own thinking blocks
+beside tool calls, and the campaign log does not keep them. Rather than guess
+which turns are safe, it is sent; if the endpoint objects by name it is dropped
+by the same degradation path `web_search` uses, remembered, and shown in the
+panel's status line.
+
+Two of these degrade rather than fail. If the endpoint refuses `web_search` or
+`reasoning` for the chosen model, that capability is dropped and the turn is
+retried once; the panel then shows it under `dropped` rather than pretending it
+is still on. If the account forbids stored responses, the transcript is uploaded
+each turn instead — slower, same answers.
 
 ---
 
-## Model and API notes
+## What it can do
 
-For the record, at the time of writing:
+49 tools, each a wrapper around a door that already existed.
 
-- `claude-opus-5` with adaptive thinking (`thinking: {type: "adaptive"}`) is the
-  sensible default; effort is a separate dial (`output_config.effort`).
-- The option catalogue converts naturally into tool definitions with strict
-  schema validation, so arguments arrive already valid.
-- Prefer owning the loop over adopting a framework. The state machine is already
-  yours, and the hard parts here — the scene and the budget — are not what a
-  framework solves.
-- Re-read the campaign record each turn rather than carrying it in context.
+**Research** — `search_pdb` (the RCSB's own search API, with titles, method and
+resolution), plus the provider's hosted web search when it is available.
+
+**Structures** — `open_structure` (a PDB id, a file from this campaign or any
+earlier one, or a design a job produced), `list_library` (everything it can open
+by name), `inspect_site`, `measure_structure`, `crop_structure`,
+`make_backbone`.
+
+**Measuring one part** — `symmetry_axis`, `pore_profile`, `residue_geometry`,
+`measure_interface`. These exist because a ring with nothing threaded through
+it is the thing a symmetry run returns, and every question worth asking about
+one had no tool: `assembly_axis` needs two parts and refused a lone ring,
+`measure_structure` gives a single centre of mass for the whole assembly, and
+asking `inspect_site` for `chain A and within 4.5 of chain B` answers "nothing
+matches" when the two do not touch — which reads as a broken query rather than
+as the finding. They are all instant, free, and run on the CPU.
+
+`symmetry_axis` says whether a ring really is a Cn and how well its subunits
+agree about the axis; `pore_profile` says whether anything could pass down the
+middle, which for a rotary motor decides the design; `residue_geometry` puts
+every residue in cylindrical coordinates about that axis, so the pore lining is
+the smallest radius; `measure_interface` grades a contact on distance *and*
+buried extent, because a bare backbone has no side chains and its subunits
+genuinely sit four to six angstroms apart.
+
+Sites are written in the viewer's own selection language — `chain A and resi
+59-62`, `byres (within 4.5 of resn HEM)` — or as a list of residue labels. That
+language is already a text interface to 3D state, which is exactly what an agent
+wants.
+
+**Designing** — `design_catalogue` (the same table the Design panel draws itself
+from, so a setting that is not in it does not exist), `build_spec`,
+`submit_design`, `fold_design`, and `score_site` (PLACER; see
+[placer.md](placer.md)).
+
+**Asking whether it binds** — `predict_structure`. Boltz-1 over a design with its
+target, any workspace file, or chains it types: protein, DNA, RNA and small
+molecules. It is the only tool here that looks at an interface, and its reply
+carries one sentence, `reading`, saying which number decided it. A target that
+was not itself reproduced is reported as no evidence either way rather than as a
+failure. See [boltz.md](boltz.md).
+
+**Putting parts together** — `dock_structures`. RPXDock over two or three files or
+designs: a ring, a cage, a sheet, a ring onto an axle. `dry_run` is free and says
+which ring was found in each component. Free and local where RPXDock is installed,
+and then it does not stop for approval. Its score is not an energy, its reply says
+so every time, and publishing a dock says that its interface has no sequence yet.
+`dock_guide` is its manual, on the same terms as the one below. See
+[rpxdock.md](rpxdock.md).
+
+`rfd3_guide` is the manual for RFdiffusion3, a section at a time. That engine has
+eleven protocols and forty settings, most of which take atoms by name, and a
+prompt long enough to explain them all would be read on every turn of every
+campaign that never uses it. So the prompt says when to reach for it and seven
+things that would cost a job, and the rest is a tool call: one file,
+`web/rfd3-guide.md`, that both agents read and that a person can.
+`tools/check_agent.py` holds it to the code — every setting, protocol and metric
+it names has to exist, and every one that exists has to be explained.
+
+**The queue** — `job_status`, `list_jobs`, `cancel_job`, `wait_for`,
+`save_result`.
+
+`fold_design` takes a job *or* any workspace file, which is what closes the
+loop: a ring assembled with `make_ring` is the deliverable, and until it took a
+file the one structure worth folding was the one structure stage two refused.
+With a file, `chains` says which to design and the rest is held fixed and seen —
+design the ring, let the axle keep its own sequence. `tie: true` makes every
+designed chain come back with the *same* sequence, which a ring needs: untied,
+N copies get N different sequences, and what comes back is N proteins that
+merely share a shape rather than a homo-oligomer that can be made from one
+gene.
+
+`tie_groups` is the same idea for an assembly of more than one protein: a list
+of chain groups, each sharing one sequence independently of the others. A C8
+axle inside a C4 rotor is two homo-oligomers, and neither `tie` (one sequence
+across all twelve chains — a different molecule) nor no tie at all (twelve
+sequences) describes it. ProteinMPNN's tied-positions file has always had the
+general form; only the one-group shorthand was reachable.
+
+There is no target-free restriction left in stage two. A monomer is designed
+against nothing and a symmetric ring against its own copies, which are each
+other's context — both are ordinary uses of ProteinMPNN, and refusing them
+meant the two things this pipeline makes from scratch, a Cn rotor out of
+symmetry mode and a single chain out of ESM3, had no stage two at all.
+
+**Assembling** — `make_ring`, `place`, `find_placement`, `merge_structures`.
+The first three move chains around inside one file; `merge_structures` brings
+separate files into one frame, each with its own transform and optional copies,
+which is how an axle designed in one run gets put through a ring designed in
+another. It keeps every atom and sequence as it finds them and returns the
+chain ids each part ended up with, plus the clash count — a merge that
+interpenetrates is not an assembly.
+
+`find_placement` is `place` with the sweep already in it, and it exists because
+`place`'s own description ended with an instruction nobody was going to follow
+properly: *sweep the radius and keep the smallest that clears*. That is a loop
+of tool calls, one arrangement at a time, with no score to rank the survivors
+by — so the arrangement that got used was the first one that did not clash
+rather than the best one. `find_placement` runs the loop over radius, turn and
+rise, scores every arrangement with the same packing measure the rotational
+landscape uses, and writes the winner out as a file ready for `fold_design`.
+
+Two decisions in it are worth naming. The winner is applied by handing the
+numbers back to `place` rather than by transforming the coordinates a second
+time, so the file it returns is the file `place` would return for the numbers it
+reports — and `tools/check_agent.mjs` asserts that the arrangement it scored is
+the arrangement it wrote, by re-counting the clashes through the other path. And
+a part whose centroid is already *on* the axis has its radius left alone by
+default: radius here means what it means in `place`, the distance of the moving
+part's centroid from the axis, so sweeping it for a ring would shift the whole
+ring sideways off its own axle. The reply says which it did, because a default
+that silently does nothing is worse than no default.
+
+**`require`, and the gap it closes.** Until 30 Nov 2026 the tool ranked by
+packing and returned a shortlist, and that quietly put the caller's own
+criterion outside the search. Packing says which arrangements *fit*. Whether the
+two carboxylates that have to share a calcium come out four angstroms apart or
+forty is a different question, and for a mechanism it is usually the only one
+that matters. The only way to ask it was to read the `keep` rows, measure each
+with `measure_interface`, find none of the five any good, and sweep again — so a
+sweep of two thousand arrangements was decided by whichever five a score that
+had never heard of the criterion ranked first. An agent doing that is
+hand-checking a shortlist, not searching a space, and it showed up as rounds of
+manual re-sweeping in a hinge campaign on 30 Nov 2026.
+
+`require` is a list of conditions measured on *every* arrangement before the
+ranking: `max_distance` and `min_distance` between two named sides, and
+`min_contacts` within a `cutoff`. A side is named the way `measure_interface`
+names one — chain ids, a selection, or residue labels — so the requirement is
+written in the same vocabulary as the measurement that checks it afterwards.
+`best_clear` then means clash-free *and* meets everything, and every row carries
+the numbers it was judged on.
+
+The diagnostics are half of it. When nothing passes, each requirement reports
+`across_the_sweep`: the closest, the furthest and the most contacts any
+arrangement in the whole sweep reached. That turns "0 of 2085" into which
+condition excluded everything and by how much, which is the difference between
+the next call being a decision and being another guess. Two shapes are refused
+rather than measured: a side straddling the moving and staying parts, whose
+distance to anything has no single value, and a sweep whose requirements would
+cost more than six hundred million atom pairs — the closest approach is computed
+exactly, over every pair, because `max_distance: 12` on two parts forty
+angstroms apart is a question with an answer and a cell list only finds what is
+inside one cell.
+
+It is not docking. Three parameters in the cylindrical frame of a measured
+axis, not six rigid-body degrees of freedom, and a packing score rather than an
+energy. For a part that belongs on an axis those three *are* the arrangement,
+which is the whole reason it is useful; for a part that does not,
+`rotational_case` will have said so first.
+
+**Putting an ion in the file** — `place_ion`. Every reader of a metal site here
+reads the ion off the coordinates: `metal_site` refuses a file with no ion in
+it, PLACER's `ligand` protocol re-places a ligand that is already there and
+cannot dock a new one, and an RFdiffusion3 or RFdiffusionAA spec names a residue
+the file has to contain. Nothing could put one there. A backbone from any engine
+but those two comes back without the ion it was meant to hold, because the model
+cannot see a ligand while it draws — so the only coordinated ion the campaign
+record ever measured was a crystal's, and the brief says so in those words.
+
+`place_ion(file, ion, at | position)` writes one HETATM record — element column,
+residue name, chain, formal charge — into a new file and reports where it went,
+what is nearest, and how many donor atoms are inside the 3 Å `metal_site`
+counts. Three decisions are worth naming.
+
+`at` is read **atom by atom**, which is the one place in `core.js` where a
+selection is not expanded to whole residues. The centroid of residue 45 is a
+point in the middle of residue 45, backbone included, and that is not where its
+carboxylate holds a calcium. Measured on calmodulin 1CLL: the centroid of the
+six oxygens that coordinate the first EF-hand calcium lands **0.38 Å** from
+where the entry puts it, and `metal_site` then reads coordination number 6 and
+bond-valence sum 2.20, inside CheckMyMetal's acceptable band. The centroid of
+those same five residues taken whole lands 1.69 Å from one of their own oxygens
+— impossible, and refused. The reply says how many atoms it averaged for exactly
+that reason.
+
+A clash is refused rather than written, and an ion needs its own idea of too
+close: a donor at 2.4 Å is the point of the exercise and is well inside the
+2.5 Å this build calls an overlap everywhere else. So O, N and S are refused
+only below the distance at which one bond would carry the ion's entire formal
+charge — R0 − 0.37 ln z, inverting the bond valence `metal_site` sums, 1.71 Å
+for calcium–oxygen — and every other element is held off to 2.5 Å. That is a
+test of whether the placement is *possible*; whether the shell is any good is
+`metal_site`'s question, and doing it twice in two places is how two tools come
+to disagree about one file. The refusal names every atom with the distance and
+the floor it broke, and the hint depends on what `at` was read as, because
+"name the coordinating atoms instead" is only useful advice when they were not
+named already.
+
+The record goes in after the chosen chain's own atoms, never at the end of the
+file. The reader starts a new chain at every change of chain id in file order,
+so an ion appended at the end of a multi-chain file is a second chain — and
+under chain A's id, a second chain also called A, which every tool that names
+chains would then read. The file is otherwise the original text with one line
+added: HELIX, SHEET, CONECT and every serial survive, because the only thing
+wrong with the file was that it had no ion in it. An mmCIF source — which is
+what the RCSB hands back — has no HETATM record to splice, so that one is
+written out as PDB first and the reply says so.
+
+The acceptance test is the round trip rather than the record. `tools/check_agent.py`
+puts a calcium into apo calmodulin and then runs all three readers on the file:
+`metal_site`, the PLACER ligand spec through `validate_spec`, and an
+RFdiffusion3 `enzyme` spec naming that ligand, which comes back with the ion as
+`Z1` in the document the model would read.
+
+**Two states** — `compare_states`. The viewer can draw this as a slider (Motion
+tab, "Two states"); the agent cannot see a picture, so it gets the same pairing
+and superposition written down: which residues moved, how far, and how much of
+the molecule stayed under an angstrom. `hold_still` is the argument that matters
+— superposed on everything instead, two states report their motion smeared over
+the whole molecule, and a designed open state comes back in the model's own
+frame, so that offset is usually larger than the change it hides.
+
+It also reports `moving_part`, the moved part superposed on *itself*, and
+`architecture`, whether the two sides of the split are two lobes or one body with
+a selection drawn through it. Both came out of a calcium-hinge campaign on 29
+November 2026 whose "open state" was the closed one cut in half and turned by the
+40° the agent had typed. The moved part fitted itself at 0.82 Å, so the second
+state held nothing the first did not.
+
+`switch_evidence` is the gate after that. `compare_states` compares two files;
+this asks whether one *sequence* reaches both states, given predictions of it
+under each condition. It returns `sc_rmsd_switch`, which is the **worse** of the
+two states, whether each condition lands nearer its own state, and a margin over
+a decoy; without a decoy its verdict says the design has not been screened. Over
+5 Å is not evidence. That campaign's design, scored this way, reached its closed
+state at 0.96 Å and missed the open one by 7.48 Å.
+
+**Switching** — `site_competition`, plus selections everywhere a part used to
+have to be a chain. A LOCKR-style switch is a helical core with a latch helix
+caged against it and a key peptide that displaces the latch by binding the same
+groove harder, and the latch is *a stretch of the same chain as the core*. Every
+interface and motion tool here keyed on chain ids, so that question could not be
+put to any of them — not awkwardly, at all. `measure_interface`, `normal_modes`
+and `site_competition` now take a selection on either side.
+
+Two things fell out of allowing it that are worth recording. Two sides cut out
+of one chain are joined by a peptide bond, and 1.3 Å of backbone would otherwise
+be reported as the tightest contact a latch makes with its core — so residues
+within `skip_adjacent` of the cut are excluded and the count of what was
+excluded comes back. And `contacting_residues` used to be keyed by chain name,
+which read nicely for two chains and silently lost half the answer when both
+sides came out of one: the two keys collided and the second overwrote the first.
+It is keyed `between` and `and` now.
+
+`site_competition` is deliberately shaped around what can and cannot be settled.
+`groove_overlap` — how much of the core surface the latch sits on the key also
+touches — is decisive and geometric: if the key binds a different face there is
+no competition and no amount of affinity tuning will make it switch. The contact
+comparison is suggestive and is labelled as such. And the ΔΔG the design actually
+turns on is not computed at all, for two reasons it states in every reply: there
+is no energy function without PyRosetta, and even with one the comparison is not
+ΔΔG against ΔΔG, because the latch is tethered and the key is free, so the latch
+competes at an effective concentration that lives in the linker rather than in
+the coordinates. A tool that quietly compared two interface energies would be
+wrong in the direction that flatters the design.
+
+**Bending** — `normal_modes`. An anisotropic network model: one node per
+residue at its Cα, equal springs inside 15 Å, nothing else. It is here because
+every other tool in this list holds the backbone rigid, and a mechanism is
+specified by a *motion* — so until this existed, "does this scaffold hinge
+where I need it to" could not be asked at all, let alone before a GPU job
+rather than after one.
+
+It takes a selection too, and gained a third motion for it: `open`, which
+translates a part straight away from whatever is not moving, along the line
+between the two centroids. `slide` and `turn` are measured about an axis and a
+stretch of one chain has no symmetry to measure one from; `open` needs no axis,
+which is what makes it the coordinate a latch actually has.
+
+It answers two questions off one network. Where it hinges: the lowest modes of
+a two-domain protein are its domain motions, `collectivity` separates those
+from a terminus flapping, and `hinges` are the residues that stay still while
+their neighbours move. And whether a joint is a joint: name the chains that are
+supposed to move and it costs a rigid slide along the axis against a rigid turn
+about it, which is the question "is this prismatic or revolute" reduced to one
+ratio. That half needs no eigenproblem at all — the elastic energy of a named
+displacement field is ½uᵀHu, one pass over the springs, exact.
+
+The numerics are in `web/src/core/modes.js` and are checked rather than
+trusted: `tools/check.mjs` builds the Hessian column by column out of the same
+matrix-vector product the solver uses, diagonalises it densely with the Jacobi
+routine the landscape already had, and asserts the Lanczos result is the lowest
+six eigenvalues of it — currently to a relative error of 1e-12. It also asserts
+the six rigid-body motions cost nothing, which is the test that catches a sign
+error in the product, and that ubiquitin's softest mode is its C-terminal tail,
+which is the test that catches everything else.
+
+Two refusals in it are the interesting part. A residue with no neighbour inside
+the cutoff is a free particle and contributes three more zero modes; a network
+in two pieces that do not touch contributes six. Either way the spurious modes
+are the *smallest* eigenvalues, which is exactly what a search for the softest
+motions returns — so a disconnected ring would be reported as having a
+wonderfully soft lowest mode, that being the two halves of it falling off each
+other. Both are refused with the pieces named, because by the time it is an
+eigenvalue it looks like a result.
+
+### A membrane
+
+Nothing in RFdiffusion or ProteinMPNN knows what a membrane is. For a motor
+driven by an ion gradient that is not a detail: the gradient exists *because* a
+bilayer separates two compartments, so a rotor designed as a soluble bundle has
+no reason to be in one. Left alone that is exactly what the pipeline produces —
+a construct with the right shape and no hydrophobic belt.
+
+`membrane` does the one thing that makes the rest possible: it says in
+coordinates where the bilayer is. The normal defaults to the assembly's
+measured symmetry axis, because a transmembrane rotor turns on the axis it
+crosses the membrane along, and the slab is found one of two ways, which the
+reply names:
+
+| `how` | when | what it means |
+| --- | --- | --- |
+| `measured` | the structure already has side chains | the slab position and thickness whose interior is most hydrophobic, found by sliding a slab along the normal over 24–40 Å |
+| `assumed` | the backbone carries no usable sequence | a bilayer where one would *have* to be for this to span one. Every protocol here returns poly-glycine until it is threaded, so this is the normal case for a new design — and it is a statement of intent, not a measurement |
+
+The test for "is there a sequence here" is whether any single residue name
+accounts for nearly all of it, not whether the alphabet is wide: a deliberate
+design can be three residue types and still be a sequence.
+
+Then the slab goes to `fold_design` as `membrane`, and that is the step that
+actually designs a membrane protein. ProteinMPNN has one opening through which
+anything it does not model can be said — `--bias_by_res_jsonl`, a number added
+to every amino acid's logit at every position — so "this residue faces lipid"
+becomes "here, push leucine up and glutamate down":
+
+| zone | bias |
+| --- | --- |
+| hydrophobic core | `AILVFM` +1.0; `DEKRNQH` **−2.0** |
+| headgroup band (±5 Å) | `WY` +0.75; `FKR` +0.25 |
+| water | nothing at all |
+
+The −2.0 is doing most of the work: burying a charge costs tens of kJ/mol to
+desolvate, and that one term is much of the difference between a bundle that
+inserts and one that aggregates. The headgroup favours are the interfacial
+anchors real membrane proteins are full of — Trp and Tyr sit in the bands, Lys
+and Arg reach through them to the phosphates.
+
+The slab is passed as *geometry*, not as a list of residues, and the zones are
+worked out in the worker from the coordinates of the file being designed. That
+is deliberate: a residue list would have to be indexed the same way
+ProteinMPNN indexes the same PDB, and the two disagreeing by one residue is a
+bias applied to the wrong position with nothing in the run to show it happened.
+
+### Two states, one sequence
+
+A motor needs two shapes and one protein. An ion-driven rotor has a protonated
+state and a deprotonated one with different preferred angles, and the sequence
+is the same in both because it is one molecule. Designing against either shape
+alone gives a sequence optimal for that one and arbitrary in the other, which
+is the quiet way a mechanism stops being a mechanism.
+
+`fold_design` takes `states` instead of `file`: the states go into one file as
+extra chains and their corresponding positions into one tied group, so
+ProteinMPNN combines the logits before choosing and what comes back scores in
+both. It is the same tied-positions mechanism a homo-oligomer uses, saying a
+different thing — and the difference matters, because tying all the chains of
+both states together as one group would also tie the chains *within* each
+state, which is a different and usually wrong claim.
+
+For a rotor, make the second state with `place` (turn it by part of a step): the
+two states *are* two positions of rigid chains. For anything that moves within a
+chain, sample it instead, with `submit_design` mode `partial` on the first state
+at several `partialT` and the most dissimilar result kept. A rotation somebody
+typed is not a state, and `compare_states` says so when it sees one.
+Corresponding chains must be named
+in the same order in every state and be the same length; both are checked
+before anything is queued, because the alternative is a GPU run that quietly
+ties the overlap and returns a sequence for a protein nobody asked for.
+
+### Mock is not a design method
+
+The `mock` runner builds an ideal poly-glycine helical bundle by NeRF from
+ideal torsions and — for a symmetric protocol — copies it about an axis. The
+coordinates are real, so every measurement taken on them is true: a mock C10
+ring really is C10, really has a measured axis, really has a 36° period. None
+of that makes it a design. No model chose the fold and there is no sequence.
+
+It used to ignore symmetry, which was worse than it sounds. The one instruction
+a symmetric protocol is *made of* was dropped, so "sample a C10 capsule" came
+back as a single 596-residue ribbon — and a ribbon reads as a ring, a shell or
+a capsule depending only on what you were hoping for. Now the symmetry is
+honoured and every mock design carries `placeholder: true` in its metrics, and
+`submit_design` returns a warning saying what mock is.
+
+The failure this guards against is a slow one. A real runner breaks, mock is
+the only thing that still answers, and twenty tool calls later the campaign has
+an assembly, a symmetry verdict and a contact count — every number true, and
+the protein underneath chosen by nothing. In particular `SVD did not converge`
+from inside RFdiffusion's sampler is intermittent and seed-dependent, not a
+broken install; it now has an entry in the worker's hint table saying so, and
+saying that it is not a reason to switch to mock.
+
+**Designing, continued** — `assemble_complex` writes the finished two-part
+structure of a binder job into the workspace: the target and the chain designed
+against it, in one frame. A binder is diffused in the target's own frame, so
+that is an assembly rather than a guess at one, and it is what makes a design
+scannable as a rotor against an axle.
+
+**The machine** — `gpu_status`, `gpu_start`, `gpu_stop`, `cpu_start`. The first
+three drive an instance this server owns. Jobs sent to the `cloud` runner use
+the hosted deployment's instead, which starts and stops itself.
+
+`gpu_status` is also where the agent learns what hardware it has. On the
+hosted deployment it carries `gpus` — every instance type the Start button
+offers, with an hourly price and, in `cannot_run`, the engines that card is
+too old for — and `gpu_cannot_run` for the machine running now. That is a
+hardware fact rather than a load problem: an engine listed there will never
+start on this machine, so an agent that retries it is burning the budget on a
+job that cannot run. The catalogue is `GPUS` in `proteincad/colab_worker.py`,
+and it is the single list the panel's menu, this answer and the stack's IAM
+policy are all built from.
+
+The agent cannot choose the card — starting and stopping the shared machine is
+a person's control, for the same reason there is no stop button — but it does
+not have to. Submitting a design starts a machine that can run its engine, so
+the expensive card comes up only when something needs it. What the agent
+should do is *say* when a run needs different hardware, and why.
+
+`cpu_start` is the exception, and the reason it is one is worth being exact
+about. The objection to `gpu_start` on a shared deployment is about ending
+somebody's work and about the single card; a machine with **no** card in it
+interrupts nothing and takes nothing away from a design. Stage three (PLACER)
+is the only thing that runs on one — it picks its own device and its weights
+are in the image — so `gpu_status` carries a `cpu` block where the deployment
+has that fleet, and the agent may start one. It is charged to the signed-in
+person's own daily start quota like every other start, and the tool's own
+description carries the arithmetic that should stop it being the default
+choice: a card scores a site in two minutes where eight cores take fifty, so
+the card is both quicker and cheaper. The cardless machine is for when there
+is no card to be had, or when the card should be left to design.
+
+**Motion** — `assembly_axis` (which chains turn against which, and about what
+axis), `scan_landscape`, `scan_status`, `landscape_backends`. This is the Motion
+tab as a tool, and it is what makes a motor judgeable: a barrier, minima, and a
+period to check against the symmetry.
+
+`landscape_backends` is also the honest answer to "can this deployment give me
+an energy". `geometric` is always there and measures clash and contact;
+`rosetta` is a ddG in REU and needs PyRosetta, which is a 1.5 GB install and a
+non-commercial licence on somebody's machine. So its unavailability is a thing
+to ask the person for — `python3 -m proteincad.landscape setup-rosetta`, one
+command, free, no credentials — and the message says that, because an agent
+that treats it as a wall reports "energetic validation blocked" and stops
+instead of asking for the one thing that unblocks it.
+
+`assembly_axis` needs two parts by construction. Named a set of chains that
+turns out to be the whole structure, it now measures them as one part and says
+so, rather than letting its own guess fill in an axle out of the same chains
+and refusing with "chain B is in both the rotor and the axle" — a message about
+an argument the caller never passed. For a lone ring, ask `symmetry_axis`
+directly.
+
+`scan_landscape` scans the axis as well as the angle (`rise_min`, `rise_max`,
+`rise_step`), and with the `rosetta` backend takes `repack: true`, which
+rebuilds the side chains at every point. That is the difference between an
+interface energy and another reading of the same steric wall the geometric
+score already gives, and it is why it costs 10-60 s per point rather than under
+one. Repacking was previously reachable only by editing a module constant.
+
+**Arrangement** — `place` moves whole chains: a radius from the axis, an angle
+about it, a rise along it, or an explicit vector. No design run can put a part
+somewhere — `submit_design` builds a chain *against* something and `symmetry`
+samples a symmetric set — so "put the stator 28 Å out at 40°, 8 Å up" had no
+expression at all, and for a rotary motor that sentence is most of the design.
+The axis defaults to the assembly's measured symmetry axis, the same one
+`assembly_axis` reports, which is what makes an angle mean the same thing in
+both. Note that it is deliberately *not* the long axis `make_ring` turns about:
+once the ring exists the stationary part is a disc, and the long axis of a disc
+lies in the disc, 90° from the axis the motor turns on. The reply carries the
+clash count against everything that did not move.
+
+**The bilayer** — `membrane` finds where a lipid bilayer sits across a
+structure, and which residues are in its hydrophobic core, in the headgroup
+bands, and in water. See *A membrane* below.
+
+**The record** — `record_note`, `read_record`.
+
+---
+
+## Where the work happens
+
+```
+browser (Agent panel)          server                      elsewhere
+  prompt ───────────────▶ POST /api/agent
+  poll   ◀─────────────── GET  /api/agent/{id}?since=n
+                               │
+                               ├── llm.py ────────────────▶ the model
+                               ├── agent_tools.py
+                               │     ├── validate_spec ──▶ JobQueue ──▶ GPU
+                               │     ├── ScanStore ──────▶ a scan process
+                               │     └── headless.py ────▶ node (viewer core)
+                               └── data/agents/<id>/
+```
+
+The loop runs on the server because that is where the key, the job queue and the
+GPU are, and because a campaign has to survive a closed tab. The panel holds no
+state: it shows a campaign and sends it the occasional sentence.
+
+### The campaign
+
+```
+data/agents/<id>/
+    campaign.json    goal, budget, what has been spent, provider thread id
+    events.ndjson    append-only; every message, call and result, numbered
+    notes.md         what the agent concluded, in its own words
+    files/           its workspace
+    artifacts/       what you download
+```
+
+`events.ndjson` is the whole synchronisation protocol. The browser holds a
+sequence number and asks for what is new; the server never has to work out what
+changed. The same log is what the campaign is replayed from when the provider's
+stored thread expires — which is a normal event, not an error.
+
+Two consequences worth stating plainly:
+
+- **The conversation is not the state.** The provider's thread is an upload
+  optimisation. If it vanishes, the campaign continues from the log.
+- **A crash loses at most the step in flight.** A campaign caught mid-turn
+  reopens blocked, with a note saying so, rather than appearing to still be
+  running.
+
+### What a campaign can reach
+
+A campaign's `files/` is its own, but it is not all it can open. `open_structure`
+— and every tool that takes a `file` — resolves a name against, in order:
+
+1. this campaign's workspace,
+2. **every earlier campaign on this server**, results first, then working files,
+3. the `samples/` and cache directories.
+
+`list_library` lists all of it. The extension is optional, because the names the
+agent reads off the scene do not have one: ask for `de_novo_C3_motor_ring` and
+you get `de_novo_C3_motor_ring.pdb`, copied into this campaign's workspace. A
+name that matches nothing comes back with the names that would have.
+
+This is what makes "carry on from the ring you built last time" a sentence the
+agent can act on. It was added after a run where it could not: the model read
+the right name off the scene, `open_structure` said the file did not exist, and
+two turns in the campaign stopped and asked to be handed the file.
+
+**Hand over what is loaded** (the checkbox next to the prompt) sends the scene
+twice over: once as the description `app.session()` produces, and once as
+coordinates — one PDB per loaded structure, chain transforms applied, so the
+agent gets the parts where *you* left them, under the names the scene uses. The
+coordinates go to disk and never into the model's input; it reads the names from
+the scene summary and opens what it needs. Bounded at 8 MB and 12 structures,
+and every name is sanitised to something that cannot leave the campaign's own
+directory.
+
+### Money
+
+Every tool declares what it costs. `cost: "gpu"` does not run until a human has
+pressed Approve, and the approval is keyed on the *arguments* as well as the
+tool — saying yes to four designs is not a standing yes to forty.
+
+The cost follows the runner, not the tool: a design submitted to `mock` is local
+arithmetic and free, and so is `build_spec`, which is the dry run that actually
+checks something. A dry run that stopped for a click would teach everyone to
+click without reading.
+
+The budget is a hard stop — turns, tool calls and GPU jobs — and it counts
+*attempts*, including failed ones. A model that has found a call it can get
+wrong will make it again, and a counter that only moved on success would let
+that run until the tokens ran out instead of until the budget did.
+
+`gpu_jobs` defaults to **12** in both agents, raised from 4. The Agent tab and Bob
+do not use that default: each sends **4** with a new campaign (the tab has a box
+for it), so 12 applies to a campaign started through the API. The reason it was
+raised is worth keeping. It is not
+the money control — the approval gate is, and it is per job — it is the runaway
+control. The budget is reported to the model every turn, and a design plus its
+fold check is two jobs, so at 4 a campaign had two attempts and no room to
+iterate. An agent that can see it has one job left rationally stops spending
+and does its exploring on `mock`, which is exactly what happened: two real
+runs hit an intermittent RFdiffusion crash, and the rest of the campaign was
+built out of placeholder geometry. Twelve is four cycles.
+
+`Do not ask before spending` skips the gate. It does not skip the budget.
+
+---
+
+## Why a big symmetric job never finished
+
+A campaign asked for a de novo ion-driven rotary motor and spent five GPU jobs
+without producing one. It is worth writing down, because four separate things
+had to be fixed and only one of them was a prompt.
+
+| Job | What it asked for | What happened |
+|---|---|---|
+| 2 | C10, `700-750` residues | `ValueError: Sequence length must be divisble by 10`, a minute in |
+| 3 | C10, 720, `olig_contacts` | `TypeError: expected Tensor as element 0`, during sampling |
+| 4 | C10, 720, 6 designs | killed at the 60 minute wall, partway through design 3 |
+| 5 | C10, 720, 1 design | 12x slower machine, cancelled by hand after 81 minutes |
+| 6 | ProteinMPNN on the mock ring | succeeded, and meant nothing |
+
+The last row is the one that matters. After four failures the agent reached for
+the placeholder ring already in its workspace, ran a **real** ProteinMPNN on it,
+and saved the result. Nothing warned, because the mock warning keys off the
+runner — which was `cloud` — and the marker the mock writer puts in the header
+had already been stripped by `make_ring`, which composes a header of its own.
+
+So the four fixes:
+
+- **Divisibility** (`check_symmetry_divides`). RFdiffusion takes the low end of
+  a length range and requires it to divide by the copies. Refused in the spec
+  now, naming a length that works.
+- **Arithmetic before the GPU** (`_check_it_can_finish`). RFdiffusion denoises
+  every copy every step, so symmetry buys no speed: a C10 ring of 72-residue
+  subunits costs what a 720-residue monomer costs, and cost goes as the square
+  of the total length. 720 residues is ~25 s/step measured, so six designs is
+  over two hours against a one hour wall. A job stopped at the wall returns
+  nothing, so the hour buys exactly as much as not starting.
+- **The rate it is actually going** (`_pace`, reported by `wait_for`). The
+  estimate assumes a healthy machine. Job 5 ran twelve times slower than that
+  and nothing said so. `wait_for` now reports `seconds_per_step` and
+  `projected_total`, which would have flagged job 5 at ten minutes.
+- **Provenance that survives the tools** (`mock_design.mark_placeholder`). The
+  marker is carried through `crop_structure`, `make_ring` and `place`, and the
+  file name convention is read as a second signal. `fold_design` returns
+  `placeholder_input: true`, and `save_result` says so on the artifact.
+- **Which build of the model code answered** (`colab_worker.code_version`,
+  `jobs.Job.worker_mismatch`). The one that ended a campaign. A `cloud` job
+  runs a container image built by its own step, so it can be any age at all
+  relative to the tools calling it — and a refusal from an older image is
+  indistinguishable, from the submitting side, from the model genuinely
+  refusing. A standalone oligomer came back with *"the complex holds only the
+  binder, so there is no target to design against"*, a sentence the worker had
+  by then stopped containing, and the agent could only record the mismatch as
+  a hypothesis. Now the worker hashes its own source, every job carries it as
+  `worker`, and a job whose build is not this one carries `worker_mismatch`
+  naming both and the single command that replaces the image. The agent's
+  instructions say to quote it and stop rather than redesign around it, and
+  `deploy/aws/status.sh` answers the same question before a card is booted.
+
+  It was half-built. `jobs.Job.worker_mismatch` was a method on the local
+  server's job object, and the hosted API -- the only path a cloud job takes,
+  and the one the browser agent talks to -- returned `worker` and computed no
+  mismatch at all. So the instruction above ("if there is NO `worker_mismatch`,
+  the refusal is this code's") was reading a field nothing produced as a
+  positive statement that the builds agreed. The first RFdiffusionAA job was
+  refused by an image built before that engine existed, for the absence of a
+  checkpoint belonging to a different engine, on a mount that held the right
+  one -- and was reported as a weights problem. The sentences now live in
+  `colab_worker.worker_mismatch` and both back ends call it, with a check that
+  the hosted job shape still holds every key the local one does.
+- **What the image can run, before a job is submitted** (`model_runner.py
+  --report`, `sqs_worker.image_report`, `colab_worker.image_engine_problems`).
+  The same fact as `worker`, moved to before the money. A machine runs two
+  things built by two commands: `cdk deploy` ships the Lambda and the host
+  process, and only `build.sh image` replaces the container the model runs in.
+  So the catalogue the panel and the agent draw from could offer an engine the
+  image had never heard of. The worker now asks the image at startup which
+  engines it actually has an environment for -- which is not the engine table,
+  because `WITHOUT=rfaa` ships an image that lists one it cannot run -- and the
+  difference becomes a reason per engine in `gpu_cannot_run`, a sentence under
+  the panel's engine picker, and `stale_image` in the machine record.
+
+The cost model lives in `colab_worker.py` beside the command builder, calibrated
+on that run's own measurements, and `PROTEINCAD_GPU_JOB_SECONDS` is the client's
+copy of the worker's `JOB_TIMEOUT`. It is an order-of-magnitude guard, not a
+promise — which is why the live rate check exists alongside it.
+
+### A density map sizes the design
+
+The viewer could load EMD-25575 and the agent could not: the handover writes
+text, and a map is 32 MB of binary with no chains, no sequence and nothing to
+select. `open_map` is the way across — an EMDB id or a workspace file, fetched
+server-side through the same cache the viewer uses, handed to the node sidecar
+**by path** rather than as JSON, because `io/ccp4.js` is a streaming reducer
+and putting the array through a pipe would undo the one property that makes a
+244 MB map affordable.
+
+What comes back is numbers, never voxels. The useful one is `holds.residues`:
+the volume inside the contour at about 0.81 Da per cubic Å and 110 Da per
+residue. That is the setting the campaign kept guessing at — chain length is
+what decides whether a job finishes, and a deposited map of the assembly being
+designed answers it directly. EMD-25575, the D8-C4 designed rotor at 5.9 Å:
+
+```
+envelope  148.5 × 148.5 × 208.8 Å      volume 300,479 Å³
+holds     ~243 kDa  ≈ 2,200 residues   (box is 461.7 Å and mostly empty)
+```
+
+`structure` on the same call reports the fraction of a structure's atoms
+sitting on density above the contour, and says plainly when nothing lands
+inside — a deposited map and a model share a frame only when the model was
+fitted to that map, so a design built elsewhere scores zero for a reason that
+is not about its quality. The scene handover now lists maps too, with the id
+to open them by.
+
+### Mock is refused, not discouraged
+
+A campaign that asks for a protein may not use the mock runner at all: not to
+design, not to choose a sequence, not to save a result — and not to run a real
+ProteinMPNN over a placeholder backbone, which is the form the failure actually
+took. `design_catalogue` reports `mock_allowed`. The only thing that permits it
+is the person asking for a dry run in those words ("mock", "dry run", "smoke
+test", "without the GPU"); bare "test" does not count, because "design a channel
+to test my hypothesis" is a request for a protein.
+
+The refusals are hoisted above the approval gate, so a call that cannot run
+never costs a decision. Each one says what to do instead, because the honest
+failure is a real answer: what was asked for, what was tried, the exact errors,
+and what would need to change. A mock backbone cannot be ordered, expressed,
+folded or tested — it is not a rough draft of a protein but a different object
+in the same file format, and the person cannot tell by looking. That is what
+makes handing one back worse than handing back nothing.
+
+One thing that has changed since this rule was written: "no GPU" is no longer a
+reason there is nothing real to run. A token in `~/.proteincad/esm3-token` makes
+`forge` the default on a machine with no card at all, so the honest answer to
+"design me a protein" on a laptop is an ESM3 backbone rather than an apology.
+It does not close the loop — see *Or no GPU at all* — and the agent is told to
+say which half it did.
+
+### A ring of identical subunits is now folded
+
+Where the machine has Boltz-1 the whole assembly is predicted together and the
+metrics say `fold: "assembly"`. What follows is the ESMFold path.
+
+ESMFold predicts one chain from one sequence, so every homo-oligomer used to
+come back `folded: false` — the entire validation half of the loop missing for
+exactly the assembly a rotor is. When the chains are tied, every subunit carries
+the same sequence, so there is one fold to check and it is checked. The metrics
+say `fold: "subunit"`: it answers whether the subunit holds its shape, not
+whether the interfaces do, and the coordinates stay the whole ring.
+
+### The shape that works
+
+Not one shot. Small subunit, one design per job, then sequence, then assemble:
+
+1. C10 at 40–60 residues a subunit — 400–600 total, ~9–16 minutes a design.
+2. One design per job. Six jobs is six chances; six designs in one job is one
+   deadline for all six.
+3. `steps: 25` while exploring, 50 for the keepers.
+4. `fold_design` with `tie: true`, and `membrane` first if it sits in a bilayer.
+5. `place` the rotor against the stator, judged by the clash count — rather
+   than asking one diffusion run to invent a two-component machine, which is
+   not a protocol RFdiffusion has.
+
+---
+
+## The gap, and how it is crossed
+
+The agent lives on the server and the scene model lives in the browser. That is
+the part of this problem that gets underestimated: `web/src/core/` is a thousand
+lines of geometry — bond perception, DSSP, the selection language, the crop, the
+contig builder — and `proteincad/structure.py` is a much thinner parser meant for
+measuring rather than editing.
+
+Three ways across: port it to Python and keep two implementations; keep the agent
+reasoning over derived facts and leave the browser the only place a scene exists;
+or run the JavaScript in node.
+
+The third is what is implemented. Those directories never import three.js and
+never import `api.js` — `node tools/check.mjs` has relied on that all along — so
+`tools/agent_core.mjs` runs them unchanged behind a one-request-per-process pipe,
+and `proteincad/headless.py` is the Python side of it.
+
+So the agent does not get its own crop or its own contig builder. `build_spec`
+produces byte-for-byte the spec a person clicking Run would have sent, and then
+`validate_spec` checks it like any other. The builder is what makes it correct;
+the validator is what makes it safe.
+
+---
+
+## What is deliberately not there
+
+- **An unattended overnight run, on the hosted site.** The hosted agent runs
+  in the page (see *Two agents, one design* below), so closing the tab stops
+  the loop between steps. GPU jobs keep running — they are queued server-side
+  — and reopening the campaign picks it up where it is. What it cannot do is
+  take the next decision while nobody is watching. That needs the local agent,
+  whose loop is a thread in a server.
+- **No sequence screening.** Autonomous generative design wants a screening step
+  before anything leaves the system. Nothing here does that yet.
+- **The scene is sent, not shared.** `POST /api/session` still throws its payload
+  away; the agent gets the scene as a snapshot at the start of a campaign, and
+  cannot move anything in the viewer afterwards.
+- **No cost in currency.** The budget counts jobs, not dollars. Counting dollars
+  means knowing the instance price, which is a deployment fact.
+- **No docking.** `place` puts a part at a radius, an angle and a rise, and
+  `find_placement` sweeps those three and ranks what clears by packing. Neither is
+  six degrees of freedom and neither is an energy, so a placement is a geometric
+  arrangement. `predict_structure` can be asked about the interface afterwards,
+  and answers with a confidence rather than an affinity.
+- **Two states, not a cycle.** `fold_design` with `states` gives one sequence
+  that fits several conformations, which is the sequence half of a mechanism.
+  `switch_evidence` then says whether that sequence reaches both.
+  What is missing is the energetics *between* them: nothing computes the barrier
+  from one state to the next, or which direction a gradient drives it. The
+  rotational landscape in the Motion tab scans one rigid structure; it does not
+  scan a transition between two designed states.
+- **The bilayer is a slab, not a membrane.** `membrane` is a plane, a thickness
+  and a per-position bias. There is no lipid, no electrostatics across the
+  bilayer, and no check that the designed belt is continuous rather than striped
+  — so it makes a transmembrane design possible and does not make it correct.
+  That judgement is MD's.
+
+---
+
+## Testing it, without a key
+
+```sh
+python3 tools/check_agent.py
+```
+
+No key, no network, no credit: the provider is a scripted stand-in on loopback,
+which is the only honest way to test a loop whose real version costs money per
+turn and answers differently every time. It covers the approval gate, the budget,
+replaying a campaign whose stored thread expired, the file boundary, every tool
+answering, and the real node sidecar against real structures.
+
+This is worth running before you spend anything, and it is what to run if the
+agent misbehaves later — it will usually say which part is broken.
+
+### What was verified when this was built
+
+Written down because "it worked when I wrote it" is not evidence anybody can
+check later:
+
+- A full campaign driven in a browser against a scripted provider: opened 1UBQ,
+  inspected the site, built a spec (contig `A1-73/0 60-80`), queued the job,
+  saved `ubq-binder-01.pdb`, and loaded it back into the viewer from Results.
+- The motor path on a C6-on-C3 fixture: symmetry measured off the coordinates,
+  60° period derived from it, scan run to completion with descriptors.
+- The approval gate stopping a GPU run, and a decline reaching the model as that
+  call's answer rather than as a failure.
+- Three fixes proved load-bearing by reintroducing each bug and confirming the
+  suite caught it.
+
+Four real bugs came out of writing those tests: a batch answered by a decline
+never reached the model; the expired-thread detection did not match OpenAI's
+actual wording; the budget counted only successes, so a model looping on a bad
+call ran free; and `guessSplit` returns `{rotor: {chains}}` rather than an array,
+which the assembly tool read as a list and would have called every motor "not
+splittable".
+
+`mock` is for building *this code*, not for building proteins. It exercises the
+whole workflow — spec, transport, placement, metrics — with no GPU and no
+money, which is what the suites above use it for. It is not a cheap model and a
+campaign has no reason to prefer it: `build_spec` is the free check that a job
+is well formed, and everything past that needs a real runner or it is not a
+design.
+
+---
+
+## Two agents, one design
+
+There are two agents now. They are the same agent in every way that shows.
+
+| | on a laptop | on adumbra |
+|---|---|---|
+| the loop | a thread in `python3 -m proteincad` | this browser tab |
+| the key | a file you own, read by the server | typed in, held in the page |
+| the prompt | `web/agent-instructions.md` | the same file, fetched |
+| the tools | `agent_tools.py` | the same schemas, from `agent-tools.json` |
+| the geometry | `web/src/agent/core.js`, via node | `core.js`, imported |
+| the GPU | your runner, or a borrowed cloud sign-in | the hosted API, with your quota |
+| the record | `data/agents/<id>/` | IndexedDB, keyed by Cognito subject |
+| closing it | keeps going | stops between steps; resumes when reopened |
+
+Three things are deliberately one copy rather than two, because they are what
+an agent *is* and two of them would be two agents:
+
+- **the prompt.** `web/agent-instructions.md`. `agent.py` reads it off disk;
+  the page fetches it. It used to be a 435-line string inside `agent.py`.
+- **the tool table.** `web/agent-tools.json`, generated by
+  `python3 tools/export_agent_tools.py` from `agent_tools.py`, which stays the
+  source of truth. `tools/push-adumbra.sh` refuses to publish a stale one, and
+  `tools/check_agent.mjs` fails if a schema has no body behind it.
+- **the geometry.** `web/src/agent/core.js` was `tools/agent_core.mjs`; that
+  file is now a forty-line stdin/stdout shim over it. Both agents run the same
+  crop, the same contig builder, the same symmetry measurement.
+
+What is genuinely different is listed above and nowhere else. The honest ones:
+PyRosetta cannot be reached from a browser, so a hosted `scan_landscape` is
+geometric only and `landscape_backends` says so in those words; there is no
+`mock` runner on the hosted API, which is the right way round; and
+`gpu_start`/`gpu_stop` refuse, because a shared stop button is a way for one
+signed-in person to kill somebody else's run. `cpu_start` goes the other way
+— it refuses *locally*, where PLACER runs in a virtualenv for nothing, and
+works on the hosted deployment, where the alternative is paying for a card to
+do arithmetic that needs none.
+
+### Where a hosted campaign is stored
+
+In the browser, in IndexedDB, under `proteincad-agent`:
+
+```
+campaigns   the record: goal, budget, spend, status, thread id, notes
+events      append-only, keyed [owner/id, seq] — the transcript
+files       the workspace: structures fetched, crops, rings
+artifacts   what you download
+```
+
+Everything is keyed by `owner/id`, where owner is the Cognito subject — so two
+accounts sharing a browser keep separate sets, and signing out hides yours
+rather than merging it with the next person's. `tools/check_agent.mjs` asserts
+that one account cannot read the other's workspace.
+
+It is not encrypted, and the panel says so rather than implying a safety it
+does not have: IndexedDB is walled off per origin, which is the boundary, and
+anyone with the machine unlocked is the person whose campaigns these are. The
+same trust boundary as `data/` on a laptop.
+
+Two caveats worth knowing before a long campaign:
+
+- **It is per browser.** A campaign started on a laptop is not on a phone.
+  Nothing syncs it, because syncing it would mean putting your structures in
+  somebody else's bucket; the agent saves results as artifacts you download.
+- **A browser may evict it.** The agent calls `navigator.storage.persist()` at
+  startup, which Chrome and Firefox grant to a site you actually use. Clearing
+  site data removes it regardless. Download anything you care about.
+
+### Your key, and what it costs
+
+The key is yours and it stays yours. It goes into the box at the top of the
+Agent panel, and from there to exactly one place: the `Authorization` header
+of a request to OpenAI or Anthropic. It is never sent to proteinCAD's API —
+there is no route that takes one and no field that stores one — never put in a
+URL, never written into a campaign, never logged. `tools/check_agent.py`
+asserts that against every file under `web/src/agent/`, by shape rather than
+by prefix.
+
+This works because both providers serve CORS to browser callers:
+
+```
+api.openai.com/v1/responses     access-control-allow-origin: *
+api.anthropic.com/v1/messages   the same, with the direct-browser-access header
+```
+
+Where it rests is your choice: this tab (`sessionStorage`, the default) or this
+browser (`localStorage`). Neither is encrypted. The real mitigation is the one
+the provider gives you — a key scoped and budgeted for this, revocable in a
+click — and the panel links to that page.
+
+**The model bill is yours. The GPU bill is the deployment owner's.** Those are
+different bills and only the first one follows the key — which is why there
+are two tiers of allowance, set in `cdk.json`:
+
+| | owner | guest |
+|---|---|---|
+| jobs per day, each | `dailyJobs` (20) | `guestDailyJobs` (2) |
+| jobs per day, all of them together | — | `guestGlobalDailyJobs` (10) |
+| the deployment's ceiling | `globalDailyJobs` (100), which applies to both |
+
+An owner is an email address on `proteincad:owners`, a comma-separated list.
+Addresses rather than Cognito subjects, because a subject does not exist until
+the account does; the address is safe to key on because the pool verifies it
+with a code to the inbox and makes it unique, so it cannot be claimed by
+somebody who does not hold it.
+
+The guest pool sits *inside* the deployment ceiling rather than beside it, so
+what this can cost in a day is still one number. Its point is ordering: ten
+strangers cannot spend the whole day's budget before the person paying for it
+has run anything.
+
+It fails towards `guest` in all three of the ways it can be unsure — address
+not listed, no `email` claim on the token, address not verified — because
+guessing small costs somebody a smaller allowance and guessing large costs
+somebody else money. The claim is only on the **id token**, so a client that
+sends an access token is a guest no matter whose it is; that is the realistic
+misconfiguration, and `GET /jobs` reports `quota.tier` so it shows up as a
+word in the panel on the first job rather than a mystery on the third.
+
+With no `owners` set there is no "everyone else", so the tier does not exist
+and one allowance applies to all — which is what this was before.
+
+```sh
+npx aws-cdk@2 deploy -c proteincad:owners=you@example.com,colleague@example.com
+npx aws-cdk@2 deploy -c proteincad:guestDailyJobs=1 -c proteincad:guestGlobalDailyJobs=4
+npx aws-cdk@2 deploy -c proteincad:openSignUp=false   # or close it entirely
+```
+
+The agent reads this before it starts a campaign and cuts the campaign's own
+GPU budget to what is actually left, so a guest gets a campaign that plans for
+two runs instead of one that plans for twelve and takes a 429 on the third.
+
+### Testing the hosted agent before publishing it
+
+The browser agent runs against a local server too, which is the cheap way to
+exercise it:
+
+```sh
+python3 -m proteincad                  # has the agent routes, so IT drives
+```
+
+To make the *browser* agent drive on a laptop, point the page at a deployment
+(`web/config.json`) and open it normally — the rule is one line in `app.js`:
+if `GET agent` answers, the server drives; otherwise the page does.
+
+```sh
+node tools/check_agent.mjs             # the browser agent: no key, no network
+node tools/check_bob.mjs               # Bob, against a stand-in DOM
+python3 tools/check_agent.py           # the local agent
+python3 tools/check_cloud.py           # the hosted API
+```
+
+---
+
+## Putting the panel on the live site
+
+The Agent tab is part of `web/`, so it goes live with everything else:
+
+```sh
+cd ~/Documents/gitclones/proteinCAD
+bash tools/push-adumbra.sh --check     # portability check, changes nothing
+bash tools/push-adumbra.sh             # vendor web/ into the Adumbra site
+```
+
+The check now also verifies that `agent-instructions.md` and
+`agent-tools.json` are both present and that the tool table matches
+`proteincad/agent_tools.py`, because a stale copy of either is the quiet
+failure: the page still loads, and the agent is simply a slightly different
+agent from the one that was tested.
+
+Nothing secret ships: no key is in the repository, and `push-adumbra.sh`
+checks that `config.json` carries no credential as one of its own tests.
+
+The page and the stack are separate deploys. A change to a route the agent calls
+needs the stack as well:
+
+```sh
+cd deploy/aws/cdk && source .venv/bin/activate
+npx aws-cdk@2 deploy
+```
+
+That does **not** rebuild a container. `deploy/aws/worker/build.sh image` and
+`build.sh core` do, and are needed when `proteincad/colab_worker.py` changes.

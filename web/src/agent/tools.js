@@ -1846,6 +1846,10 @@ geometryTool('find_placement', (args) => {
   }
   if (args.axis && typeof args.axis === 'object') request.axis = args.axis;
   if (args.keep !== undefined && args.keep !== null) request.keep = Number(args.keep);
+  // Passed through untouched: `require` is validated by the action itself, and
+  // a single requirement written as one object rather than a list is accepted
+  // there too, so there is nothing to normalise on the way in.
+  if (args.require !== undefined && args.require !== null) request.require = args.require;
   return {
     action: 'fit',
     request,
@@ -1873,6 +1877,22 @@ geometryTool('pore_profile', (args) => ({
     axis: (args.axis && typeof args.axis === 'object') ? args.axis : undefined,
   },
   output: null,
+}));
+
+geometryTool('place_ion', (args) => ({
+  action: 'place_ion',
+  request: {
+    ion: args.ion,
+    // `at` and `position` are passed through only when given, and never
+    // defaulted or coerced: the action refuses both at once and refuses
+    // neither, and sending an empty one here would answer that for it.
+    ...(args.at === undefined || args.at === null || args.at === ''
+      ? {} : { at: args.at }),
+    ...(args.position === undefined || args.position === null || args.position === ''
+      ? {} : { position: args.position }),
+  },
+  output: (source) =>
+    `${source.replace(/\.[^.]*$/, '')}-${String(args.ion || 'ion').toLowerCase()}.pdb`,
 }));
 
 geometryTool('metal_site', (args) => ({

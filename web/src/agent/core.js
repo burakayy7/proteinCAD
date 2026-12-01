@@ -959,10 +959,29 @@ ACTIONS.modes = (request) => {
  * worth having; for a part that does not, this is the wrong question and
  * `rotational_case` will have said so already.
  *
+ * `require` is the half this was missing. The packing score says which
+ * arrangements fit. It says nothing about whether the two carboxylates that
+ * have to share a calcium come out four angstroms apart or forty, and for a
+ * mechanism that is usually the whole criterion. Without it the only way to
+ * apply one was to read the `keep` shortlist, measure each row with
+ * `measure_interface`, find none of the five any good and sweep again -- which
+ * is hand-checking a shortlist rather than searching a space, and on a sweep of
+ * two thousand arrangements it means the answer is whatever happened to survive
+ * into the first five. So each requirement is measured on EVERY arrangement and
+ * the ranking is over the ones that meet all of them: the winner is the
+ * best-packing arrangement that does what was asked, rather than the
+ * best-packing arrangement with the criterion applied to its shortlist
+ * afterwards by hand.
+ *
+ * The diagnostics are as much the point as the filter. When nothing meets a
+ * requirement the reply says which one, and the closest the whole sweep came to
+ * it -- because "0 of 2085" with no reason attached is another round of
+ * guessing, which is the thing being fixed.
+ *
  * The winner is applied by handing it back to `place`, not by a second
  * implementation of the same transform: the file this returns is the file
- * `place` would return for the numbers it reports, and tools/check.mjs asserts
- * that the arrangement it scored is the arrangement it wrote.
+ * `place` would return for the numbers it reports, and tools/check_agent.mjs
+ * asserts that the arrangement it scored is the arrangement it wrote.
  */
 ACTIONS.fit = (request) => {
   const structure = parse(request);
@@ -1011,6 +1030,22 @@ ACTIONS.fit = (request) => {
       + 'followed by a fine one around the winner is both faster and easier to read.');
   }
 
+  // What the caller is looking for, as opposed to what packs best. Read before
+  // the sweep runs, so a requirement naming a residue this structure does not
+  // have is refused in milliseconds rather than after two thousand
+  // arrangements have been scored against it.
+  const wanted = requirementsOf(structure, request.require, move);
+  const pairs = wanted.reduce((sum, need) => sum
+    + (need.constant ? 0 : (need.moving.length / 3) * (need.fixed.length / 3)), 0);
+  if (pairs * total > REQUIREMENT_PAIRS) {
+    throw new Fault(`measuring those requirements on all ${total} arrangements is `
+      + `${Math.round((pairs * total) / 1e6)} million atom pairs, more than the `
+      + `${Math.round(REQUIREMENT_PAIRS / 1e6)} million this will do in one call. Name a `
+      + 'site rather than a whole chain on one side of each requirement -- '
+      + '"chain B and resi 40-60", or the residue labels themselves -- or coarsen the '
+      + 'sweep.');
+  }
+
   const rows = [];
   for (const radius of radii) {
     // Rotation about the axis preserves distance from it, so translating
@@ -1019,10 +1054,11 @@ ACTIONS.fit = (request) => {
     const shifted = offsetComponent(rotor, radial.direction, radius - radial.distance);
     const scorer = new GeometricScorer();
     scorer.prepare(shifted, axle, axis);
+    const outward = translateBy(scaled(radial.direction, radius - radial.distance));
     for (const turn of turns) {
       for (const rise of rises) {
         const point = scorer.score(turn, rise);
-        rows.push({
+        const row = {
           radius: round(radius, 3),
           turn: round(turn, 3),
           rise: round(rise, 3),
@@ -1030,15 +1066,46 @@ ACTIONS.fit = (request) => {
           bsa: point.bsa,
           contacts: point.contacts,
           clashes: point.clashes,
-        });
+        };
+        if (wanted.length) {
+          // The same matrix `place` composes for these three numbers, so what a
+          // requirement is measured on is the arrangement that gets written --
+          // the same guarantee the packing score already has.
+          const matrix = mul(turnAbout(axis.direction, axis.point, turn, rise), outward);
+          measureRequirements(wanted, matrix, row, point.clashes);
+        }
+        rows.push(row);
       }
     }
   }
 
   const byScore = [...rows].sort((a, b) => a.score - b.score);
   const clear = byScore.filter((row) => !row.clashes);
+  const meeting = wanted.length ? byScore.filter((row) => row.meets) : byScore;
+  const clearAndMeeting = wanted.length ? clear.filter((row) => row.meets) : clear;
   const keep = Math.max(1, Math.min(Number(request.keep) || 5, 40));
-  const chosen = clear.length ? clear[0] : null;
+  const chosen = clearAndMeeting.length ? clearAndMeeting[0] : null;
+
+  // What `top` is a ranking of, in order of how much of what was asked for its
+  // rows satisfy. Named in the reply rather than left to be inferred, because a
+  // shortlist of arrangements that fail the requirement reads exactly like one
+  // of arrangements that pass.
+  let ranked;
+  if (clearAndMeeting.length) {
+    ranked = { rows: clearAndMeeting,
+               of: wanted.length ? 'clash-free, and meets every requirement' : 'clash-free' };
+  } else if (wanted.length && meeting.length) {
+    ranked = { rows: meeting, of: 'meets every requirement -- but every one of these clashes' };
+  } else if (clear.length) {
+    ranked = { rows: clear,
+               of: wanted.length ? 'clash-free -- NONE of these meets the requirements'
+                 : 'clash-free' };
+  } else {
+    ranked = { rows: byScore,
+               of: wanted.length
+                 ? 'every arrangement -- none is clash-free and none meets the requirements'
+                 : 'every arrangement -- none of them is clash-free' };
+  }
 
   const reply = {
     swept: {
@@ -1061,12 +1128,24 @@ ACTIONS.fit = (request) => {
     clash_free: clear.length,
     best: byScore[0],
     best_clear: chosen,
-    top: (clear.length ? clear : byScore).slice(0, keep),
+    top: ranked.rows.slice(0, keep),
+    top_is: ranked.of,
     note: 'ranked by the same packing score the rotational landscape uses -- buried area '
       + 'against overlap, in arbitrary units, lower is better packed. It is geometry, not '
       + 'an energy: it says which arrangements pack, and nothing about whether an interface '
       + 'designed there would bind. Nothing has been designed yet either way.',
   };
+
+  if (wanted.length) {
+    reply.required = wanted.map((need) => reportRequirement(need, total));
+    reply.meets_requirements = meeting.length;
+    reply.clash_free_and_meets = clearAndMeeting.length;
+    reply.best_clear_means = 'the best-packing arrangement that is clash-free AND meets '
+      + 'every requirement';
+    // What the sweep would have returned had nothing been required, so the cost
+    // of the criteria in packing is visible rather than a thing to take on trust.
+    reply.best_ignoring_requirements = clear.length ? clear[0] : null;
+  }
 
   // The winner applied by `place` itself, so the file and the numbers cannot
   // disagree about what was chosen. Written even when nothing is clash-free --
@@ -1074,7 +1153,7 @@ ACTIONS.fit = (request) => {
   // reply shaped one way when it succeeds and another when it does not is a
   // branch every caller has to get right, and the clash count travels with the
   // file either way.
-  const applied = chosen || byScore[0];
+  const applied = chosen || ranked.rows[0];
   const placed = ACTIONS.place({
     structure: request.structure,
     move,
@@ -1086,16 +1165,359 @@ ACTIONS.fit = (request) => {
   reply.pdb = placed.pdb;
   reply.fit = placed.fit;
   reply.chose = applied;
-  reply.verdict = chosen
-    ? `${clear.length} of ${total} arrangements are clash-free; the best packs at `
-      + `${chosen.score} with ${chosen.bsa} square Angstroms buried, at radius `
-      + `${chosen.radius}, turned ${chosen.turn}°${chosen.rise ? `, risen ${chosen.rise} Å` : ''}.`
-    : `none of the ${total} arrangements swept is free of clashes; the best still has `
-      + `${byScore[0].clashes} overlapping atom pairs, and that is what has been written. `
-      + 'Widen the radius range outwards, or add a rise sweep -- a part can be clear only '
-      + 'at the right height.';
+  reply.verdict = verdictOf({ chosen, wanted, total, clear, meeting, clearAndMeeting, byScore });
   return reply;
 };
+
+/** What the sweep came to, in one paragraph, with the reason when it is bad news. */
+function verdictOf({ chosen, wanted, total, clear, meeting, clearAndMeeting, byScore }) {
+  if (chosen) {
+    return `${clear.length} of ${total} arrangements are clash-free`
+      + (wanted.length ? ` and ${clearAndMeeting.length} of those meet every requirement` : '')
+      + `; the best packs at ${chosen.score} with ${chosen.bsa} square Angstroms buried, at `
+      + `radius ${chosen.radius}, turned ${chosen.turn}°`
+      + `${chosen.rise ? `, risen ${chosen.rise} Å` : ''}.`;
+  }
+  if (wanted.length && !meeting.length) {
+    return `nothing in the ${total} arrangements swept meets what was asked. `
+      + `${unmetRequirements(wanted, total)} The best arrangement the sweep did find has `
+      + 'been written anyway, with what it measures, so you can see how far off it is -- '
+      + 'but it does NOT meet the requirement, and running the same sweep again will give '
+      + 'the same answer.';
+  }
+  if (wanted.length) {
+    return `${meeting.length} of ${total} arrangements meet every requirement and not one `
+      + `of them is clash-free; the best still has ${meeting[0].clashes} overlapping atom `
+      + 'pairs, and that is what has been written. Widen the radius range outwards, or add '
+      + 'a rise sweep -- a part can be clear only at the right height.';
+  }
+  return `none of the ${total} arrangements swept is free of clashes; the best still has `
+    + `${byScore[0].clashes} overlapping atom pairs, and that is what has been written. `
+    + 'Widen the radius range outwards, or add a rise sweep -- a part can be clear only '
+    + 'at the right height.';
+}
+
+// Measuring a requirement is a double loop over two sets of heavy atoms, once
+// per arrangement, so the cost is pairs times arrangements. Named residues are
+// a few hundred pairs an arrangement and free; two whole chains of a motor over
+// a fine sweep is hundreds of millions, and is refused with the spelling that
+// is not.
+const REQUIREMENT_PAIRS = 6e8;
+
+/**
+ * The criteria an arrangement has to meet, read once, measured on all of them.
+ *
+ * Each side is named the way `measure_interface` names one -- chain ids, a
+ * selection expression, or a list of residue labels -- so a requirement is
+ * written in the same vocabulary used to measure the thing afterwards, and the
+ * reply says which way each side was read.
+ *
+ * Two rules, and both are about what the question means rather than about the
+ * implementation. A side has to be wholly on the part that moves or wholly on
+ * the part that stays: a group straddling the two is half carried by the
+ * arrangement and half not, so its distance to anything has no single value.
+ * And the two sides may not overlap, for the reason `measure_interface` gives --
+ * the distance from a thing to itself is zero in every arrangement.
+ */
+function requirementsOf(structure, given, move) {
+  if (given === undefined || given === null) return [];
+  const list = Array.isArray(given) ? given : [given];
+  if (!list.length) return [];
+  const moving = new Set(move);
+  const labels = new Set();
+  return list.map((raw, index) => {
+    const what = list.length > 1 ? `require[${index}]` : 'require';
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Fault(`\`${what}\` is an object naming two sides and what has to be true `
+        + 'of them: {"between": ["A45"], "and": ["B12"], "max_distance": 6}');
+    }
+    if (raw.between === undefined || raw.between === null || raw.between === ''
+      || raw.and === undefined || raw.and === null || raw.and === '') {
+      throw new Fault(`\`${what}\` needs both sides: \`between\` and \`and\``);
+    }
+    const left = sideOf(structure, raw.between, `${what}.between`);
+    const right = sideOf(structure, raw.and, `${what}.and`);
+    const shared = left.residues.filter((i) => right.residues.includes(i));
+    if (shared.length) {
+      throw new Fault(`\`${what}\` has ${shared.length} residue`
+        + `${shared.length > 1 ? 's' : ''} on both sides `
+        + `(${labelsFor(structure, shared.slice(0, 4)).join(', ')}`
+        + `${shared.length > 4 ? ', …' : ''}). A distance is between two parts that do `
+        + 'not overlap.');
+    }
+
+    const minDistance = number(raw.min_distance, null);
+    const maxDistance = number(raw.max_distance, null);
+    const minContacts = number(raw.min_contacts, null);
+    const cutoff = number(raw.cutoff, 4.5);
+    if (minDistance === null && maxDistance === null && minContacts === null) {
+      throw new Fault(`\`${what}\` does not say what has to be true. Give at least one of `
+        + '`max_distance` (they come at least this close), `min_distance` (they stay at '
+        + 'least this far apart) or `min_contacts` (this many heavy-atom pairs within '
+        + '`cutoff`).');
+    }
+    if (minDistance !== null && !(minDistance >= 0)) {
+      throw new Fault(`\`${what}.min_distance\` is a distance in angstroms`);
+    }
+    if (maxDistance !== null && !(maxDistance > 0)) {
+      throw new Fault(`\`${what}.max_distance\` is a distance in angstroms, above zero`);
+    }
+    if (minDistance !== null && maxDistance !== null && minDistance > maxDistance) {
+      throw new Fault(`\`${what}\` asks for a distance of at least ${minDistance} Å and at `
+        + `most ${maxDistance} Å, which nothing can be`);
+    }
+    if (minContacts !== null && !(minContacts > 0 && Number.isInteger(minContacts))) {
+      throw new Fault(`\`${what}.min_contacts\` is a whole number of atom pairs, one or more`);
+    }
+    if (!(cutoff > 0 && cutoff <= 20)) {
+      throw new Fault(`\`${what}.cutoff\` is in angstroms, up to 20`);
+    }
+
+    // Which side the arrangement carries. One of each is the useful case, and
+    // the only one where the measurement changes across the sweep at all; both
+    // sides on one part is a constant, which is computed once and reported
+    // plainly rather than filtered on as though it had discriminated.
+    const leftMoves = sideMoves(structure, left, moving, `${what}.between`);
+    const rightMoves = sideMoves(structure, right, moving, `${what}.and`);
+    const atomsOf = (part) => {
+      const xyz = [];
+      for (const residue of part.residues) {
+        const res = structure.residues[residue];
+        if (res.kind === Kind.WATER) continue;
+        for (let i = res.start; i <= res.end; i++) {
+          if (structure.element[i] === 1) continue;    // heavy atoms only
+          xyz.push(structure.x[i], structure.y[i], structure.z[i]);
+        }
+      }
+      if (!xyz.length) throw new Fault(`\`${what}\`: ${part.label} has no heavy atoms`);
+      return Float64Array.from(xyz);
+    };
+    const leftAtoms = atomsOf(left);
+    const rightAtoms = atomsOf(right);
+
+    // `partOf` labels a list of residues by how many there are, which is the
+    // right thing in a reply about one interface and useless as the name of a
+    // requirement: "1 named residues to 1 named residues" identifies nothing,
+    // and two requirements written that way are indistinguishable. A side given
+    // as labels is named by its labels.
+    const nameOf = (part, value) => {
+      if (!Array.isArray(value)) return part.label;
+      const names = labelsFor(structure, part.residues);
+      return names.length > 6 ? `${names.slice(0, 6).join('+')}+…` : names.join('+');
+    };
+    const leftName = nameOf(left, raw.between);
+    const rightName = nameOf(right, raw.and);
+    let label = `${leftName} to ${rightName}`;
+    if (labels.has(label)) label = `${label} #${index + 1}`;
+    labels.add(label);
+
+    const need = {
+      label,
+      between: leftName,
+      and: rightName,
+      read_as: { between: left.how, and: right.how },
+      carried_by_the_arrangement: leftMoves && rightMoves ? 'both sides'
+        : leftMoves ? 'between' : rightMoves ? 'and' : 'neither side',
+      asked: {
+        min_distance: minDistance,
+        max_distance: maxDistance,
+        min_contacts: minContacts,
+        cutoff,
+      },
+      min_distance: minDistance,
+      max_distance: maxDistance,
+      min_contacts: minContacts,
+      cutoff,
+      // The moving side is the one the matrix is applied to. Which of the two
+      // it was does not matter past here, because a distance is symmetric.
+      moving: leftMoves || !rightMoves ? leftAtoms : rightAtoms,
+      fixed: leftMoves || !rightMoves ? rightAtoms : leftAtoms,
+      constant: null,
+      met: 0,
+      met_and_clear: 0,
+      closest: Infinity,
+      furthest: 0,
+      most_contacts: 0,
+    };
+    // Both sides on the same part: the arrangement moves them together, or
+    // moves neither, so there is one value and it holds everywhere.
+    if (leftMoves === rightMoves) {
+      need.constant = approachOf(need.moving, null, need.fixed, cutoff);
+    }
+    return need;
+  });
+}
+
+/** One side of a requirement, with the hint `partOf` cannot give on its own. */
+function sideOf(structure, value, what) {
+  try {
+    return partOf(structure, value, what);
+  } catch (error) {
+    if (error instanceof Fault && typeof value === 'string'
+      && /^[A-Za-z]\w*\d+(\s*[, ]\s*[A-Za-z]\w*\d+)*$/.test(value.trim())) {
+      const list = value.trim().split(/\s*[, ]\s*/).filter(Boolean);
+      throw new Fault(`${error.message} If "${value}" is meant to be residue `
+        + `label${list.length > 1 ? 's' : ''}, pass ${JSON.stringify(list)} -- a list, `
+        + 'not a string -- or write it as a selection, "chain A and resi 45".');
+    }
+    throw error;
+  }
+}
+
+/** Does the arrangement carry this side? All of it, or none of it. */
+function sideMoves(structure, part, moving, what) {
+  let moves = 0;
+  let stays = 0;
+  for (const residue of part.residues) {
+    const chain = structure.chains[structure.residues[residue].chainIndex];
+    if (chain && moving.has(chain.id)) moves++; else stays++;
+  }
+  if (moves && stays) {
+    throw new Fault(`\`${what}\` has ${moves} residue${moves > 1 ? 's' : ''} on the part `
+      + `that moves and ${stays} on the part that stays. Half of it would be carried by `
+      + 'the arrangement and half would not, so its distance to anything has no single '
+      + 'value. Name a side that is all on one part.');
+  }
+  return moves > 0;
+}
+
+/**
+ * The closest the two sides come, and how many pairs touch, with the moving
+ * side transformed.
+ *
+ * Every pair, rather than a cell list: the closest approach has to be exact at
+ * any separation -- `max_distance: 12` on two parts forty angstroms apart is a
+ * question with an answer, and a cell list only finds what is inside one cell.
+ * The cost is bounded by refusing the sweep up front instead.
+ */
+function approachOf(moving, matrix, fixed, cutoff) {
+  let nearest = Infinity;
+  let contacts = 0;
+  const limit = cutoff * cutoff;
+  for (let i = 0; i < moving.length; i += 3) {
+    let x = moving[i];
+    let y = moving[i + 1];
+    let z = moving[i + 2];
+    if (matrix) {
+      const px = x;
+      const py = y;
+      const pz = z;
+      x = matrix[0] * px + matrix[4] * py + matrix[8] * pz + matrix[12];
+      y = matrix[1] * px + matrix[5] * py + matrix[9] * pz + matrix[13];
+      z = matrix[2] * px + matrix[6] * py + matrix[10] * pz + matrix[14];
+    }
+    for (let j = 0; j < fixed.length; j += 3) {
+      const dx = x - fixed[j];
+      const dy = y - fixed[j + 1];
+      const dz = z - fixed[j + 2];
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < nearest) nearest = d;
+      if (d <= limit) contacts++;
+    }
+  }
+  return { distance: Math.sqrt(nearest), contacts };
+}
+
+/** Does one arrangement meet one requirement? */
+function metBy(need, got) {
+  if (need.max_distance !== null && !(got.distance <= need.max_distance)) return false;
+  if (need.min_distance !== null && !(got.distance >= need.min_distance)) return false;
+  if (need.min_contacts !== null && !(got.contacts >= need.min_contacts)) return false;
+  return true;
+}
+
+/** Every requirement, measured on one arrangement and recorded on its row. */
+function measureRequirements(wanted, matrix, row, clashes) {
+  row.measured = {};
+  row.meets = true;
+  for (const need of wanted) {
+    const got = need.constant || approachOf(need.moving, matrix, need.fixed, need.cutoff);
+    if (metBy(need, got)) {
+      need.met++;
+      if (!clashes) need.met_and_clear++;
+    } else {
+      row.meets = false;
+    }
+    if (got.distance < need.closest) need.closest = got.distance;
+    if (got.distance > need.furthest) need.furthest = got.distance;
+    if (got.contacts > need.most_contacts) need.most_contacts = got.contacts;
+    row.measured[need.label] = { distance: round(got.distance, 3), contacts: got.contacts };
+  }
+}
+
+/** One requirement, and what the whole sweep had to say about it. */
+function reportRequirement(need, total) {
+  const conditions = [];
+  if (need.max_distance !== null) conditions.push(`within ${need.max_distance} Å`);
+  if (need.min_distance !== null) conditions.push(`at least ${need.min_distance} Å apart`);
+  if (need.min_contacts !== null) {
+    conditions.push(`${need.min_contacts} or more heavy-atom pairs within ${need.cutoff} Å`);
+  }
+  let verdict;
+  if (need.constant) {
+    verdict = 'both sides of this are on the same part, so the arrangement moves them '
+      + `together and it reads the same in every one of the ${total}: `
+      + `${round(need.constant.distance, 2)} Å apart, ${need.constant.contacts} pair`
+      + `${need.constant.contacts === 1 ? '' : 's'} within ${need.cutoff} Å. It is met `
+      + `${need.met ? 'everywhere' : 'nowhere'}, and it cannot tell arrangements apart.`;
+  } else if (!need.met) {
+    verdict = `NOT MET by any of the ${total} arrangements. The closest they come is `
+      + `${round(need.closest, 2)} Å, the furthest ${round(need.furthest, 2)} Å, with at `
+      + `most ${need.most_contacts} pair${need.most_contacts === 1 ? '' : 's'} within `
+      + `${need.cutoff} Å. Relax this, or sweep somewhere it could be true -- the same `
+      + 'sweep will give the same answer.';
+  } else if (!need.met_and_clear) {
+    verdict = `met by ${need.met} of ${total} arrangements, every one of which clashes. `
+      + 'This requirement and a clear fit are not both available in this sweep.';
+  } else {
+    verdict = `met by ${need.met} of ${total} arrangements, ${need.met_and_clear} of them `
+      + 'clash-free.';
+  }
+  return {
+    requirement: `${need.between} and ${need.and}: ${conditions.join(', and ')}`,
+    label: need.label,
+    read_as: need.read_as,
+    carried_by_the_arrangement: need.carried_by_the_arrangement,
+    asked: need.asked,
+    met: need.met,
+    met_and_clear: need.met_and_clear,
+    across_the_sweep: {
+      closest: Number.isFinite(need.closest) ? round(need.closest, 3) : null,
+      furthest: round(need.furthest, 3),
+      most_contacts: need.most_contacts,
+    },
+    verdict,
+  };
+}
+
+/** Which requirement excluded everything, and by how far, in one sentence each. */
+function unmetRequirements(wanted, total) {
+  const unmet = wanted.filter((need) => !need.met);
+  if (!unmet.length) {
+    return `Every requirement is met by some arrangement, but no single one of the ${total} `
+      + 'meets them all at once: they are in conflict rather than merely tight.';
+  }
+  return unmet.map((need) => {
+    const bits = [];
+    if (need.max_distance !== null && !(need.closest <= need.max_distance)) {
+      bits.push(`${need.between} never comes within ${need.max_distance} Å of ${need.and} `
+        + `(closest ${round(need.closest, 2)} Å)`);
+    }
+    if (need.min_distance !== null && !(need.furthest >= need.min_distance)) {
+      bits.push(`${need.between} is never ${need.min_distance} Å clear of ${need.and} `
+        + `(furthest ${round(need.furthest, 2)} Å)`);
+    }
+    if (need.min_contacts !== null && !(need.most_contacts >= need.min_contacts)) {
+      bits.push(`${need.between} never makes ${need.min_contacts} contacts with `
+        + `${need.and} (most ${need.most_contacts})`);
+    }
+    if (!bits.length) {
+      bits.push(`no arrangement satisfies all of "${need.label}" at once (closest `
+        + `${round(need.closest, 2)} Å, at most ${need.most_contacts} contacts)`);
+    }
+    return `${bits.join('; ')}.`;
+  }).join(' ');
+}
 
 /** One axis of the sweep, from {min, max, step} or a sensible default. */
 function sweepOf(given, low, high, step, what) {
@@ -1668,6 +2090,571 @@ const BVS_BANDS = {
 /** Which elements count as donors to a metal in a protein. */
 const METAL_DONORS = new Set(['O', 'N', 'S']);
 
+/* --------------------------------------------- putting an ion in a file
+
+   Everything above that wants an ion wants it to be in the coordinates
+   already. `metal_site` refuses a file with no ion in it and says so in those
+   words; PLACER's `ligand` protocol re-places a ligand that is already there
+   and cannot dock a new one; an RFdiffusion3 or RFdiffusionAA spec names a
+   residue that the file has to contain. And nothing in this build could put
+   one there. A backbone comes back from a model that cannot see ligands, so
+   the site it was asked to hold has no metal in it, and the only way to get a
+   coordinated ion was to find a deposited structure that happened to have one
+   -- which is why the record holds a measurement of E-cadherin's calcium and
+   none of a design's.
+
+   So: one atom, at a point you name, written as a HETATM record the readers
+   downstream recognise. Nothing here designs, docks or scores anything. What
+   it does do is refuse a placement that cannot be right, which needs an ion's
+   own idea of too close -- a donor at 2.4 A is the point of the exercise and
+   is well inside the 2.5 A this file calls an overlap everywhere else.      */
+
+/**
+ * The ions this can place: the element symbol its record carries, and the
+ * formal charge for columns 79-80.
+ *
+ * One atom each. SO4, PO4 and IO3 are ions to the structure reader and are not
+ * one atom, so they are refused by name through MOLECULAR_IONS; a name in
+ * neither table has no element symbol here, and that is the thing that must
+ * not be guessed. `CA` is calcium in a HETATM record and an alpha carbon in an
+ * ATOM record, told apart by the element column and by nothing else, and every
+ * reader downstream of this file believes that column.
+ *
+ * Every name here is one that `IONS` in web/src/core/structure.js classifies
+ * as an ion, so what is written reads back as an ion rather than as an unknown
+ * single-atom ligand. `tools/check_agent.mjs` holds the table against the
+ * reader's own list, against the elements this build knows, and against the
+ * bond-valence parameters above, which carry the same formal charges.
+ */
+const PLACEABLE_IONS = {
+  LI: { element: 'LI', charge: 1 },
+  NA: { element: 'NA', charge: 1 },
+  K: { element: 'K', charge: 1 },
+  RB: { element: 'RB', charge: 1 },
+  CS: { element: 'CS', charge: 1 },
+  MG: { element: 'MG', charge: 2 },
+  CA: { element: 'CA', charge: 2 },
+  SR: { element: 'SR', charge: 2 },
+  BA: { element: 'BA', charge: 2 },
+  MN: { element: 'MN', charge: 2 },
+  FE2: { element: 'FE', charge: 2 },
+  FE3: { element: 'FE', charge: 3 },
+  CO: { element: 'CO', charge: 2 },
+  NI: { element: 'NI', charge: 2 },
+  CU1: { element: 'CU', charge: 1 },
+  CU: { element: 'CU', charge: 2 },
+  ZN: { element: 'ZN', charge: 2 },
+  CD: { element: 'CD', charge: 2 },
+  HG: { element: 'HG', charge: 2 },
+  AL: { element: 'AL', charge: 3 },
+  AG: { element: 'AG', charge: 1 },
+  F: { element: 'F', charge: -1 },
+  CL: { element: 'CL', charge: -1 },
+  BR: { element: 'BR', charge: -1 },
+  IOD: { element: 'I', charge: -1 },
+};
+
+/** Ions the reader calls ions and this will not place, because they are molecules. */
+const MOLECULAR_IONS = {
+  SO4: 'sulfate, five atoms', PO4: 'phosphate, five atoms', IO3: 'iodate, four atoms',
+};
+
+/** Where `metal_site` looks for donors by default, and so where this counts them. */
+const DONOR_CUTOFF = 3.0;
+
+/** How far out the nearest-atom list in the reply reaches. */
+const ION_NEIGHBOURHOOD = 6.0;
+
+/**
+ * Put one ion in a structure, at the centroid of something you name or at
+ * coordinates you give.
+ *
+ * The position is the whole argument, and there are two ways to say it because
+ * there are two things people mean. `at` is a selection and the ion goes to
+ * its centroid -- which is how a site gets built, by naming the groups that
+ * are meant to hold it. `position` is three numbers, for a point measured
+ * somewhere else: the middle of a pore, a point on an axis, a spot read off a
+ * density map.
+ *
+ * `at` is the one place in this file where a selection is NOT expanded to
+ * whole residues. The centroid of residue 45 is a point in the middle of
+ * residue 45, backbone included, and that is not where its carboxylate holds a
+ * calcium -- so "resi 45 and name OD1,OD2" has to mean those two oxygens. The
+ * reply says how many atoms were averaged, for exactly that reason.
+ *
+ * A placement that clashes is refused rather than written, and the refusal
+ * names the atoms. Two floors, because an ion is not a protein atom: a donor
+ * is MEANT to come close, so O, N and S are refused only below the distance at
+ * which one bond would carry the ion's entire formal charge, and everything
+ * else is refused below the overlap distance the rest of this file uses. That
+ * is a test of whether the placement is possible, not of whether the site is
+ * any good; what reads the geometry is `metal_site`, on the file this writes.
+ */
+ACTIONS.place_ion = (request) => {
+  const structure = parse(request);
+  const given = String(request.ion || '').trim().toUpperCase();
+  if (!given) {
+    throw new Fault('`ion` is which ion to place, by the residue name it will carry in the '
+      + 'coordinates: `CA` for a calcium, `ZN` for a zinc, `MG`. That is the same name '
+      + '`metal_site`, `score_site` and a design spec take afterwards.');
+  }
+  const ambiguous = AMBIGUOUS_IONS[given];
+  if (ambiguous) {
+    throw new Fault(`${given} does not say which oxidation state this is, and the record `
+      + `this writes carries a formal charge: write ${ambiguous.join(' or ')}. Refused `
+      + 'rather than guessed, for the same reason `metal_site` refuses to score one: the '
+      + 'two differ in R0, so a shell built around the wrong one is read against the wrong '
+      + 'parameters and nothing in the answer would say so.');
+  }
+  const ion = PLACEABLE_IONS[given];
+  if (!ion) {
+    const molecule = MOLECULAR_IONS[given];
+    throw new Fault(molecule
+      ? `${given} is ${molecule}, and this writes ONE atom. A molecule has a conformation `
+        + 'as well as a position, which is a docking problem and not a placement: bring it '
+        + 'in from a structure that already holds it with `merge_structures`.'
+      : `this cannot place ${given}. It places the single-atom ions it has an element `
+        + `symbol for: ${Object.keys(PLACEABLE_IONS).join(', ')}. The element column is not `
+        + 'guessed from a residue name, because `CA` is calcium in a HETATM record and an '
+        + 'alpha carbon in an ATOM record and that column is what tells them apart.');
+  }
+
+  const at = ionTarget(structure, request);
+  const floors = ionFloors(given);
+  const near = ionNeighbours(structure, at.point, floors);
+
+  if (near.clashes.length) {
+    const named = near.clashes.slice(0, 6)
+      .map((hit) => `${hit.residue} ${hit.residue_name} ${hit.atom} at ${hit.distance} A `
+        + `(floor ${hit.floor})`)
+      .join(', ');
+    throw new Fault(`${given} at ${at.label} is too close to ${near.clashes.length} atom`
+      + `${near.clashes.length === 1 ? '' : 's'}: ${named}`
+      + `${near.clashes.length > 6 ? `, and ${near.clashes.length - 6} more` : ''}. `
+      + 'Nothing is written. '
+      + (floors
+        ? `A donor is allowed in to ${floors.floor_note}, which is where one bond would `
+          + `carry all ${floors.charge} of ${floors.label}'s formal charge; everything `
+          + `else is allowed in to ${CLASH} A.`
+        : `Every atom is held off to ${CLASH} A: this build has no bond-valence `
+          + `parameters for ${given}, so it has no donor distance for it either.`)
+      + ionHint(at));
+  }
+
+  const chain = ionChain(structure, at, near);
+  const seq = ionSeq(structure);
+  const label = `${chain.id}-${given}-${seq}`;
+  const record = hetatmLine({
+    serial: ionSerial(structure), atom: ion.element, element: ion.element,
+    residue: given, chain: chain.id, seq, point: at.point, charge: ion.charge,
+  });
+
+  // The original file with one record added, rather than a rewritten copy:
+  // HELIX, SHEET, CONECT and every serial number survive, because the only
+  // thing wrong with the file was that it had no ion in it. An mmCIF source --
+  // which is what the RCSB hands back, so it is the common case and not an
+  // edge one -- has no HETATM record to splice, so it is written out as PDB
+  // first and the reply says so.
+  const text = String((request.structure || {}).text || '');
+  const asPdb = structure.format === 'pdb'
+    ? text
+    : writePDB([{ structure, mask: null, matrix: null }],
+               { title: `proteinCAD place_ion: ${structure.name}` });
+  const pdb = withAtomLine(asPdb, record, chain.id);
+  if (!pdb) {
+    throw new Fault(`this file has no atom record in chain ${chain.id} to write after, `
+      + 'so there is nowhere to put the ion that keeps it in one chain');
+  }
+
+  const already = structure.residues.filter((res) =>
+    (res.kind === Kind.ION || res.kind === Kind.LIGAND) && res.name.toUpperCase() === given);
+  const reply = {
+    pdb,
+    ion: { label, name: given, element: ion.element, formal_charge: ion.charge,
+           chain: chain.id, seq, chain_from: chain.why },
+    position: at.point.map((v) => round(v, 3)),
+    where: { how: at.how, asked: at.label, read_as: at.read_as,
+             atoms_averaged: at.atoms || null, residues: at.residues },
+    nearest: near.nearest,
+    donors_within: {
+      cutoff: DONOR_CUTOFF,
+      count: near.donors.length,
+      residues: [...new Set(near.donors.map((hit) => hit.residue))],
+      elements: near.donors.map((hit) => hit.element),
+    },
+    clashes: 0,
+    clash_rule: {
+      donor: floors ? floors.per_donor : null,
+      everything_else: CLASH,
+      why: 'A donor is meant to be close. A metal-oxygen bond runs about 2.0 to 2.5 A, '
+        + `inside the ${CLASH} A this build calls an overlap everywhere else, so O, N and S `
+        + 'are refused only below the distance at which ONE '
+        + "bond would carry the ion's whole formal charge -- R0 - 0.37 ln(z), from the "
+        + 'Brese & O\'Keeffe parameters `metal_site` sums -- and every other element is '
+        + `refused below ${CLASH} A. Clear here means the placement is possible. Whether `
+        + 'the shell is any good is a different question, and `metal_site` is what answers '
+        + 'it.',
+    },
+    note: 'an ion put where you said, and nothing more: no model chose this point, nothing '
+      + 'was docked, no side chain moved to meet it. Read the site with `metal_site` on '
+      + 'this file -- it is the tool that says whether the shell coordinates and whether it '
+      + 'spans both sides of a hinge.',
+  };
+  if (structure.format !== 'pdb') {
+    reply.rewritten_as_pdb = true;
+    reply.rewritten_why = `${structure.name} is ${structure.format.toUpperCase()}, which `
+      + 'has no HETATM record to add one to, so the file this writes is the structure in '
+      + 'PDB form with the ion in it. Secondary structure is computed on load either way; '
+      + 'what is lost is anything else the original carried.';
+  }
+  if (already.length) {
+    reply.already_held = already.map((res) =>
+      `${(structure.chains[res.chainIndex] || {}).id || '?'}-${res.name}-${res.seq}`);
+    reply.name_it_in_full = `this file now holds ${already.length + 1} of ${given}, so `
+      + `\`metal_site\` will refuse the bare name and ask which: give it ${label}.`;
+  }
+  reply.verdict = ionVerdict(given, label, at, near, floors);
+  return reply;
+};
+
+/** Where the ion goes: a centroid of something named, or coordinates given. */
+function ionTarget(structure, request) {
+  const position = request.position;
+  const at = request.at;
+  const hasPosition = position !== undefined && position !== null && position !== '';
+  const hasAt = at !== undefined && at !== null && at !== '';
+  if (hasPosition && hasAt) {
+    throw new Fault('`at` and `position` are two answers to one question. Give the '
+      + 'selection whose centroid the ion goes to, or the coordinates, not both.');
+  }
+  if (!hasPosition && !hasAt) {
+    throw new Fault('say where the ion goes: `at`, a selection whose centroid is used -- '
+      + '"resi 45,69,100 and sidechain", or the residue labels as a LIST, '
+      + '["A45", "A69"] -- or `position`, three numbers in angstroms.');
+  }
+
+  if (hasPosition) {
+    const xyz = Array.isArray(position) ? position.map(Number) : [];
+    if (xyz.length !== 3 || xyz.some((v) => !Number.isFinite(v))) {
+      throw new Fault('`position` is three numbers in angstroms, [x, y, z], not '
+        + `${JSON.stringify(position)}`);
+    }
+    return { how: 'position', point: xyz, atoms: 0, residues: [],
+             label: `[${xyz.map((v) => round(v, 3)).join(', ')}]`,
+             read_as: 'the coordinates as given' };
+  }
+
+  const found = ionAtoms(structure, at);
+  const sum = [0, 0, 0];
+  let atoms = 0;
+  const residues = new Set();
+  for (let i = 0; i < structure.atomCount; i++) {
+    if (!found.mask[i] || structure.element[i] === ELEMENT_H) continue;
+    sum[0] += structure.x[i];
+    sum[1] += structure.y[i];
+    sum[2] += structure.z[i];
+    atoms++;
+    residues.add(structure.residueIndex[i]);
+  }
+  if (!atoms) {
+    throw new Fault(`\`at\` (${found.label}) has no heavy atoms in it, so it has no `
+      + 'centroid to put an ion at');
+  }
+  return {
+    how: 'centroid',
+    point: sum.map((v) => v / atoms),
+    atoms,
+    residues: labelsFor(structure, [...residues]),
+    label: found.label,
+    read_as: found.read_as,
+  };
+}
+
+/**
+ * Which atoms `at` names -- atoms, not residues.
+ *
+ * Chain ids and a list of residue labels mean whole residues, as they do
+ * everywhere else here. A selection expression does not: it means the atoms it
+ * selects, so that `name OD1,OD2` can put the ion where the carboxylate is
+ * rather than in the middle of the residue that carries it.
+ */
+function ionAtoms(structure, value) {
+  const present = new Set(structure.chains.map((chain) => chain.id));
+  const ids = asked(value);
+  if (ids && ids.length && ids.every((id) => present.has(id))) {
+    return {
+      mask: maskOfChains(structure, ids),
+      read_as: 'chains, whole',
+      label: `chain${ids.length > 1 ? 's' : ''} ${ids.join(', ')}`,
+    };
+  }
+  if (Array.isArray(value)) {
+    const residues = labelResidues(structure, value);
+    return {
+      mask: maskOfResidues(structure, residues),
+      read_as: 'residue labels, whole residues',
+      label: labelsFor(structure, residues).join('+'),
+    };
+  }
+  let mask;
+  try {
+    mask = select(structure, String(value));
+  } catch (error) {
+    if (error instanceof SelectionError) {
+      throw new Fault('`at` is neither chains of this structure nor a selection it '
+        + `understands. It has ${[...present].join(', ')}, and as a selection: `
+        + `${error.message}. One residue is a LIST -- ["A45"] -- because the selection `
+        + 'language has no bare-label form.');
+    }
+    throw error;
+  }
+  let any = 0;
+  for (let i = 0; i < mask.length; i++) any += mask[i];
+  if (!any) throw new Fault(`nothing in this structure matches \`at\`: "${value}"`);
+  return {
+    mask,
+    read_as: 'selection, at atom level: the centroid is over the atoms it names, not over '
+      + 'their whole residues',
+    label: String(value),
+  };
+}
+
+/** An atom mask over whole residues, by residue index. */
+function maskOfResidues(structure, residues) {
+  const mask = new Uint8Array(structure.atomCount);
+  for (const index of residues) {
+    const res = structure.residues[index];
+    if (!res) continue;
+    for (let i = res.start; i <= res.end; i++) mask[i] = 1;
+  }
+  return mask;
+}
+
+/**
+ * How close an atom may come to this ion before the placement is impossible.
+ *
+ * For a donor, the distance at which a single bond would carry the ion's whole
+ * formal charge: R0 - B ln(z), inverting the bond valence `metal_site` sums.
+ * Deliberately permissive -- Ca-O comes out at 1.71 A against a real bond of
+ * about 2.4 A -- because this is the line below which no chemistry exists, not
+ * the band a good site sits in. Judging the geometry is `metal_site`'s job and
+ * doing it twice, differently, is how two tools come to disagree about one
+ * file.
+ */
+function ionFloors(name) {
+  const parameters = BOND_VALENCE[name];
+  if (!parameters || !(parameters.charge > 0)) return null;
+  const per = {};
+  for (const [element, R0] of Object.entries(parameters.R0)) {
+    per[element] = round(R0 - BOND_VALENCE_B * Math.log(parameters.charge), 2);
+  }
+  return {
+    per_donor: per,
+    charge: parameters.charge,
+    label: parameters.label,
+    floor_note: Object.entries(per).map(([element, d]) => `${d} A for ${element}`).join(', '),
+  };
+}
+
+/** What is around a point: the nearest atoms, the donors, and anything too close. */
+function ionNeighbours(structure, point, floors) {
+  const nearest = [];
+  const clashes = [];
+  const donors = [];
+  for (let i = 0; i < structure.atomCount; i++) {
+    if (structure.element[i] === ELEMENT_H) continue;
+    const dx = structure.x[i] - point[0];
+    const dy = structure.y[i] - point[1];
+    const dz = structure.z[i] - point[2];
+    const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (distance > ION_NEIGHBOURHOOD) continue;
+    const res = structure.residueOfAtom(i);
+    const chain = structure.chains[res.chainIndex];
+    const element = elementSymbol(structure.element[i]);
+    const donor = METAL_DONORS.has(element);
+    const floor = donor && floors && floors.per_donor[element] !== undefined
+      ? floors.per_donor[element] : CLASH;
+    const hit = {
+      residue: `${chain ? chain.id : '?'}${res.seq}`,
+      residue_name: res.name,
+      atom: structure.atomName[i],
+      element,
+      distance: round(distance, 2),
+      donor,
+      polymer: res.kind === Kind.PROTEIN || res.kind === Kind.NUCLEIC,
+      floor,
+    };
+    nearest.push(hit);
+    if (distance < floor) clashes.push(hit);
+    else if (donor && distance <= DONOR_CUTOFF) donors.push(hit);
+  }
+  nearest.sort((a, b) => a.distance - b.distance);
+  clashes.sort((a, b) => a.distance - b.distance);
+  donors.sort((a, b) => a.distance - b.distance);
+  return { nearest: nearest.slice(0, 8), clashes, donors, within: nearest.length };
+}
+
+/**
+ * Which chain the ion joins.
+ *
+ * An existing one, always, and never a new one: the reader starts a new chain
+ * at every change of chain id in file order, so an ion appended at the end of
+ * a multi-chain file under a fresh id is a second chain -- and under chain A's
+ * id, a second chain also called A. Contigs, symmetry and every tool that
+ * names chains then read a file with two of them. So the ion goes in beside
+ * the site, and the record is written where that chain's atoms already are.
+ */
+function ionChain(structure, at, near) {
+  const chains = [...new Set(at.residues.map((label) => label.slice(0, 1)))];
+  if (at.how === 'centroid' && chains.length === 1) {
+    return { id: chains[0], why: 'the chain `at` named' };
+  }
+  const closest = near.nearest[0];
+  if (closest) {
+    return {
+      id: closest.residue.slice(0, 1),
+      why: at.how === 'centroid'
+        ? `the chain of the nearest atom: \`at\` spans ${chains.join(', ')}, so there was `
+          + 'no one chain to take'
+        : `the chain of the nearest atom, ${closest.residue} ${closest.atom}`,
+    };
+  }
+  const first = (structure.chains[0] || {}).id || 'A';
+  return { id: first, why: `the first chain in the file: nothing is within `
+    + `${ION_NEIGHBOURHOOD} A of that point` };
+}
+
+/** A residue number no other residue in the file has. */
+function ionSeq(structure) {
+  let highest = 0;
+  for (const res of structure.residues) if (res.seq > highest) highest = res.seq;
+  // 301 unless the polymer already reaches it, which is where a deposited
+  // structure puts its metals and what the record's own labels look like.
+  return Math.max(301, highest + 1);
+}
+
+/** A serial number no other atom has, within the five columns the format gives. */
+function ionSerial(structure) {
+  let highest = 0;
+  for (let i = 0; i < structure.atomCount; i++) {
+    if (structure.serial[i] > highest) highest = structure.serial[i];
+  }
+  return Math.max(1, (highest + 1) % 100000);
+}
+
+/**
+ * One HETATM record, in the columns the format specifies.
+ *
+ * The atom-name field is the subtle one and it is the same rule
+ * `web/src/io/write.js` follows: a two-letter element starts in column 13 and
+ * a one-letter element in column 14. That is how calcium's `CA` is told from
+ * an alpha carbon's by anything that does not read the element column, and
+ * writing it the other way makes a file that reads correctly here and wrongly
+ * elsewhere.
+ */
+function hetatmLine({ serial, atom, element, residue, chain, seq, point, charge }) {
+  const left = (value, width) => String(value).padEnd(width);
+  const right = (value, width) => String(value).padStart(width);
+  const coordinate = (value) => right(value.toFixed(3), 8);
+  const name = element.length >= 2 ? left(atom, 4) : ` ${left(atom, 3)}`;
+  const signed = charge > 0 ? `${charge}+` : (charge < 0 ? `${-charge}-` : '  ');
+  return 'HETATM'
+    + right(serial, 5) + ' '
+    + name
+    + ' '                                        // altLoc
+    + right(residue.slice(0, 3), 3) + ' '
+    + left(chain.slice(0, 1), 1)
+    + right(seq, 4)
+    + ' '                                        // insertion code
+    + '   '
+    + coordinate(point[0]) + coordinate(point[1]) + coordinate(point[2])
+    + right((1).toFixed(2), 6) + right((0).toFixed(2), 6)
+    + '          '
+    + right(element.toUpperCase(), 2)
+    + signed;
+}
+
+/**
+ * A PDB text with one more atom record in it, after the named chain's own.
+ *
+ * After that chain's last atom and after a TER that immediately follows it,
+ * which is where the format puts a chain's heteroatoms and, more to the point,
+ * is what keeps the file one chain when it is read back. Appending at the end
+ * instead would be a second block of chain A after chain B, and the reader
+ * would hand back two chains with one id.
+ */
+function withAtomLine(text, line, chain) {
+  const lines = text.split('\n');
+  let after = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const row = lines[i];
+    const record = row.slice(0, 6);
+    if (record === 'ENDMDL') break;              // the first model is the one that is read
+    if (record === 'ATOM  ' || record === 'HETATM' || record === 'ANISOU') {
+      if ((row.slice(20, 22).trim() || 'A') === chain) after = i;
+    } else if (row.startsWith('TER') && after === i - 1) {
+      after = i;
+    }
+  }
+  if (after < 0) return null;
+  lines.splice(after + 1, 0, line);
+  return lines.join('\n');
+}
+
+/**
+ * What to try instead, which depends on what `at` was read as.
+ *
+ * The centroid of whole residues is not the centroid of the atoms that
+ * coordinate: it includes every backbone atom, which pulls the point into the
+ * chain. On calmodulin's first EF hand the five donor residues average to a
+ * point 1.7 A from one of their own oxygens -- impossible, and refused -- while
+ * the six coordinating oxygens themselves average to 0.38 A from where the
+ * crystal puts the calcium. So that is the fix worth naming, and it is only
+ * the fix when the atoms were not named already.
+ */
+function ionHint(at) {
+  if (at.how === 'position') {
+    return ' Move the point, or name the donor atoms with `at` and let their centroid '
+      + 'choose it.';
+  }
+  if (at.read_as.startsWith('selection')) {
+    return ' If `at` named atoms of one group -- the two oxygens of one carboxylate, say -- '
+      + 'their centroid is about 1 A from each of them and nothing fits there. Name donors '
+      + 'from different residues.';
+  }
+  return ' That centroid is over WHOLE residues, backbone included, which pulls it into the '
+    + 'chain rather than into the shell. Name the coordinating atoms instead -- '
+    + '`at: "(resi 20,22,24 and name OD1) or (resi 26 and name O)"`, a selection, which is '
+    + 'read atom by atom here -- or give `position`.';
+}
+
+/** What was placed, and what the donor count does and does not mean. */
+function ionVerdict(given, label, at, near, floors) {
+  const where = at.how === 'centroid'
+    ? `at the centroid of ${at.label} (${at.atoms} atoms)`
+    : `at ${at.label}`;
+  const clear = `${given} placed ${where} as ${label}, clear of every atom in the file`
+    + (floors ? '' : ' -- by the general overlap distance, there being no bond-valence '
+      + `parameters for ${given} here`);
+  if (!near.donors.length) {
+    const closest = near.nearest[0];
+    const anything = closest
+      ? `${closest.residue} ${closest.atom} at ${closest.distance} A`
+      : `further off than ${ION_NEIGHBOURHOOD} A`;
+    return `${clear}. NOTHING coordinates it: no O, N or S within ${DONOR_CUTOFF} A, and the `
+      + `nearest atom of any kind is ${anything}. This is an ion sitting in space beside the `
+      + 'protein, not a site.';
+  }
+  const sides = [...new Set(near.donors.map((hit) => hit.residue.slice(0, 1)))];
+  return `${clear}. ${near.donors.length} donor atom`
+    + `${near.donors.length === 1 ? '' : 's'} within ${DONOR_CUTOFF} A, from `
+    + `${[...new Set(near.donors.map((hit) => hit.residue))].join(', ')}`
+    + `${sides.length > 1 ? ` -- across chains ${sides.join(' and ')}` : ''}. That is a `
+    + 'shell to measure, not a shell that is right: the count says nothing about the '
+    + 'distances, the bond-valence sum, or whether the donors come from both sides of '
+    + 'anything. Run `metal_site` on this file for all three.';
+}
+
 /**
  * An ion's coordination shell: who donates to it, how well, and from which side.
  *
@@ -1692,7 +2679,7 @@ ACTIONS.metal_site = (request) => {
       + 'as chain-name-number (`A-CA-301`) when the file holds several');
   }
   const cutoff = request.cutoff === undefined || request.cutoff === null || request.cutoff === ''
-    ? 3.0 : Number(request.cutoff);
+    ? DONOR_CUTOFF : Number(request.cutoff);
   if (!Number.isFinite(cutoff) || cutoff <= 0) {
     throw new Fault(`\`cutoff\` is a distance in angstroms, not ${JSON.stringify(request.cutoff)}`);
   }
