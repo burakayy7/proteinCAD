@@ -4253,6 +4253,14 @@ the axis (the same arrangement make_ring makes, so one part of a merge can be a
 ring without building it separately). The axis defaults to z through the
 origin; give `axis` per part to use another.
 
+`as_chain` writes the part as ONE chain of that letter instead of keeping its
+own chains. Two lobes designed apart are two chains in a merged file, and a
+linker cannot be diffused between two chains: give both `as_chain: "A"` and they
+become one chain, numbered so nothing repeats and with room between them --
+`A1-74` and `A101-166` -- so a contig like `A1-74/12-12/A101-166` builds a
+12-residue linker between them. Parts that share a chain must be next to each
+other in `parts`. The reply's `chains` gives the numbers each has.
+
 Coordinates, sequences and atoms are kept exactly as they are -- nothing is
 docked and no interface is designed. The reply says which chain ids each part
 ended up with, because every later call names them, and carries the clash count
@@ -4271,6 +4279,13 @@ so you can tell an assembly from an interpenetration.""",
                                    "anyOf": [{"type": "string"},
                                              {"type": "array",
                                               "items": {"type": "string"}}]},
+                        "as_chain": {"type": "string",
+                                     "description": "One letter. Write everything this part "
+                                                    "has as that one chain, numbered so it "
+                                                    "does not repeat what an earlier part "
+                                                    "of the same chain has, with room "
+                                                    "between them for a linker. Default: "
+                                                    "keep the part's own chains."},
                         "copies": {"type": "integer",
                                    "description": "Write it this many times, arranged "
                                                   "round the axis (default 1)"},
@@ -4304,7 +4319,8 @@ def merge_structures(context: ToolContext, args: dict) -> dict:
         source = _name(entry["file"])
         sources.append(source)
         part = {"structure": {"text": _text(context, source), "name": source}}
-        for key in ("chains", "copies", "turn", "rise", "copy_rise", "shift", "axis"):
+        for key in ("chains", "as_chain", "copies", "turn", "rise", "copy_rise", "shift",
+                    "axis"):
             if entry.get(key) is not None:
                 part[key] = entry[key]
         parts.append(part)
@@ -4319,6 +4335,11 @@ def merge_structures(context: ToolContext, args: dict) -> dict:
     path = context.campaign.write_file(out, _carry(context, built["pdb"], *sources))
     reply = {"file": path.name, "atoms": built["atoms"], "parts": built["parts"],
              "fit": built["fit"], "note": built["note"]}
+    # Present only when a part was written as a chain of its own naming: which
+    # numbers each such chain has, and the contig that builds a linker across it.
+    for key in ("chains", "linker_contig_example"):
+        if built.get(key):
+            reply[key] = built[key]
     note = _placeholder_note(context, *sources)
     if note:
         reply["placeholder_input"] = True

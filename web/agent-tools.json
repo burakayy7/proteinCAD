@@ -2039,7 +2039,7 @@
     },
     {
       "name": "merge_structures",
-      "description": "Put several workspace files into ONE file, each placed where you say.\n\nThis is the step that assembles a machine out of parts designed separately.\nEverything else here moves chains around inside a file that already holds them:\n`place` arranges what is there, `make_ring` repeats one subunit. Neither can\nput an axle designed in one run through a ring designed in another, and until\nnow nothing could -- a component-by-component build had no way to become an\nassembly.\n\nEach part names a `file`, optionally which `chains` of it to take, and how to\nput it: `turn` degrees about the axis, `rise` angstroms along it, `shift` for\nan explicit translation, and `copies` to write it several times arranged round\nthe axis (the same arrangement make_ring makes, so one part of a merge can be a\nring without building it separately). The axis defaults to z through the\norigin; give `axis` per part to use another.\n\nCoordinates, sequences and atoms are kept exactly as they are -- nothing is\ndocked and no interface is designed. The reply says which chain ids each part\nended up with, because every later call names them, and carries the clash count\nso you can tell an assembly from an interpenetration.",
+      "description": "Put several workspace files into ONE file, each placed where you say.\n\nThis is the step that assembles a machine out of parts designed separately.\nEverything else here moves chains around inside a file that already holds them:\n`place` arranges what is there, `make_ring` repeats one subunit. Neither can\nput an axle designed in one run through a ring designed in another, and until\nnow nothing could -- a component-by-component build had no way to become an\nassembly.\n\nEach part names a `file`, optionally which `chains` of it to take, and how to\nput it: `turn` degrees about the axis, `rise` angstroms along it, `shift` for\nan explicit translation, and `copies` to write it several times arranged round\nthe axis (the same arrangement make_ring makes, so one part of a merge can be a\nring without building it separately). The axis defaults to z through the\norigin; give `axis` per part to use another.\n\n`as_chain` writes the part as ONE chain of that letter instead of keeping its\nown chains. Two lobes designed apart are two chains in a merged file, and a\nlinker cannot be diffused between two chains: give both `as_chain: \"A\"` and they\nbecome one chain, numbered so nothing repeats and with room between them --\n`A1-74` and `A101-166` -- so a contig like `A1-74/12-12/A101-166` builds a\n12-residue linker between them. Parts that share a chain must be next to each\nother in `parts`. The reply's `chains` gives the numbers each has.\n\nCoordinates, sequences and atoms are kept exactly as they are -- nothing is\ndocked and no interface is designed. The reply says which chain ids each part\nended up with, because every later call names them, and carries the clash count\nso you can tell an assembly from an interpenetration.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2066,6 +2066,10 @@
                       }
                     }
                   ]
+                },
+                "as_chain": {
+                  "type": "string",
+                  "description": "One letter. Write everything this part has as that one chain, numbered so it does not repeat what an earlier part of the same chain has, with room between them for a linker. Default: keep the part's own chains."
                 },
                 "copies": {
                   "type": "integer",

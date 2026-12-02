@@ -31,6 +31,7 @@ import {
 import { descriptors, riseGrid } from '../web/src/core/landscape-descriptors.js';
 import { guessSplit, rotationalCase, RING_FOLD } from '../web/src/core/landscape.js';
 import { SasaCalculator } from '../web/src/core/sasa.js';
+import { ACTIONS } from '../web/src/agent/core.js';
 import {
   ContactModel, EnsembleModel, chooseDomain, foldingUnits, unitLabel,
   packStructure, unpackStructure, modelById, OPENING_MODELS,
@@ -616,6 +617,131 @@ section('chain ids handed to a model');
   check('digits are still used once the letters are gone',
     new Set(wide.values()).size === 60 && /\d/.test(wide.get(59)),
     `${new Set(wide.values()).size} distinct, last ${wide.get(59)}`);
+}
+
+// --- two parts written as one chain ----------------------------------------
+// Two domains designed apart merge into two chains, and RFdiffusion will not
+// diffuse a linker across two chains: its output chain draws from one input
+// chain. `as_chain` writes parts as one chain, numbered so nothing repeats and
+// with room between them -- so `A1-74/12-12/A101-166` is a contig that works.
+section('parts merged into one chain');
+{
+  const lobe = (chain, runs, x0 = 0, ligand = null) => {
+    const lines = [];
+    let serial = 1;
+    let at = 0;
+    for (const [from, to] of runs) {
+      for (let r = from; r <= to; r++, at++) {
+        for (const [name, dx, dy] of [['N', 0, 0], ['CA', 1.0, 0.3], ['C', 2.0, 0], ['O', 2.2, 1.1]]) {
+          lines.push('ATOM  ' + String(serial++).padStart(5) + ' ' + name.padEnd(4) + ' ALA '
+            + chain + String(r).padStart(4) + '    '
+            + (x0 + at * 3.8 + dx).toFixed(3).padStart(8) + dy.toFixed(3).padStart(8)
+            + (0).toFixed(3).padStart(8) + '  1.00  0.00          ' + name[0].padStart(2));
+        }
+      }
+    }
+    if (ligand) {
+      lines.push('HETATM' + String(serial++).padStart(5) + ' CA   CA  ' + chain
+        + String(ligand).padStart(4) + '    ' + (x0 + 10).toFixed(3).padStart(8)
+        + (8).toFixed(3).padStart(8) + (0).toFixed(3).padStart(8) + '  1.00  0.00          CA');
+    }
+    return { text: lines.join('\n') + '\nEND\n', name: `lobe-${chain}.pdb` };
+  };
+  const rows = (pdb) => pdb.split('\n').filter((line) => line.startsWith('ATOM'));
+  const chainsOf = (pdb) => [...new Set(rows(pdb).map((line) => line[21]))];
+  const numbersOf = (pdb, chain) => [...new Set(rows(pdb)
+    .filter((line) => line[21] === chain).map((line) => Number(line.slice(22, 26))))];
+
+  const apart = ACTIONS.merge({ parts: [
+    { structure: lobe('A', [[1, 74]]) },
+    { structure: lobe('A', [[1, 66]]), shift: [0, 0, 40] },
+  ] });
+  check('without as_chain two lobes are two chains, as they always were',
+    chainsOf(apart.pdb).join('') === 'AB'
+      && apart.parts[1].became.join('') === 'B' && !apart.chains, chainsOf(apart.pdb).join(''));
+
+  const joined = ACTIONS.merge({ parts: [
+    { structure: lobe('A', [[1, 74]]), as_chain: 'A' },
+    { structure: lobe('A', [[1, 66]]), as_chain: 'A', shift: [0, 0, 40] },
+  ] });
+  check('with as_chain they are one chain', chainsOf(joined.pdb).join('') === 'A',
+    chainsOf(joined.pdb).join(''));
+  check('numbered so nothing repeats, with room between them',
+    numbersOf(joined.pdb, 'A').length === 140
+      && numbersOf(joined.pdb, 'A')[73] === 74 && numbersOf(joined.pdb, 'A')[74] === 101
+      && numbersOf(joined.pdb, 'A')[139] === 166,
+    numbersOf(joined.pdb, 'A').slice(72, 77).join(','));
+  check('and the reply gives the ranges, per part and per chain',
+    joined.parts[0].numbered.join() === 'A1-74' && joined.parts[1].numbered.join() === 'A101-166'
+      && joined.chains.A.ranges.join() === 'A1-74,A101-166' && joined.chains.A.residues === 140
+      && joined.chains.A.parts.join() === '1,2', JSON.stringify(joined.chains));
+  check('and the contig that builds a linker across the room',
+    joined.linker_contig_example === 'A1-74/12-12/A101-166', joined.linker_contig_example);
+  check('which is a contig the spec check accepts',
+    contigChainProblems(joined.linker_contig_example).length === 0);
+  check('the chain is written in one stretch: no break between the parts',
+    joined.pdb.split('\n').filter((line) => line.startsWith('TER')).length === 1);
+  check('every atom is kept and the second part has not moved except as asked',
+    rows(joined.pdb).length === 4 * 140 && joined.atoms === 4 * 140
+      && joined.fit.fits && joined.parts[1].applied.shift.join() === '0,0,40');
+  check('the second lobe is where it was put, and the first has not moved',
+    Number(rows(joined.pdb)[4 * 74].slice(46, 54)) === 40
+      && Number(rows(joined.pdb)[0].slice(46, 54)) === 0);
+
+  // Gaps in a part's own numbering survive, because a contig written across a
+  // gap that was never modelled is a different failure.
+  const gapped = ACTIONS.merge({ parts: [
+    { structure: lobe('A', [[5, 34], [40, 64]]), as_chain: 'A' },
+    { structure: lobe('A', [[1, 20]]), as_chain: 'A', shift: [0, 0, 40] },
+  ] });
+  check('a gap inside a part stays a gap, and the next part starts at the next hundred',
+    gapped.parts[0].numbered.join() === 'A1-30,A36-60'
+      && gapped.parts[1].numbered.join() === 'A101-120', JSON.stringify(gapped.parts.map((p) => p.numbered)));
+
+  // Names it does not own are not taken by it.
+  const crowded = ACTIONS.merge({ parts: [
+    { structure: lobe('A', [[1, 20]]), as_chain: 'A' },
+    { structure: lobe('A', [[1, 20]]), as_chain: 'A', shift: [0, 0, 30] },
+    { structure: lobe('A', [[1, 20]]), shift: [0, 0, 60] },
+  ] });
+  check('another part that was called A is renamed off it',
+    crowded.parts[2].became.join('') === 'B' && chainsOf(crowded.pdb).join('') === 'AB',
+    chainsOf(crowded.pdb).join(''));
+  const named = ACTIONS.merge({ parts: [
+    { structure: lobe('A', [[1, 20]]) },
+    { structure: lobe('A', [[1, 20]]), as_chain: 'C', shift: [0, 0, 30] },
+  ] });
+  check('a part can become a chain none of the others has, and the rest keep their own',
+    chainsOf(named.pdb).join('') === 'AC', chainsOf(named.pdb).join(''));
+  const forced = chainIdsFor([{ structure: parseStructure(lobe('A', [[1, 5]]).text, 'x.pdb'),
+                                chainId: 'A' },
+                              { structure: parseStructure(lobe('A', [[1, 5]]).text, 'y.pdb') }]);
+  check('chainIdsFor hands the forced name out first',
+    forced[0].get(0) === 'A' && forced[1].get(0) === 'B', `${forced[0].get(0)} ${forced[1].get(0)}`);
+
+  // The refusals are said where the mistake is.
+  const refusal = (parts) => {
+    try { ACTIONS.merge({ parts }); return ''; } catch (error) { return error.message; }
+  };
+  check('a name that is not one letter is refused',
+    /single letter/.test(refusal([
+      { structure: lobe('A', [[1, 5]]), as_chain: 'AB' }, { structure: lobe('B', [[1, 5]]) }])));
+  check('so is a digit, which a contig would read as a length',
+    /single letter/.test(refusal([
+      { structure: lobe('A', [[1, 5]]), as_chain: '1' }, { structure: lobe('B', [[1, 5]]) }])));
+  check('parts that share a chain have to be next to each other',
+    /parts 1 and 3 both become chain A, but another part is between them/.test(refusal([
+      { structure: lobe('A', [[1, 5]]), as_chain: 'A' }, { structure: lobe('B', [[1, 5]]) },
+      { structure: lobe('A', [[1, 5]]), as_chain: 'A' }])));
+  const collided = refusal([
+    { structure: lobe('A', [[1, 74]], 0, 150), as_chain: 'A' },
+    { structure: lobe('A', [[1, 66]], 0), as_chain: 'A' }]);
+  check('a ligand numbered into the next part is refused, naming the way out',
+    /part 2 would number ALA 150 on chain A, where part 1 already has CA 150/.test(collided)
+      && /strip_ligand/.test(collided), collided.slice(0, 120));
+  check('numbers past what four columns hold are refused',
+    /four columns/.test(refusal(Array.from({ length: 5 }, () => (
+      { structure: lobe('A', [[1, 2200]]), as_chain: 'A' })))));
 }
 
 // --- flagellar motor-hook complex: the large-assembly stress test -----------

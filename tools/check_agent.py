@@ -2531,6 +2531,40 @@ def _check_measuring_a_ring(agent_tools, context):
           _refused(lambda: agent_tools.run_tool(
               context, "merge_structures", {"parts": [{"file": "ring4.pdb"}]})))
 
+    # Two lobes designed apart are two chains; written as one, a linker can be
+    # diffused between them. The tool carries the letter through to the shared JS.
+    def _lobe(first, last):
+        return "".join(
+            f"ATOM  {(i - first) * 4 + k + 1:5d}  {name:<3} ALA A{i:4d}    "
+            f"{(i - first) * 3.8 + dx:8.3f}{dy:8.3f}{0.0:8.3f}  1.00  0.00           {name[0]}  \n"
+            for i in range(first, last + 1)
+            for k, (name, dx, dy) in enumerate([("N", 0.0, 0.0), ("CA", 1.0, 0.3),
+                                                ("C", 2.0, 0.0), ("O", 2.2, 1.1)])) + "END\n"
+    context.campaign.write_file("lobe1.pdb", _lobe(1, 74))
+    context.campaign.write_file("lobe2.pdb", _lobe(1, 66))
+    one = agent_tools.run_tool(context, "merge_structures", {
+        "parts": [{"file": "lobe1.pdb", "as_chain": "A"},
+                  {"file": "lobe2.pdb", "as_chain": "A", "shift": [0, 0, 40]}],
+        "name": "one-chain.pdb"})
+    check("as_chain writes two files as one chain and says how it numbered them",
+          one["chains"]["A"]["ranges"] == ["A1-74", "A101-166"]
+          and [p["became"] for p in one["parts"]] == [["A"], ["A"]], str(one.get("chains")))
+    check("and gives the contig that diffuses a linker across the room",
+          one["linker_contig_example"] == "A1-74/12-12/A101-166", str(one.get("linker_contig_example")))
+    written = context.campaign.read_file("one-chain.pdb")
+    check("the file has the one chain, in one stretch",
+          {line[21] for line in written.splitlines() if line.startswith("ATOM")} == {"A"}
+          and written.count("\nTER") == 1, str(written.count("\nTER")))
+    two = agent_tools.run_tool(context, "merge_structures", {
+        "parts": [{"file": "lobe1.pdb"}, {"file": "lobe2.pdb", "shift": [0, 0, 40]}],
+        "name": "two-chains.pdb"})
+    check("without as_chain they stay two chains and the reply has no `chains`",
+          [p["became"] for p in two["parts"]] == [["A"], ["B"]] and "chains" not in two,
+          str([p["became"] for p in two["parts"]]))
+    check("a chain name that is not one letter is refused, in the shared words",
+          _refused(lambda: agent_tools.run_tool(context, "merge_structures", {
+              "parts": [{"file": "lobe1.pdb", "as_chain": "AB"}, {"file": "lobe2.pdb"}]})))
+
 
 def schemas_by_name(schemas) -> dict:
     return {entry["name"]: entry for entry in schemas}

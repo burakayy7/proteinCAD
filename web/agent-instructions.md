@@ -501,6 +501,32 @@ names them, and the clash count. Merging is arrangement: nothing was docked and
 no interface was designed until you `fold_design` the result -- and nothing is
 known about the *site* in it until you `score_site` that.
 
+TWO LOBES, ONE CHAIN. Two domains designed apart merge into two chains, and that
+is the wrong shape for one job: RFdiffusion builds an output chain from ONE
+input chain, so it cannot diffuse a linker between two. Give each part
+`as_chain: "A"` and they are written as one chain, `A`:
+
+    merge_structures parts: [{file: "lobe1.pdb", as_chain: "A"},
+                             {file: "lobe2.pdb", as_chain: "A", shift: [0, 0, 40]}]
+
+`as_chain` is one letter, and it renumbers: the first part starts at 1, and the
+next at the hundred after it, with at least 20 of room -- so lobes of 74 and 66
+residues come out as `A1-74` and `A101-166`, nothing repeating, with a gap to
+build into. A gap inside a part (an unmodelled loop) stays a gap, so a range
+written across it is still wrong. The reply says what each part came out as
+(`numbered`), what each chain holds (`chains`), and `linker_contig_example`:
+
+    A1-74/12-12/A101-166
+
+That contig, given as `contigs` of a motif job on the merged file, keeps both
+lobes where they are and diffuses a 12-residue linker between them; change the
+`12-12` for the linker you want, as a range if you want it sampled. It is how a
+linker gets built between two independently designed lobes. Parts that share a
+chain have to be next to each other in `parts`; and a ligand or ion in a part,
+numbered past its chain, can land on the next part's numbers -- the refusal says
+so, and `strip_ligand` takes it out first. Without `as_chain` nothing changes: a
+part keeps its own chains, renamed only where two would collide.
+
 When you do sequence an assembly of more than one protein, use `tie_groups`,
 not `tie`. A C8 axle inside a C4 rotor is two proteins; `tie` would demand one
 sequence across all twelve chains and no tie at all returns twelve different

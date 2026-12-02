@@ -66,6 +66,11 @@ function writesAtoms(entry, chain) {
  * residues" and dies inside random.randint. Digits stay in the pool as a last
  * resort for exporting an assembly with more than 52 chains, where a readable
  * name matters less than a distinct one.
+ *
+ * An entry can say `chainId`, a letter, and then everything it writes is that
+ * one chain -- how two parts designed apart become two stretches of one chain,
+ * which is the only input RFdiffusion will diffuse a linker between. That name
+ * is taken first, so no other chain is handed it.
  */
 export function chainIdsFor(entries) {
   const letter = (c) => /^[A-Za-z]$/.test(c || '');
@@ -85,11 +90,17 @@ export function chainIdsFor(entries) {
   }
 
   const used = new Set();
+  for (const entry of entries) if (entry.chainId) used.add(entry.chainId);
   const free = () => CHAIN_POOL.split('').find((c) => !used.has(c) && !reserved.has(c))
     || CHAIN_POOL.split('').find((c) => !used.has(c));
 
-  return writing.map((chains) => {
+  return writing.map((chains, entryIndex) => {
     const map = new Map();
+    const forced = entries[entryIndex].chainId;
+    if (forced) {
+      for (const chain of chains) map.set(chain.index, forced);
+      return map;
+    }
     for (const chain of chains) {
       const first = leading(chain);
       const keep = letter(first) && !used.has(first) && (owns(chain) || !reserved.has(first));
@@ -104,9 +115,14 @@ export function chainIdsFor(entries) {
 
 /**
  * @param {Array<{structure: Structure, matrix?: ArrayLike<number>,
- *                chainMatrices?: ArrayLike<number>[], mask?: Uint8Array}>} entries
+ *                chainMatrices?: ArrayLike<number>[], mask?: Uint8Array,
+ *                chainId?: string, renumber?: Map<number, number>}>} entries
  *   `chainMatrices` (indexed by chain) wins over `matrix`, so subunits that were
- *   moved independently are written where the user left them.
+ *   moved independently are written where the user left them. `chainId` writes
+ *   everything the entry has as that one chain, with no chain break between it
+ *   and a next entry that says the same; `renumber` (chain index -> offset)
+ *   moves that chain's residue numbers, so two entries sharing a chain do not
+ *   share numbers.
  * @param {{title?: string}} options
  * @returns {string} PDB text
  */
@@ -125,12 +141,13 @@ export function writePDB(entries, options = {}) {
     const matrixFor = (chainIndex) =>
       (entry.chainMatrices && entry.chainMatrices[chainIndex]) || entry.matrix || null;
     const chainMap = chainMaps[entryIndex];
+    const shiftOf = (chainIndex) => (entry.renumber && entry.renumber.get(chainIndex)) || 0;
 
     let lastChainIndex = -1;
     for (let i = 0; i < s.atomCount; i++) {
       if (mask && !mask[i]) continue;
       const res = s.residueOfAtom(i);
-      if (lastChainIndex >= 0 && res.chainIndex !== lastChainIndex) {
+      if (lastChainIndex >= 0 && res.chainIndex !== lastChainIndex && !entry.chainId) {
         lines.push(padRight(`TER   ${pad(serial++, 5)}`, 80));
       }
       lastChainIndex = res.chainIndex;
@@ -146,7 +163,7 @@ export function writePDB(entries, options = {}) {
         padRight(s.altLoc[i] || ' ', 1) +
         pad(res.name.slice(0, 3), 3) + ' ' +
         padRight(chainMap.get(res.chainIndex) || 'A', 1) +
-        pad(res.seq, 4) +
+        pad(res.seq + shiftOf(res.chainIndex), 4) +
         padRight(res.insCode || ' ', 1) + '   ' +
         fixed(p[0], 8, 3) + fixed(p[1], 8, 3) + fixed(p[2], 8, 3) +
         fixed(s.occupancy[i], 6, 2) + fixed(s.bFactor[i], 6, 2) +
@@ -155,7 +172,9 @@ export function writePDB(entries, options = {}) {
       lines.push(line);
       serial++;
     }
-    if (lastChainIndex >= 0) lines.push(padRight(`TER   ${pad(serial++, 5)}`, 80));
+    const next = entries[entryIndex + 1];
+    const continues = entry.chainId && next && next.chainId === entry.chainId;
+    if (lastChainIndex >= 0 && !continues) lines.push(padRight(`TER   ${pad(serial++, 5)}`, 80));
   }
 
   lines.push('END');

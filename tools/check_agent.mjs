@@ -2931,3 +2931,42 @@ section('a tied job on a pair that only turned is refused, unless a weight is ne
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
+section('two lobes can be merged into one chain, through the browser agent');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign, fakeApi());
+  const lobe = (first, last) => {
+    const out = [];
+    let serial = 1;
+    for (let r = first; r <= last; r++) {
+      for (const [name, dx, dy] of [['N', 0, 0], ['CA', 1, 0.3], ['C', 2, 0], ['O', 2.2, 1.1]]) {
+        out.push(`ATOM  ${String(serial++).padStart(5)}  ${name.padEnd(3)} ALA A${String(r).padStart(4)}    `
+          + `${((r - first) * 3.8 + dx).toFixed(3).padStart(8)}${dy.toFixed(3).padStart(8)}`
+          + `${(0).toFixed(3).padStart(8)}  1.00  0.00           ${name[0]}  `);
+      }
+    }
+    return `${out.join('\n')}\nEND\n`;
+  };
+  await campaign.writeFile('lobe1.pdb', lobe(1, 74));
+  await campaign.writeFile('lobe2.pdb', lobe(1, 66));
+  const merged = await tools.runTool(context, 'merge_structures', {
+    parts: [{ file: 'lobe1.pdb', as_chain: 'A' },
+            { file: 'lobe2.pdb', as_chain: 'A', shift: [0, 0, 40] }],
+    name: 'one-chain.pdb',
+  });
+  check('as_chain writes the two as one chain and numbers them with room between',
+        merged.chains.A.ranges.join() === 'A1-74,A101-166'
+        && merged.parts.every((part) => part.became.join() === 'A'), JSON.stringify(merged.chains));
+  check('and the reply gives the contig that builds a linker across it',
+        merged.linker_contig_example === 'A1-74/12-12/A101-166', merged.linker_contig_example);
+  const text = (await campaign.readFile('one-chain.pdb')) || '';
+  const starting = (prefix) => text.split('\n').filter((line) => line.startsWith(prefix));
+  check('the file holds one chain in one stretch',
+        new Set(starting('ATOM  ').map((line) => line[21])).size === 1
+        && starting('TER').length === 1);
+  const refused = await tools.runTool(context, 'merge_structures', {
+    parts: [{ file: 'lobe1.pdb', as_chain: 'A' }, { file: 'lobe2.pdb', as_chain: 'AB' }],
+  }).then(() => '', (error) => error.message);
+  check('a name that is not one letter is refused', /single letter/.test(refused), refused.slice(0, 80));
+}
+

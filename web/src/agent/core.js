@@ -4454,6 +4454,16 @@ ACTIONS.merge = (request) => {
         + `It has ${present.join(', ')}.`);
     }
 
+    // The one chain this part is written as. Without it a part keeps its own
+    // chains, renamed only where two would collide, and two lobes designed apart
+    // come out as two chains -- which RFdiffusion cannot diffuse a linker between.
+    const asChain = given.as_chain === undefined || given.as_chain === null
+      || String(given.as_chain).trim() === '' ? '' : String(given.as_chain).trim();
+    if (asChain && !/^[A-Za-z]$/.test(asChain)) {
+      throw new Fault(`${where}: \`as_chain\` is a single letter, like A. It is the chain `
+        + 'column of the file, and a contig names its chain with one letter.');
+    }
+
     const copies = Math.round(number(given.copies, 1));
     if (!(copies >= 1 && copies <= 60)) throw new Fault(`${where}: \`copies\` is 1 to 60`);
     const turn = number(given.turn, 0);
@@ -4477,18 +4487,20 @@ ACTIONS.merge = (request) => {
       let matrix = turnAbout(axis.direction, axis.point,
                              turn + (360 * copy) / copies, rise + copyRise * copy);
       if (vector) matrix = mul(translateBy(vector), matrix);
-      entries.push({ structure, mask, matrix });
+      entries.push({ structure, mask, matrix, chainId: asChain || undefined });
     }
     describe.push({
       name: structure.name,
       chains,
       copies,
+      as_chain: asChain || undefined,
       firstEntry,
       applied: { turn: turn || null, rise: rise || null, copy_rise: copyRise || null,
                  shift: vector ? vector.map((v) => round(v, 3)) : null },
     });
   }
 
+  const joined = joinParts(entries, describe);
   const maps = chainIdsFor(entries);
 
   // Whether the parts actually fit where they were put. A merge that
@@ -4519,9 +4531,10 @@ ACTIONS.merge = (request) => {
     // and a part written in several copies owns the ids of all of them.
     parts: describe.map(({ firstEntry, ...part }) => ({
       ...part,
-      became: maps.slice(firstEntry, firstEntry + part.copies)
-        .flatMap((map) => [...map.values()]),
+      became: [...new Set(maps.slice(firstEntry, firstEntry + part.copies)
+        .flatMap((map) => [...map.values()]))],
     })),
+    ...joined.reply,
     atoms: placedAtoms,
     fit: {
       clashes,
@@ -4535,9 +4548,112 @@ ACTIONS.merge = (request) => {
     },
     note: 'merged as given -- nothing was docked and no interface was designed. '
       + 'Check it with `measure_interface` and `pore_profile`, and give it a sequence '
-      + 'with fold_design, before believing it.',
+      + 'with fold_design, before believing it.' + joined.note,
   };
 };
+
+/**
+ * Parts that become one chain, numbered so the chain makes sense.
+ *
+ * Each stretch is shifted, not renumbered from nothing, so a stretch keeps the
+ * gaps its own file had (an unmodelled loop stays a gap, and a contig written
+ * across it still has to be split there). The first stretch starts at 1 and
+ * each next one at the hundred after the room a linker needs, so `A1-74` is
+ * followed by `A101-`: the numbers stay unique within the chain, and there is a
+ * gap between the parts to build into.
+ *
+ * Parts that share a chain have to be next to each other in `parts`: a chain is
+ * written in one stretch of the file, and writing one chain on both sides of
+ * another would be a file most tools read as two.
+ */
+function joinParts(entries, describe) {
+  const made = new Map();
+  const taken = new Map();
+  let before = '';
+  for (const [index, part] of describe.entries()) {
+    const id = part.as_chain || '';
+    if (!id) { before = ''; continue; }
+    let chain = made.get(id);
+    if (chain && before !== id) {
+      throw new Fault(`parts ${chain.parts[0]} and ${index + 1} both become chain ${id}, `
+        + 'but another part is between them. Put them next to each other in `parts`: a '
+        + 'chain is written in one stretch of the file.');
+    }
+    if (!chain) {
+      chain = { next: 1, ranges: [], residues: 0, parts: [] };
+      made.set(id, chain);
+    }
+    before = id;
+    chain.parts.push(index + 1);
+    part.numbered = [];
+
+    for (let at = part.firstEntry; at < part.firstEntry + part.copies; at++) {
+      const entry = entries[at];
+      entry.renumber = new Map();
+      for (const source of entry.structure.chains) {
+        if (!part.chains.includes(source.id)) continue;
+        const here = entry.structure.residues
+          .filter((res) => res.chainIndex === source.index && res.kind !== Kind.WATER);
+        if (!here.length) continue;
+        // What a contig names is the polymer; a ligand or an ion in the same chain
+        // moves with it but neither starts the numbering nor sets the room.
+        const polymer = here.filter((res) => res.kind === Kind.PROTEIN || res.kind === Kind.NUCLEIC);
+        const basis = polymer.length ? polymer : here;
+        let first = Infinity;
+        for (const res of basis) if (res.seq < first) first = res.seq;
+        const offset = chain.next - first;
+        entry.renumber.set(source.index, offset);
+
+        for (const res of here) {
+          const number = res.seq + offset;
+          const key = `${id}|${number}|${res.insCode}`;
+          if (number > 9999) {
+            throw new Fault(`part ${index + 1} would reach residue ${number} of chain ${id}, `
+              + 'and a PDB file has four columns for it. Merge fewer or shorter parts into one chain.');
+          }
+          if (taken.has(key)) {
+            const held = taken.get(key);
+            throw new Fault(`part ${index + 1} would number ${res.name} ${number} on chain ${id}, `
+              + `where part ${held.part} already has ${held.name} ${number}. A ligand or an ion `
+              + 'numbered past the end of its chain does this: take the part without it, or '
+              + 'remove it first with `strip_ligand`.');
+          }
+          taken.set(key, { part: index + 1, name: res.name });
+        }
+
+        const numbers = [...new Set(basis.map((res) => res.seq + offset))].sort((a, b) => a - b);
+        const spelled = [];
+        for (let k = 0; k < numbers.length;) {
+          let end = k;
+          while (end + 1 < numbers.length && numbers[end + 1] === numbers[end] + 1) end++;
+          spelled.push(`${id}${numbers[k]}-${numbers[end]}`);
+          k = end + 1;
+        }
+        part.numbered.push(...spelled);
+        chain.ranges.push(...spelled);
+        chain.residues += numbers.length;
+        chain.next = Math.ceil((numbers[numbers.length - 1] + 20) / 100) * 100 + 1;
+      }
+    }
+  }
+  if (!made.size) return { reply: {}, note: '' };
+
+  const chains = Object.fromEntries([...made].map(([id, chain]) => [id, {
+    parts: chain.parts, residues: chain.residues, ranges: chain.ranges,
+  }]));
+  const two = [...made.values()].find((chain) => chain.ranges.length >= 2);
+  const example = two ? `${two.ranges[0]}/12-12/${two.ranges[1]}` : '';
+  return {
+    reply: {
+      chains,
+      ...(example ? { linker_contig_example: example } : {}),
+    },
+    note: ' Parts that share a chain are numbered with room between them, and `chains` '
+      + 'says which numbers each has.' + (example
+        ? ` A linker is diffused across that room with a contig like \`${example}\` (12-12 is `
+          + 'the length to build), as the `contigs` of a motif job.' : ''),
+  };
+}
 
 /**
  * An orthonormal frame about an axis, with a zero to measure angles from.
