@@ -26,6 +26,7 @@ until a human has pressed Approve.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -226,12 +227,15 @@ def _refuse_wrong_runner(context: ToolContext, name: str, runner: str,
             "RFdiffusion3 design carries a sequence and the model's own geometry "
             "checks, and neither says the sequence folds. For an independent "
             "second opinion, this stage needs a runner with a GPU.")
-    if name == "submit_design" and engines:
+    if name in ("submit_design", "link_lobes") and engines:
         wanted = str(arguments.get("engine") or "rfdiffusion").strip().lower()
         if wanted not in engines:
+            how = ("A linker is built with RFdiffusion, so name a runner that has it. "
+                   if name == "link_lobes" else
+                   f"Either submit this one with engine={engines[0]!r}, or name a runner "
+                   "with a GPU. ")
             raise ToolError(
-                f"`{chosen}` runs {' and '.join(engines)}, not {wanted}. Either submit "
-                f"this one with engine={engines[0]!r}, or name a runner with a GPU. "
+                f"`{chosen}` runs {' and '.join(engines)}, not {wanted}. {how}"
                 f"Available here: {', '.join(sorted(context.jobs.runner_names()))}.")
 
 
@@ -361,6 +365,9 @@ def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> N
     if name == "dock_structures":
         _refuse_dock(context, arguments)
         return
+    if name == "link_lobes":
+        _refuse_link_before_asking(context, arguments)
+        return
     if name not in ("submit_design", "fold_design", "score_site"):
         return
     # First, because it depends on nothing at all -- not the runner, not the
@@ -394,6 +401,26 @@ def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> N
         for state in (arguments.get("states") or []):
             if isinstance(state, dict):
                 _refuse_placeholder_input(context, str(state.get("file") or ""))
+
+
+def _refuse_link_before_asking(context: ToolContext, arguments: dict) -> None:
+    """What `link_lobes` is refused for before anybody is asked to pay for it.
+
+    The same three as a design job and for the same reasons -- a mock backbone is
+    not a design, a placeholder lobe is geometry no model chose, and a runner
+    that does not run RFdiffusion would reject it after the approval. A dry run
+    runs nothing, so none of them apply.
+    """
+    if arguments.get("dry_run"):
+        return
+    runner = runner_for(context, arguments)
+    _refuse_mock(context, runner, "designing a backbone")
+    _refuse_wrong_runner(context, "link_lobes", str(arguments.get("runner") or "").strip(),
+                         arguments)
+    lobes = arguments.get("lobes")
+    if isinstance(lobes, list):
+        _refuse_placeholder_input(context, *[
+            str(lobe.get("file") or "") for lobe in lobes if isinstance(lobe, dict)])
 
 
 def approval_key(name: str, arguments: dict) -> str:
@@ -4414,6 +4441,173 @@ def merge_structures(context: ToolContext, args: dict) -> dict:
     if note:
         reply["placeholder_input"] = True
         reply["warning"] = note
+    return reply
+
+
+@tool(
+    "link_lobes",
+    """Join two lobes with a linker diffused between them, and get ONE chain back.
+
+Two domains designed apart, placed where they belong, are two chains, and a
+chain is the one thing RFdiffusion cannot diffuse between: it builds an output
+chain from one input chain. This writes both lobes as one chain, measures the
+gap, writes the contig, and runs the job. What comes back is a single
+continuous chain -- the first lobe, the linker, the second lobe -- with both
+lobes exactly as they went in, every atom, side chains included, and nothing
+moved.
+
+`lobes` is the two, in the order the chain runs: the first lobe's LAST residue
+is joined to the second's FIRST. To join the other ends, put them the other way
+round. Each is one chain of a file (`chains`, when the file has several -- two
+placed lobes in one file are just `chains: "A"` and `chains: "B"`). `attach` is
+the residue the linker joins and is there to be checked: it must be the end
+being joined, because a linker is drawn from the end of a chain and this does
+not cut a lobe. If it is not, the reply says what would have to go. Lobes sit
+where their files have them; `turn`, `rise`, `shift` and `axis` place one the way
+merge_structures does.
+
+THE NUMBERS. Consecutive alpha carbons are at most 3.8 A apart, so n linker
+residues cannot span more than (n + 1) x 3.8 A however they fold. The reply's
+`gap` is the distance, that reach, and the shortest `length` that can span it; a
+shorter one is refused with those numbers before anything is run. Leave `length`
+out and it is chosen so the linker spans at most 80% of its reach -- a number from
+the geometry, not a measured optimum, and `gap.tight` says when a length you asked
+for needs a chain that is all but straight.
+
+STABLE NUMBERING. The room between the lobes is exactly the linker, so the design
+comes back under the numbers it was sent under: lobe one A1-74, linker A75-86,
+lobe two A87-152, in `numbering`. Each lobe's `offset` turns a number in its own
+file into the one it has here. One length per job -- for several, submit several;
+`num_designs` gives different linkers of the same length.
+
+Coming back: `wait_for`, then `assemble_complex` on the job for the whole chain
+as a workspace file, or `save_result`. Each design's `metrics` has `held` (where
+each lobe came from and where it is) and `built` (the linker). Ligands and ions
+in a lobe are not carried: RFdiffusion holds protein only, and `not_carried` lists
+them.
+
+`dry_run: true` does everything but the job: it writes the lobes file and
+returns the gap, the contig and the numbering, free, so the lobes can be measured
+(`measure_structure` with `split` and `against`) and the length chosen before a
+card is booked. Otherwise this is a GPU job and needs approval.""",
+    {
+        "type": "object",
+        "properties": {
+            "lobes": {
+                "type": "array",
+                "description": "Exactly two, in the order the chain runs",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string", "description": "A workspace file"},
+                        "chains": {"description": "The one chain that is the lobe, when the "
+                                                  "file has more than one",
+                                   "anyOf": [{"type": "string"},
+                                             {"type": "array", "items": {"type": "string"}}]},
+                        "attach": {"description": "The residue the linker joins: the lobe's "
+                                                  "last residue for the first lobe, its first "
+                                                  "for the second. Checked, not chosen.",
+                                   "anyOf": [{"type": "integer"}, {"type": "string"}]},
+                        "turn": {"type": "number", "description": "Degrees about the axis"},
+                        "rise": {"type": "number", "description": "Angstroms along the axis"},
+                        "shift": {"type": "array", "items": {"type": "number"},
+                                  "description": "Explicit translation [x, y, z], last"},
+                        "axis": {"type": "object",
+                                 "description": "{direction: [x,y,z], point: [x,y,z]}"},
+                    },
+                    "required": ["file"],
+                },
+            },
+            "length": {"type": "integer",
+                       "description": "Linker residues, one number. Default: chosen from the "
+                                      "gap. Refused below the shortest that can reach."},
+            "num_designs": {"type": "integer", "description": "How many to generate"},
+            "seed": {"type": "integer"},
+            "options": {"type": "object",
+                        "description": "RFdiffusion settings from design_catalogue (mode "
+                                       "motif), e.g. {\"steps\": 50}"},
+            "runner": {"type": "string",
+                       "description": "Which runner. See design_catalogue."},
+            "name": {"type": "string",
+                     "description": "What to call the file the two lobes are written to"},
+            "dry_run": {"type": "boolean",
+                        "description": "Plan it and write the lobes file; run nothing, "
+                                       "cost nothing"},
+        },
+        "required": ["lobes"],
+    },
+    cost="gpu",
+    free_when=lambda context, arguments: bool(arguments.get("dry_run"))
+    or _free_design(context, arguments),
+)
+def link_lobes(context: ToolContext, args: dict) -> dict:
+    # How many lobes there should be is the shared core's to say, in the words the
+    # browser agent gets, so it is not checked here.
+    given = args.get("lobes") if isinstance(args.get("lobes"), list) else []
+    parts, sources = [], []
+    for entry in given:
+        if not isinstance(entry, dict) or not str(entry.get("file") or "").strip():
+            raise ToolError("no file was named")
+        source = _name(entry["file"])
+        sources.append(source)
+        part = {"structure": {"text": _text(context, source), "name": source}}
+        for key in ("chains", "attach", "turn", "rise", "shift", "axis"):
+            if entry.get(key) is not None:
+                part[key] = entry[key]
+        parts.append(part)
+
+    try:
+        plan = headless.link_lobes(parts, length=args.get("length"))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+    stems = [source.rsplit(".", 1)[0] for source in sources]
+    out = _name(args.get("name") or (f"{stems[0]}-{stems[1]}-lobes.pdb"
+                                     if stems[0] != stems[1] else f"{stems[0]}-lobes.pdb"))
+    path = context.campaign.write_file(out, _carry(context, plan.pop("pdb"), *sources))
+    reply = {"file": path.name, **plan}
+    note = _placeholder_note(context, *sources)
+    if note:
+        reply["placeholder_input"] = True
+        reply["warning"] = note
+
+    if args.get("dry_run"):
+        reply["dry_run"] = True
+        reply["note"] = ("nothing was run. " + plan["note"] + " Call it again without "
+                         "`dry_run` to run the job.")
+        return reply
+
+    _refuse_placeholder_input(context, *sources)
+    # The same spec the Design panel would build for a motif job over this file,
+    # put through the same validator. `polymer` is every residue of both lobes, so
+    # the crop that is sent is the whole of each; the contig is the plan's.
+    spec, summary = _spec_for(context, {
+        "file": path.name, "mode": "motif", "site": "polymer", "contigs": plan["contigs"],
+        "length_min": plan["residues"], "length_max": plan["residues"],
+        "num_designs": args.get("num_designs"), "seed": args.get("seed"),
+        "options": args.get("options"), "runner": args.get("runner"),
+    })
+    # A contig written out in full is exempt from the time estimate, because the
+    # estimate reads its length off the range. This one's length is known exactly,
+    # so the estimate is run on it: the job that cannot finish is refused here,
+    # not killed an hour in.
+    probe = copy.deepcopy(spec)
+    probe["binder"]["contigs"] = ""
+    _check_it_can_finish(context, probe, str(spec.get("model") or ""))
+    try:
+        job = context.jobs.submit(spec)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    context.note("job", f"queued job {job.id}: link {plan['lobes'][0]['numbered']} to "
+                        f"{plan['lobes'][1]['numbered']} through {plan['length']} residues "
+                        f"via {spec.get('model')}")
+    reply.update({"job": job.id, "status": job.status, "total": job.total,
+                  "runner": spec.get("model"), "spec": summary})
+    reply["note"] = (plan["note"] + " When it finishes, `assemble_complex` on the job writes "
+                     "the whole chain to the workspace.")
+    if str(spec.get("model") or "") == "mock":
+        reply["placeholder"] = True
+        reply["warning"] = MOCK_WARNING
     return reply
 
 

@@ -743,6 +743,181 @@ section('parts merged into one chain');
   check('numbers past what four columns hold are refused',
     /four columns/.test(refusal(Array.from({ length: 5 }, () => (
       { structure: lobe('A', [[1, 2200]]), as_chain: 'A' })))));
+
+  // `start_at` is what link_lobes uses to leave exactly the linker's room. It is
+  // not in the tool's schema: the next part's first number, said outright.
+  const atNinety = ACTIONS.merge({ parts: [
+    { structure: lobe('A', [[1, 74]]), as_chain: 'A' },
+    { structure: lobe('A', [[1, 66]]), as_chain: 'A', shift: [0, 0, 40], start_at: 90 },
+  ] });
+  check('start_at puts the next part exactly where it is told, not at the next hundred',
+    atNinety.parts[1].numbered.join() === 'A90-155', atNinety.parts[1].numbered.join());
+  check('and the example contig builds the room it was given, so the numbers hold',
+    atNinety.linker_contig_example === 'A1-74/15-15/A90-155'
+      && joined.linker_contig_example === 'A1-74/12-12/A101-166',
+    atNinety.linker_contig_example);
+  check('and without it the numbering is what it always was',
+    joined.parts[1].numbered.join() === 'A101-166');
+  check('start_at that would number backwards over the chain is refused',
+    /asked to start at residue 74 of chain A/.test(refusal([
+      { structure: lobe('A', [[1, 74]]), as_chain: 'A' },
+      { structure: lobe('A', [[1, 20]]), as_chain: 'A', start_at: 74 }])));
+  check('so is one with no chain to continue, and one that is not a number',
+    /start_at/.test(refusal([
+      { structure: lobe('A', [[1, 20]]), start_at: 30 }, { structure: lobe('B', [[1, 5]]) }]))
+      && /start_at/.test(refusal([
+        { structure: lobe('A', [[1, 74]]), as_chain: 'A' },
+        { structure: lobe('A', [[1, 20]]), as_chain: 'A', start_at: 'ninety' }])));
+}
+
+// --- two lobes and the linker between them ----------------------------------
+// Straight stand-in chains, 3.8 A to a residue along x, so every distance below is
+// one that can be worked out by hand. Calmodulin, whose real linker is known, is
+// held to the same arithmetic in check_agent.mjs and check_agent.py.
+section('link_lobes: two lobes, one chain, room for the linker');
+{
+  const lobe = (chain, runs, ligand = false) => {
+    const lines = [];
+    let serial = 1;
+    let at = 0;
+    for (const [from, to] of runs) {
+      for (let r = from; r <= to; r++, at++) {
+        for (const [name, dx, dy] of [['N', 0, 0], ['CA', 1.0, 0.3], ['C', 2.0, 0], ['O', 2.2, 1.1]]) {
+          lines.push('ATOM  ' + String(serial++).padStart(5) + ' ' + name.padEnd(4) + ' ALA '
+            + chain + String(r).padStart(4) + '    '
+            + (at * 3.8 + dx).toFixed(3).padStart(8) + dy.toFixed(3).padStart(8)
+            + (0).toFixed(3).padStart(8) + '  1.00  0.00          ' + name[0].padStart(2));
+        }
+      }
+    }
+    if (ligand) {
+      lines.push('HETATM' + String(serial++).padStart(5) + ' CA   CA  ' + chain + '9001    '
+        + (5).toFixed(3).padStart(8) + (8).toFixed(3).padStart(8) + (0).toFixed(3).padStart(8)
+        + '  1.00  0.00          CA');
+    }
+    return { text: lines.join('\n') + '\nEND\n', name: `lobe-${chain}.pdb` };
+  };
+  const rows = (pdb) => pdb.split('\n').filter((line) => line.startsWith('ATOM'));
+  const numbersOf = (pdb) => [...new Set(rows(pdb).map((line) => Number(line.slice(22, 26))))];
+  const said = (request) => {
+    try { ACTIONS.link_lobes(request); return ''; } catch (error) { return error.message; }
+  };
+  // Lobe one is 74 residues, A1-74, its last alpha carbon at x = 73 * 3.8 + 1.0.
+  // Lobe two starts `gap` angstroms further along the line.
+  const END = 73 * 3.8 + 1.0;
+  const pair = (gap, extra = {}, second = lobe('A', [[1, 66]])) => ({
+    lobes: [{ structure: lobe('A', [[1, 74]]) },
+            { structure: second, shift: [END + gap - 1.0, 0, 0] }],
+    ...extra,
+  });
+
+  const plan = ACTIONS.link_lobes(pair(30));
+  check('the gap is measured from the last alpha carbon to the first, along the real positions',
+    plan.gap.distance === 30 && plan.gap.from === 'A74' && plan.gap.to === `A${plan.numbering.lobe_2.slice(1).split('-')[0]}`,
+    JSON.stringify(plan.gap));
+  check('the shortest linker is the one that just reaches: n residues span (n + 1) x 3.8 A',
+    plan.gap.shortest_length === 7 && (7 + 1) * 3.8 >= 30 && (6 + 1) * 3.8 < 30,
+    `${plan.gap.shortest_length}`);
+  check('left to choose, it takes the shortest that spans at most 80% of its reach',
+    plan.length === 9 && plan.length_was === 'chosen from the gap'
+      && plan.gap.share_of_reach <= 0.8 && (8 + 1) * 3.8 * 0.8 < 30 && !plan.gap.tight,
+    `${plan.length}, ${plan.gap.share_of_reach}`);
+  check('the contig keeps both lobes and builds one linker between them',
+    plan.contigs === 'A1-74/9-9/A84-149' && plan.residues === 74 + 9 + 66, plan.contigs);
+  check('the room between the lobes is exactly the linker, so no number moves',
+    plan.numbering.lobe_1 === 'A1-74' && plan.numbering.linker === 'A75-83'
+      && plan.numbering.lobe_2 === 'A84-149', JSON.stringify(plan.numbering));
+  check('each lobe says how to turn a number of its own file into the one it has here',
+    plan.lobes[0].offset === 0 && plan.lobes[1].offset === 83 && plan.lobes[1].original === 'A1-66'
+      && plan.lobes[1].numbered === 'A84-149');
+  const numbers = numbersOf(plan.pdb);
+  check('the file is one chain, with the linker\'s room empty, and every atom there',
+    new Set(rows(plan.pdb).map((line) => line[21])).size === 1 && rows(plan.pdb)[0][21] === 'A'
+      && numbers.length === 140 && numbers[73] === 74 && numbers[74] === 84
+      && numbers[139] === 149 && rows(plan.pdb).length === 4 * 140
+      && plan.pdb.split('\n').filter((line) => line.startsWith('TER')).length === 1,
+    `${numbers.length} residues, ${rows(plan.pdb).length} atoms`);
+  check('the second lobe is where it was placed and the first has not moved',
+    Number(rows(plan.pdb)[0].slice(30, 38)) === 0
+      && Math.abs(Number(rows(plan.pdb)[4 * 74 + 1].slice(30, 38)) - (END + 30)) < 0.01);
+  check('which is a contig the spec check accepts', contigChainProblems(plan.contigs).length === 0);
+  check('and the lobes are the only things in the file', !plan.pdb.includes('HETATM'));
+
+  // The reach arithmetic, over a spread of gaps rather than the one.
+  const off = [];
+  for (let gap = 4; gap <= 150; gap += 3.71) {
+    const got = ACTIONS.link_lobes(pair(gap));
+    const n = got.gap.shortest_length;
+    const reaches = (n + 1) * 3.8 >= gap - 1e-6;
+    const lessFails = n === 1 || (n * 3.8 < gap - 1e-6);
+    const comfortable = got.length >= n && got.gap.share_of_reach <= 0.8 + 1e-9;
+    if (!(reaches && lessFails && comfortable)) off.push(`${gap.toFixed(1)}: ${n}/${got.length}`);
+  }
+  check('for every gap from 4 to 150 A the shortest linker reaches and one fewer does not',
+    off.length === 0, off.slice(0, 3).join('; '));
+
+  const tight = ACTIONS.link_lobes(pair(30, { length: 7 }));
+  check('a length that only just reaches is allowed, and called tight',
+    tight.length === 7 && tight.length_was === 'as asked' && /straight/.test(tight.gap.tight || ''),
+    `${tight.gap.share_of_reach}`);
+  const short = said(pair(30, { length: 6 }));
+  check('one that cannot reach is refused with the arithmetic, before anything is run',
+    /A74 to A\d+\) are 30 A apart/.test(short) && /3\.8/.test(short) && /shortest that can span them is 7/.test(short),
+    short.slice(0, 130));
+  check('a length that is not a count is refused',
+    /1 or more/.test(said(pair(30, { length: 0 }))) && /1 or more/.test(said(pair(30, { length: 'long' }))));
+
+  // Where the linker joins is checked, not chosen.
+  check('the end of the chain can be named as a number or as a chain and number',
+    ACTIONS.link_lobes({ ...pair(30), lobes: [
+      { ...pair(30).lobes[0], attach: 74 }, { ...pair(30).lobes[1], attach: 'A1' }] }).contigs
+      === plan.contigs);
+  const interior = said({ ...pair(30), lobes: [{ ...pair(30).lobes[0], attach: 70 }, pair(30).lobes[1]] });
+  check('a point inside the lobe is refused, naming the residues that would have to go',
+    /first lobe/.test(interior) && /A71-74 \(4 residues\)/.test(interior) && /crop_structure/.test(interior),
+    interior.slice(0, 140));
+  const wrongEnd = said({ ...pair(30), lobes: [pair(30).lobes[0], { ...pair(30).lobes[1], attach: 66 }] });
+  check('so is the far end of the second lobe',
+    /second lobe/.test(wrongEnd) && /start of a chain/.test(wrongEnd) && /A1-65/.test(wrongEnd), wrongEnd.slice(0, 140));
+  check('and a chain that is not in the lobe',
+    /B/.test(said({ ...pair(30), lobes: [{ ...pair(30).lobes[0], attach: 'B74' }, pair(30).lobes[1]] })));
+
+  // What a chain can be made of.
+  check('a lobe with a hole in it is refused, not joined across the hole',
+    /35-39/.test(said(pair(30, {}, lobe('A', [[1, 20]]))) || '') === false
+      && /35-39/.test(said({ lobes: [{ structure: lobe('A', [[1, 34], [40, 74]]) },
+        { structure: lobe('A', [[1, 66]]), shift: [END + 30 - 1, 0, 0] }] })));
+  check('a lobe of two chains is asked which',
+    /chain/.test(said({ lobes: [{ structure: { text: lobe('A', [[1, 30]]).text.replace('END\n', '')
+      + lobe('B', [[1, 30]]).text, name: 'two.pdb' } }, pair(30).lobes[1]] })));
+  const picked = ACTIONS.link_lobes({ lobes: [{ structure: { text: lobe('A', [[1, 74]]).text.replace('END\n', '')
+      + lobe('B', [[1, 30]]).text, name: 'two.pdb' }, chains: 'A' }, pair(30).lobes[1]] });
+  check('and with the chain named it is the same lobe', picked.contigs === plan.contigs
+    && picked.lobes[0].chain === 'A', picked.contigs);
+  check('one lobe is refused, and so are three',
+    /exactly two/.test(said({ lobes: [pair(30).lobes[0]] }))
+      && /exactly two/.test(said({ lobes: [...pair(30).lobes, pair(30).lobes[0]] })));
+  check('a lobe laid over itself is refused as overlapping',
+    /overlap/.test(said({ lobes: [{ structure: lobe('A', [[1, 74]]) }, { structure: lobe('A', [[1, 66]]) }] })));
+
+  const withIon = ACTIONS.link_lobes({ lobes: [
+    { structure: lobe('A', [[1, 74]], true) }, pair(30).lobes[1]] });
+  check('a ligand in a lobe is named as not carried, and does not change the contig',
+    withIon.not_carried.length === 1 && /CA/.test(withIon.not_carried[0])
+      && /RFdiffusion holds protein/.test(withIon.not_carried_note)
+      && withIon.contigs === plan.contigs && withIon.residues === plan.residues,
+    JSON.stringify(withIon.not_carried));
+  check('and a lobe with none says nothing of the kind', plan.not_carried === undefined);
+
+  // A lobe can be turned or shifted into place, exactly as merge_structures does.
+  const placed = ACTIONS.link_lobes({ lobes: [
+    { structure: lobe('A', [[1, 74]]) },
+    { structure: lobe('A', [[1, 66]]), shift: [END + 30 - 1.0, 0, 0] }] });
+  const sameAgain = ACTIONS.link_lobes({ lobes: [
+    { structure: lobe('A', [[1, 74]]) },
+    { structure: lobe('A', [[1, 66]]), turn: 0, shift: [END + 30 - 1.0, 0, 0] }] });
+  check('placing a lobe is the placement merge_structures does, and a turn of nothing changes nothing',
+    placed.pdb === sameAgain.pdb && placed.gap.distance === 30);
 }
 
 // Which way a mode turns. A guiding potential that swings one domain against

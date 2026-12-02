@@ -2161,6 +2161,106 @@
       "cost": "none"
     },
     {
+      "name": "link_lobes",
+      "description": "Join two lobes with a linker diffused between them, and get ONE chain back.\n\nTwo domains designed apart, placed where they belong, are two chains, and a\nchain is the one thing RFdiffusion cannot diffuse between: it builds an output\nchain from one input chain. This writes both lobes as one chain, measures the\ngap, writes the contig, and runs the job. What comes back is a single\ncontinuous chain -- the first lobe, the linker, the second lobe -- with both\nlobes exactly as they went in, every atom, side chains included, and nothing\nmoved.\n\n`lobes` is the two, in the order the chain runs: the first lobe's LAST residue\nis joined to the second's FIRST. To join the other ends, put them the other way\nround. Each is one chain of a file (`chains`, when the file has several -- two\nplaced lobes in one file are just `chains: \"A\"` and `chains: \"B\"`). `attach` is\nthe residue the linker joins and is there to be checked: it must be the end\nbeing joined, because a linker is drawn from the end of a chain and this does\nnot cut a lobe. If it is not, the reply says what would have to go. Lobes sit\nwhere their files have them; `turn`, `rise`, `shift` and `axis` place one the way\nmerge_structures does.\n\nTHE NUMBERS. Consecutive alpha carbons are at most 3.8 A apart, so n linker\nresidues cannot span more than (n + 1) x 3.8 A however they fold. The reply's\n`gap` is the distance, that reach, and the shortest `length` that can span it; a\nshorter one is refused with those numbers before anything is run. Leave `length`\nout and it is chosen so the linker spans at most 80% of its reach -- a number from\nthe geometry, not a measured optimum, and `gap.tight` says when a length you asked\nfor needs a chain that is all but straight.\n\nSTABLE NUMBERING. The room between the lobes is exactly the linker, so the design\ncomes back under the numbers it was sent under: lobe one A1-74, linker A75-86,\nlobe two A87-152, in `numbering`. Each lobe's `offset` turns a number in its own\nfile into the one it has here. One length per job -- for several, submit several;\n`num_designs` gives different linkers of the same length.\n\nComing back: `wait_for`, then `assemble_complex` on the job for the whole chain\nas a workspace file, or `save_result`. Each design's `metrics` has `held` (where\neach lobe came from and where it is) and `built` (the linker). Ligands and ions\nin a lobe are not carried: RFdiffusion holds protein only, and `not_carried` lists\nthem.\n\n`dry_run: true` does everything but the job: it writes the lobes file and\nreturns the gap, the contig and the numbering, free, so the lobes can be measured\n(`measure_structure` with `split` and `against`) and the length chosen before a\ncard is booked. Otherwise this is a GPU job and needs approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "lobes": {
+            "type": "array",
+            "description": "Exactly two, in the order the chain runs",
+            "items": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string",
+                  "description": "A workspace file"
+                },
+                "chains": {
+                  "description": "The one chain that is the lobe, when the file has more than one",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "attach": {
+                  "description": "The residue the linker joins: the lobe's last residue for the first lobe, its first for the second. Checked, not chosen.",
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "turn": {
+                  "type": "number",
+                  "description": "Degrees about the axis"
+                },
+                "rise": {
+                  "type": "number",
+                  "description": "Angstroms along the axis"
+                },
+                "shift": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "description": "Explicit translation [x, y, z], last"
+                },
+                "axis": {
+                  "type": "object",
+                  "description": "{direction: [x,y,z], point: [x,y,z]}"
+                }
+              },
+              "required": [
+                "file"
+              ]
+            }
+          },
+          "length": {
+            "type": "integer",
+            "description": "Linker residues, one number. Default: chosen from the gap. Refused below the shortest that can reach."
+          },
+          "num_designs": {
+            "type": "integer",
+            "description": "How many to generate"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "options": {
+            "type": "object",
+            "description": "RFdiffusion settings from design_catalogue (mode motif), e.g. {\"steps\": 50}"
+          },
+          "runner": {
+            "type": "string",
+            "description": "Which runner. See design_catalogue."
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call the file the two lobes are written to"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Plan it and write the lobes file; run nothing, cost nothing"
+          }
+        },
+        "required": [
+          "lobes"
+        ]
+      },
+      "cost": "gpu"
+    },
+    {
       "name": "scan_landscape",
       "description": "Turn one part of an assembly against the other through a full revolution\nand score every step: the energy landscape of a rotation. Returns a scan id --\nuse wait_for, then scan_status for the curve and its descriptors (barrier,\nminima, period). This is what says whether a designed motor has a direction and\na stepping pattern, or is just two parts that touch. Minutes of CPU on this\nmachine; no GPU and no money.\n\nIt scans the axis as well as the angle: give `rise_min`, `rise_max` and\n`rise_step` and every (angle, rise) pair is scored, which is the surface a\nrotor that also translates moves on. Do give it for anything that is meant to\nslide rather than only turn -- a piston, a sleeve, a telescoping strut. The\nslide is the only coordinate those have, and without a rise sweep the reply has\nno axial force, no axial stiffness and no travel in it, which is to say nothing\nabout the mechanism you asked about.\n\n`backend` decides what the number means. `geometric` is packing and always\nworks. `rosetta` is an interface energy in REU and needs PyRosetta, which\n`landscape_backends` will tell you about -- it is a free non-commercial\ndownload, installed with `python3 -m proteincad.landscape setup-rosetta`. With\nrosetta you can add `repack: true`, which rebuilds the side chains at every\npoint; that is what makes the result an energy comparable with a published\nddG rather than another reading of the steric wall, and it is why it costs\n10-60 s per point instead of under one. A geometric scan cannot establish\nrotational dynamics on its own, and should not be described as if it had.",
       "parameters": {

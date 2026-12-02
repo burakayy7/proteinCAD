@@ -2064,7 +2064,7 @@ def test_tool_catalogue():
     check("exactly the money-spending tools stop for approval",
           {name for name, cost in costs.items() if cost == "gpu"}
           == {"submit_design", "fold_design", "gpu_start", "cpu_start", "score_site",
-              "predict_structure", "dock_structures"},
+              "predict_structure", "dock_structures", "link_lobes"},
           str(sorted(name for name, cost in costs.items() if cost == "gpu")))
     check("a scan is marked as costing this machine's CPU",
           costs["scan_landscape"] == "cpu")
@@ -2264,6 +2264,10 @@ def test_every_tool_runs():
             "measure_interface": {"file": "1ubq.pdb", "between": "A", "and": "A"},
             "merge_structures": {"parts": [{"file": "1ubq.pdb"},
                                            {"file": "1ubq.pdb", "shift": [40, 0, 0]}]},
+            # A dry run, so nothing is submitted; ubiquitin stands in for both lobes
+            # and is refused for overlapping itself, which is an answer.
+            "link_lobes": {"lobes": [{"file": "1ubq.pdb"}, {"file": "1ubq.pdb"}],
+                           "dry_run": True},
             # By file rather than by emdb_id: fetching one would reach the EBI,
             # and a readable refusal for a map that is not here is a fine
             # answer to this question. The real map is exercised separately.
@@ -3452,6 +3456,274 @@ def test_cannot_finish():
           _pace(context, {"stage": "loading the model", "elapsed": 40.0}) == {})
 
 
+def test_link_lobes():
+    """Two lobes, a linker to build between them, and the one chain that comes back.
+
+    Real lobes: calmodulin is two of them and a linker, so the N-lobe (5-64) and
+    the C-lobe (93-147) are two independently placed domains whose true linker is
+    known -- 28 residues, in the crystal. That is what the reach arithmetic is
+    held to: it must never ask for more than the real thing needed.
+    """
+    section("link_lobes: two lobes, one chain")
+    import math
+    from types import SimpleNamespace
+    from proteincad import agent_tools
+    from proteincad.agent_tools import ToolError
+
+    cam = (Path(__file__).parent / "fixtures" / "calmodulin-1cll.pdb").read_text()
+
+    def piece(first, last, drop=()):
+        return "\n".join(l for l in cam.splitlines()
+                         if l.startswith("ATOM") and first <= int(l[22:26]) <= last
+                         and int(l[22:26]) not in drop) + "\nEND\n"
+
+    def alpha(seq):
+        line = next(l for l in cam.splitlines() if l.startswith("ATOM")
+                    and l[12:16].strip() == "CA" and int(l[22:26]) == seq)
+        return (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+
+    apart = math.dist(alpha(64), alpha(93))
+
+    harness = Harness([{"text": "idle"}])
+    try:
+        campaign = harness.agents.start("link two lobes -- mock dry run")
+        harness.wait(campaign, seconds=30)
+        context = agent_tools.ToolContext(
+            config=harness.context.config, jobs=harness.context.jobs,
+            scans=harness.context.scans, campaign=campaign,
+            approved=set(), note=campaign.add_note)
+        campaign.write_file("lobe-n.pdb", piece(5, 64))
+        campaign.write_file("lobe-c.pdb", piece(93, 147))
+        two = [{"file": "lobe-n.pdb"}, {"file": "lobe-c.pdb"}]
+
+        # ------------------------------------------------------------ the plan
+        plan = agent_tools.run_tool(context, "link_lobes", {"lobes": two, "dry_run": True})
+        check("a dry run writes the lobes file and runs nothing",
+              plan.get("dry_run") is True and "job" not in plan
+              and context.campaign.file_path(plan["file"]).is_file(), str(plan.get("file")))
+        check("the gap is measured, alpha carbon to alpha carbon",
+              abs(plan["gap"]["distance"] - apart) < 0.01,
+              f"{plan['gap']['distance']} A against {apart:.2f} from the fixture")
+        check("the shortest linker is the one that just reaches, at 3.8 A a residue",
+              plan["gap"]["shortest_length"] == math.ceil(apart / 3.8) - 1
+              and plan["gap"]["shortest_length"] <= 28,
+              f"{plan['gap']['shortest_length']} residues, and the crystal's own linker is 28")
+        check("the contig keeps both lobes and builds the one linker between them",
+              plan["contigs"] == f"A1-60/{plan['length']}-{plan['length']}/A{60 + plan['length'] + 1}-"
+                                 f"{60 + plan['length'] + 55}", plan["contigs"])
+        check("and says the length was chosen from the gap, with room to bend",
+              plan["length_was"] == "chosen from the gap"
+              and plan["gap"]["share_of_reach"] <= 0.8 and "tight" not in plan["gap"],
+              str(plan["gap"]["share_of_reach"]))
+        n = plan["length"]
+        check("the room between the lobes is exactly the linker, so the numbers do not move",
+              plan["numbering"] == {"lobe_1": "A1-60", "linker": f"A61-{60 + n}",
+                                    "lobe_2": f"A{61 + n}-{115 + n}"}, str(plan["numbering"]))
+        check("each lobe's offset turns its own numbers into these",
+              [l["offset"] for l in plan["lobes"]] == [1 - 5, (61 + n) - 93]
+              and plan["lobes"][1]["original"] == "A93-147", str([l["offset"] for l in plan["lobes"]]))
+        written = context.campaign.read_file(plan["file"])
+        seen = sorted({int(l[22:26]) for l in written.splitlines() if l.startswith("ATOM")})
+        check("the file has one chain, both lobes whole, and nothing in the linker's room",
+              {l[21] for l in written.splitlines() if l.startswith("ATOM")} == {"A"}
+              and seen == list(range(1, 61)) + list(range(61 + n, 116 + n)),
+              f"{len(seen)} residues, {seen[0]}..{seen[-1]}")
+        # The viewer's loader keeps the first alternate conformer, so 1CLL's three
+        # altloc-B atoms are not in any file it writes. That is the loader, and
+        # older than this; what is held here is that nothing else goes.
+        def first_conformer(text):
+            return sum(1 for l in text.splitlines()
+                       if l.startswith("ATOM") and l[16] in (" ", "A"))
+        check("no atom of either lobe was moved or dropped",
+              sum(1 for l in written.splitlines() if l.startswith("ATOM"))
+              == first_conformer(piece(5, 64)) + first_conformer(piece(93, 147)),
+              f"{plan['atoms']} atoms")
+
+        # ------------------------------------------------------------ the reach
+        real = agent_tools.run_tool(context, "link_lobes",
+                                    {"lobes": two, "dry_run": True, "length": 28})
+        check("the linker the crystal has is accepted, at well under its full reach",
+              real["length"] == 28 and real["length_was"] == "as asked"
+              and real["gap"]["share_of_reach"] < 0.5, str(real["gap"]["share_of_reach"]))
+        short = _raises(lambda: agent_tools.run_tool(
+            context, "link_lobes", {"lobes": two, "dry_run": True, "length": 8}))
+        check("a linker too short to span the gap is refused, with the arithmetic",
+              isinstance(short, ToolError) and "3.8" in str(short)
+              and f"{plan['gap']['shortest_length']}" in str(short)
+              and "A64 to A93" in str(short), str(short)[:130])
+        tight = agent_tools.run_tool(context, "link_lobes", {
+            "lobes": two, "dry_run": True, "length": plan["gap"]["shortest_length"]})
+        check("one that only just reaches is allowed, and called tight",
+              "tight" in tight["gap"] and "straight" in tight["gap"]["tight"],
+              str(tight["gap"].get("tight"))[:60])
+
+        # ------------------------------------------------------- the attachment
+        check("the residue the linker joins is checked, and may be named either way",
+              agent_tools.run_tool(context, "link_lobes", {
+                  "lobes": [{"file": "lobe-n.pdb", "attach": "A64"},
+                            {"file": "lobe-c.pdb", "attach": 93}], "dry_run": True})
+              ["contigs"] == plan["contigs"])
+        interior = _raises(lambda: agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "lobe-n.pdb", "attach": 60}, {"file": "lobe-c.pdb"}],
+            "dry_run": True}))
+        check("an attachment point that is not the end is refused, naming what would go",
+              isinstance(interior, ToolError) and "A61-64" in str(interior)
+              and "4 residues" in str(interior) and "crop_structure" in str(interior),
+              str(interior)[:120])
+        # The refusal says how to get what was asked for. That advice is followed here
+        # exactly as written, so it cannot go stale without this failing.
+        check("and the way out it names is the one that works",
+              "chain A and resi 5-60" in str(interior) and "radius` of 0.5" in str(interior))
+        cut = agent_tools.run_tool(context, "crop_structure", {
+            "file": "lobe-n.pdb", "site": "chain A and resi 5-60", "radius": 0.5,
+            "name": "lobe-n-cut.pdb"})
+        after = agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "lobe-n-cut.pdb", "attach": 60}, {"file": "lobe-c.pdb"}],
+            "dry_run": True})
+        check("cut there, the lobe is 5-60 and is joined at 60",
+              cut["residues"] == 56 and after["lobes"][0]["original"] == "A5-60"
+              and after["numbering"]["lobe_1"] == "A1-56", str(after["numbering"]))
+        wrong_end = _raises(lambda: agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "lobe-n.pdb"}, {"file": "lobe-c.pdb", "attach": 147}],
+            "dry_run": True}))
+        check("so is the far end of the second lobe",
+              isinstance(wrong_end, ToolError) and "start of a chain" in str(wrong_end),
+              str(wrong_end)[:100])
+
+        # ------------------------------------------------------ what is refused
+        campaign.write_file("holey.pdb", piece(5, 64, drop=range(30, 34)))
+        holey = _raises(lambda: agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "holey.pdb"}, {"file": "lobe-c.pdb"}], "dry_run": True}))
+        check("a lobe with a hole in it is refused, not joined across the hole",
+              isinstance(holey, ToolError) and "30-33" in str(holey)
+              and "bonded" in str(holey), str(holey)[:110])
+        check("one lobe is refused", _refused(lambda: agent_tools.run_tool(
+            context, "link_lobes", {"lobes": [{"file": "lobe-n.pdb"}], "dry_run": True})))
+        overlap = _raises(lambda: agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "lobe-n.pdb"}, {"file": "lobe-n.pdb"}], "dry_run": True}))
+        check("a lobe laid over itself is refused, as overlapping",
+              isinstance(overlap, ToolError) and "overlap" in str(overlap), str(overlap)[:90])
+
+        # ------------------------------------------------- placed in one file
+        both = piece(5, 64).replace("ATOM  ", "ATOM  ") + "\n".join(
+            l[:21] + "B" + l[22:] for l in piece(93, 147).splitlines()
+            if l.startswith("ATOM")) + "\nEND\n"
+        campaign.write_file("placed.pdb", both)
+        same = agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "placed.pdb", "chains": "A"},
+                      {"file": "placed.pdb", "chains": "B"}], "dry_run": True})
+        check("two lobes placed in one file are two chains of it",
+              same["contigs"] == plan["contigs"], same["contigs"])
+        check("a file of two chains with none named is asked which",
+              _refused(lambda: agent_tools.run_tool(context, "link_lobes", {
+                  "lobes": [{"file": "placed.pdb"}, {"file": "lobe-c.pdb"}],
+                  "dry_run": True})))
+
+        # ----------------------------------------------- what would be submitted
+        class Config:
+            runner = "ec2"
+            gpu_job_seconds = 3600
+
+        class Recorder:
+            def __init__(self):
+                self.specs = []
+
+            def runner_names(self):
+                return ["ec2", "mock"]
+
+            def runner(self, name):
+                return None
+
+            def get(self, job_id):
+                return None
+
+            def submit(self, spec):
+                self.specs.append(spec)
+                return SimpleNamespace(id="j1", status="queued", total=1)
+
+        recorder = Recorder()
+        real_context = agent_tools.ToolContext(
+            config=Config(), jobs=recorder, scans=None, campaign=campaign,
+            approved=set(), note=campaign.add_note)
+        agent_tools._refuse_before_asking(real_context, "link_lobes", {"lobes": two})
+        asked = {"lobes": two, "length": 20, "num_designs": 3, "seed": 5}
+        check("a run that spends is stopped for approval until it is given",
+              isinstance(_raises(lambda: agent_tools.run_tool(real_context, "link_lobes", asked)),
+                         agent_tools.NeedsApproval) and not recorder.specs)
+        real_context.approved.add(agent_tools.approval_key("link_lobes", asked))
+        sent = agent_tools.run_tool(real_context, "link_lobes", asked)
+        spec = recorder.specs[0]
+        check("a real run submits one RFdiffusion motif job and says which",
+              sent["job"] == "j1" and len(recorder.specs) == 1
+              and spec["mode"] == "motif" and spec["model"] == "ec2", str(sent.get("job")))
+        check("its contig is the plan's, on the one chain",
+              spec["binder"]["contigs"] == "A1-60/20-20/A81-135", spec["binder"]["contigs"])
+        sent_pdb = spec["target"]["pdb"]
+        sent_seqs = sorted({int(l[22:26]) for l in sent_pdb.splitlines() if l.startswith("ATOM")})
+        check("and the target sent is both lobes whole -- no crop took a residue",
+              sent_seqs == list(range(1, 61)) + list(range(81, 136)), f"{len(sent_seqs)} residues")
+        check("the options the caller gave are the ones that went",
+              spec["run"]["numDesigns"] == 3 and spec["run"]["seed"] == 5)
+        check("the reply carries the numbering and the job together",
+              sent["numbering"]["lobe_2"] == "A81-135" and "assemble_complex" in sent["note"])
+        big = {"lobes": two, "length": 600, "num_designs": 6}
+        real_context.approved.add(agent_tools.approval_key("link_lobes", big))
+        too_big = _raises(lambda: agent_tools.run_tool(real_context, "link_lobes", big))
+        check("a job the time limit would kill is refused, though its contig is written out",
+              isinstance(too_big, ToolError) and "cannot finish" in str(too_big),
+              str(too_big)[:100])
+        check("and nothing was submitted for it", len(recorder.specs) == 1)
+
+        # ------------------------------------------------------------ the gate
+        check("a dry run costs nothing, on any runner",
+              agent_tools.cost_of(real_context, "link_lobes", {"lobes": two, "dry_run": True})
+              == "none")
+        check("a run on a GPU runner needs approval",
+              agent_tools.cost_of(real_context, "link_lobes", {"lobes": two}) == "gpu")
+        check("and one on mock does not",
+              agent_tools.cost_of(real_context, "link_lobes",
+                                  {"lobes": two, "runner": "mock"}) == "none")
+        check("it is offered to the model with the same name and a required `lobes`",
+              next(s for s in agent_tools.schemas() if s["name"] == "link_lobes")
+              ["parameters"]["required"] == ["lobes"])
+
+        # --------------------------------------------- a real protein was asked for
+        honest = harness.agents.start("link two lobes into a real protein")
+        harness.wait(honest, seconds=30)
+        honest_context = agent_tools.ToolContext(
+            config=Config(), jobs=Recorder(), scans=None, campaign=honest,
+            approved=set(), note=honest.add_note)
+        honest.write_file("lobe-n.pdb", piece(5, 64))
+        honest.write_file("lobe-c.pdb", piece(93, 147))
+        honest.write_file("fake.pdb", agent_tools.mock_design.mark_placeholder(piece(5, 64)))
+        refused = _raises(lambda: agent_tools._refuse_before_asking(
+            honest_context, "link_lobes", {"lobes": two, "runner": "mock"}))
+        check("a mock linker is refused before anyone is asked to approve it",
+              isinstance(refused, ToolError) and "real protein" in str(refused),
+              str(refused)[:90])
+        placeholder = _raises(lambda: agent_tools._refuse_before_asking(
+            honest_context, "link_lobes",
+            {"lobes": [{"file": "fake.pdb"}, {"file": "lobe-c.pdb"}]}))
+        check("and so is a lobe no model chose, for that reason",
+              isinstance(placeholder, ToolError) and "placeholder geometry" in str(placeholder),
+              str(placeholder)[:80])
+        check("a real linker over real lobes is not refused",
+              agent_tools._refuse_before_asking(honest_context, "link_lobes", {"lobes": two})
+              is None)
+        wrong = SimpleNamespace(engines=("rfdiffusion3",))
+        runs_only_rfd3 = agent_tools.ToolContext(
+            config=Config(), jobs=SimpleNamespace(
+                runner_names=lambda: ["rfd3", "ec2"], runner=lambda name: wrong),
+            scans=None, campaign=honest, approved=set(), note=honest.add_note)
+        engine = _raises(lambda: agent_tools._refuse_before_asking(
+            runs_only_rfd3, "link_lobes", {"lobes": two, "runner": "rfd3"}))
+        check("a runner that does not run RFdiffusion is refused, free and before asking",
+              isinstance(engine, ToolError) and "RFdiffusion" in str(engine)
+              and "rfdiffusion3" in str(engine), str(engine)[:90])
+    finally:
+        harness.close()
+
+
 def test_density_map():
     """A map is not a molecule, and what it is for is sizing a design.
 
@@ -3873,6 +4145,7 @@ def main() -> int:
     test_campaign_record()
     test_tool_catalogue()
     test_every_tool_runs()
+    test_link_lobes()
     test_rotor_not_binder()
     test_carries_work_forward()
     test_hosted_gpu()

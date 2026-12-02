@@ -190,7 +190,7 @@ section('the tool table is the Python one');
   // the gate is about. The approval sentence says what it is and is not --
   // cheaper an hour than a card, dearer per site scored.
   check('the tools that cost money are the ones that start or feed a machine',
-        gpu.join(',') === 'submit_design,fold_design,score_site,predict_structure,dock_structures,gpu_start,cpu_start',
+        gpu.join(',') === 'submit_design,fold_design,score_site,predict_structure,dock_structures,gpu_start,cpu_start,link_lobes',
         gpu.join(', '));
   check('and starting a cardless machine is honest about the trade',
         tools.whyApproval('cpu_start', {}).includes('less per hour than a card')
@@ -2084,6 +2084,121 @@ section('scoring a site goes through the browser agent too');
   check('both agents call every docking setting the same thing',
         pairs(python, /"(\w+)": "(\w+)"/g) === pairs(script, /(\w+): '(\w+)'/g)
         && pairs(python, /"(\w+)": "(\w+)"/g).length > 100);
+}
+
+/* linking: the mirror of link_lobes in agent_tools.py */
+{
+  console.log('\nlinking two lobes');
+  const campaign = await freshCampaign();
+  const api = fakeApi();
+  const context = contextFor(campaign, api);
+  // Calmodulin is two lobes and a linker. The N-lobe (5-64) and the C-lobe
+  // (93-147) are two independently placed domains whose true linker is known:
+  // 28 residues in the crystal. Same fixture, same numbers, as the Python half.
+  const cam = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  const piece = (first, last) => `${cam.split('\n').filter((line) => line.startsWith('ATOM')
+    && Number(line.slice(22, 26)) >= first && Number(line.slice(22, 26)) <= last).join('\n')}\nEND\n`;
+  await campaign.writeFile('lobe-n.pdb', piece(5, 64));
+  await campaign.writeFile('lobe-c.pdb', piece(93, 147));
+  const two = [{ file: 'lobe-n.pdb' }, { file: 'lobe-c.pdb' }];
+  const residuesOf = (text) => [...new Set(text.split('\n').filter((line) => line.startsWith('ATOM'))
+    .map((line) => Number(line.slice(22, 26))))];
+
+  const plan = await tools.runTool(context, 'link_lobes', { lobes: two, dry_run: true });
+  check('a dry run stops for nobody, writes the lobes file and queues nothing',
+        plan.dry_run === true && !plan.job && !api.sent.some(([route]) => route === 'submit')
+        && (await campaign.readFile(plan.file)).includes('ATOM'), plan.file);
+  check('and is free where a real run is not',
+        tools.costOf(context, 'link_lobes', { lobes: two, dry_run: true }) === 'none'
+        && tools.costOf(context, 'link_lobes', { lobes: two }) === 'gpu');
+  check('the gap is the one the Python agent measures, to the same hundredth',
+        plan.gap.distance === 43.02 && plan.gap.shortest_length === 11
+        && plan.length === 14 && plan.gap.share_of_reach === 0.75
+        && plan.gap.from === 'A60' && plan.gap.to === 'A75', JSON.stringify(plan.gap));
+  check('the contig and the numbering are the same too',
+        plan.contigs === 'A1-60/14-14/A75-129'
+        && plan.numbering.lobe_2 === 'A75-129' && plan.numbering.linker === 'A61-74'
+        && plan.lobes[0].offset === -4 && plan.lobes[1].offset === -18,
+        plan.contigs);
+  const written = residuesOf(await campaign.readFile(plan.file));
+  check('the file has both lobes whole in one chain, and nothing in the linker\'s room',
+        written.length === 115 && written[59] === 60 && written[60] === 75
+        && !(await campaign.readFile(plan.file)).split('\n')
+          .some((line) => line.startsWith('ATOM') && line[21] !== 'A'),
+        `${written.length} residues`);
+  check('the linker the crystal has is accepted, at under half its reach',
+        (await tools.runTool(context, 'link_lobes', { lobes: two, dry_run: true, length: 28 }))
+          .gap.share_of_reach < 0.5);
+
+  for (const [label, given, expected] of [
+    ['a linker too short to span the gap', { lobes: two, length: 8 },
+     /A64 to A93[\s\S]*3\.8[\s\S]*shortest that can span them is 11/],
+    ['an attachment point that is not the end',
+     { lobes: [{ file: 'lobe-n.pdb', attach: 60 }, two[1]] }, /A61-64 \(4 residues\)[\s\S]*crop_structure/],
+    ['the far end of the second lobe',
+     { lobes: [two[0], { file: 'lobe-c.pdb', attach: 147 }] }, /start of a chain/],
+    ['one lobe', { lobes: [two[0]] }, /exactly two/],
+    ['a lobe laid over itself', { lobes: [two[0], two[0]] }, /overlap/],
+  ]) {
+    let said = '';
+    try { await tools.runTool(context, 'link_lobes', { ...given, dry_run: true }); }
+    catch (error) { said = error instanceof tools.ToolError ? error.message : `threw ${error.message}`; }
+    check(`${label} is refused as a sentence`, expected.test(said), said.slice(0, 110));
+  }
+
+  const asked = { lobes: two, length: 20, num_designs: 3, seed: 5 };
+  let why = '';
+  try { await tools.runTool(context, 'link_lobes', asked); }
+  catch (error) { why = error instanceof tools.NeedsApproval ? error.why : `threw ${error.message}`; }
+  check('a real run stops for an approval, and nothing is queued before it',
+        /hosted GPU/.test(why) && !api.sent.some(([route]) => route === 'submit'), why);
+  context.approved.add(tools.approvalKey('link_lobes', asked));
+  const sent = await tools.runTool(context, 'link_lobes', asked);
+  const [route, spec] = api.sent[api.sent.length - 1];
+  check('approved, it queues one motif job through the validator first',
+        route === 'submit' && sent.job === '7' && spec.mode === 'motif'
+        && api.sent.some(([step]) => step === 'validate'), String(spec.mode));
+  check('with the plan\'s contig, on the one chain',
+        spec.binder.contigs === 'A1-60/20-20/A81-135', spec.binder.contigs);
+  check('and both lobes whole in what is sent -- no crop took a residue',
+        residuesOf(spec.target.pdb).length === 115
+        && residuesOf(spec.target.pdb)[60] === 81, `${residuesOf(spec.target.pdb).length} residues`);
+  check('the options asked for are the ones that went',
+        spec.run.numDesigns === 3 && spec.run.seed === 5);
+  check('and the reply points at what comes next',
+        /assemble_complex/.test(sent.note) && sent.numbering.lobe_2 === 'A81-135');
+
+  // An ion in a lobe goes into the lobes file, because it is the person's, but it is
+  // not a protein residue and RFdiffusion is not handed it: what is sent is the polymer.
+  const ion = 'HETATM 9001 CA    CA A 200      12.000  13.000  14.000  1.00 20.00          CA\n';
+  await campaign.writeFile('ion-lobe.pdb', piece(93, 147).replace('END\n', '') + ion + 'END\n');
+  const withIon = await tools.runTool(context, 'link_lobes',
+                                      { lobes: [two[0], { file: 'ion-lobe.pdb' }], dry_run: true });
+  check('an ion in a lobe is named as not carried, and the plan is the one without it',
+        withIon.not_carried.length === 1 && /CA/.test(withIon.not_carried[0])
+        && withIon.contigs === plan.contigs, JSON.stringify(withIon.not_carried));
+  const ionArgs = { lobes: [two[0], { file: 'ion-lobe.pdb' }], length: 20 };
+  context.approved.add(tools.approvalKey('link_lobes', ionArgs));
+  await tools.runTool(context, 'link_lobes', ionArgs);
+  const ionSpec = api.sent[api.sent.length - 1][1];
+  check('and what a real run sends is the polymer: the ion is not in it',
+        !ionSpec.target.pdb.includes('HETATM') && residuesOf(ionSpec.target.pdb).length === 115,
+        `${ionSpec.target.pdb.split('\n').filter((l) => l.startsWith('HETATM')).length} HETATM lines`);
+
+  await campaign.writeFile('mock-lobe.pdb', piece(5, 64));
+  const marked = await tools.runTool(context, 'link_lobes',
+                                     { lobes: [{ file: 'mock-lobe.pdb' }, two[1]], dry_run: true });
+  check('a dry run over placeholder geometry says so, and the file it writes carries the marker',
+        marked.placeholder_input === true && placeholder.isPlaceholder(await campaign.readFile(marked.file)),
+        marked.warning && marked.warning.slice(0, 50));
+  const mockArgs = { lobes: [{ file: 'mock-lobe.pdb' }, two[1]] };
+  context.approved.add(tools.approvalKey('link_lobes', mockArgs));
+  const queuedBefore = api.sent.filter(([step]) => step === 'submit').length;
+  let refused = '';
+  try { await tools.runTool(context, 'link_lobes', mockArgs); }
+  catch (error) { refused = error.message; }
+  check('and a real run over it is refused, not queued', /placeholder/.test(refused)
+        && api.sent.filter(([step]) => step === 'submit').length === queuedBefore, refused.slice(0, 80));
 }
 
 /**

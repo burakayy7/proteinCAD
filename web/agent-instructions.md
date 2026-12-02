@@ -520,8 +520,12 @@ written across it is still wrong. The reply says what each part came out as
 
 That contig, given as `contigs` of a motif job on the merged file, keeps both
 lobes where they are and diffuses a 12-residue linker between them; change the
-`12-12` for the linker you want, as a range if you want it sampled. It is how a
-linker gets built between two independently designed lobes. Before the GPU
+`12-12` for the linker you want, as a range if you want it sampled. The design
+is then numbered from 1 along its one chain, so unless the linker is exactly as
+long as the room, lobe two comes back under different numbers than it went out
+under (here, A87 for the A101 that went in) -- and every later call that names a
+residue has to know that. `link_lobes`, below, does this with the room made
+exactly the linker so nothing moves. Before the GPU
 sees it, `measure_structure` with `split: "resi 1-74"` and `against: "resi 101-166"`
 says whether the two lobes you merged are two lobes (see the architecture check
 below). Parts that share a
@@ -529,6 +533,56 @@ chain have to be next to each other in `parts`; and a ligand or ion in a part,
 numbered past its chain, can land on the next part's numbers -- the refusal says
 so, and `strip_ligand` takes it out first. Without `as_chain` nothing changes: a
 part keeps its own chains, renamed only where two would collide.
+
+LINKING TWO LOBES: `link_lobes`. Two lobes designed apart and placed where they
+belong, and you want ONE chain with a linker between them. This is the tool; do
+not build the contig by hand. Give it the two lobes in the order the chain runs
+-- the first lobe's last residue is joined to the second's first, and to join the
+other ends you put them the other way round:
+
+    link_lobes lobes: [{file: "n-lobe.pdb"}, {file: "c-lobe.pdb"}]
+
+Each lobe is one chain of a file (`chains` when the file has several; two placed
+lobes in one file are `chains: "A"` and `chains: "B"`), and takes `turn`, `rise`,
+`shift` and `axis` as `merge_structures` does. `attach` is the residue the linker
+joins; it is checked, not chosen. It has to be the end of the lobe, because a
+linker is drawn from the end of a chain and this does not cut a lobe -- if it is
+not, the reply says which residues would have to go and how to cut them with
+`crop_structure`.
+
+What it does that merge_structures and a hand-written contig do not:
+
+  - MEASURES THE GAP. The reply's `gap` is the alpha-carbon distance between the
+    two attachment points, the reach a linker of each length has (consecutive
+    alpha carbons are at most 3.8 A apart, so n residues span at most
+    (n + 1) x 3.8 A), `shortest_length` and `comfortable_length`. A `length`
+    below the shortest is refused with those numbers, free, before a card is
+    booked. Left out, `length` is the shortest that spans at most 80% of its
+    reach. That is a number from the geometry and not a measured optimum: say so
+    if you report it. `gap.tight` appears when the length asked for needs a chain
+    that is almost straight.
+  - KEEPS THE NUMBERS. The room between the lobes is exactly the linker, so the
+    design comes back numbered as it was sent: lobe one A1-74, linker A75-86,
+    lobe two A87-152. `numbering` says so and each lobe's `offset` turns a
+    number in its own file into the one it has now. The linker length is one
+    number per job; for several lengths, run several jobs.
+  - RETURNS ONE CHAIN WITH BOTH LOBES IN IT, as the atoms they went in with, side
+    chains included, nothing moved. `assemble_complex` on the finished job writes
+    it; each design's `metrics` has `held` (where each lobe came from and where it
+    is) and `built` (the linker).
+
+Run it with `dry_run: true` first. That writes the lobes file and returns the gap,
+the contig and the numbering for free, which is when to measure the lobes
+(`measure_structure` with `split` and `against`) and choose the length. The real
+run is a GPU job and needs approval. A ligand or ion in a lobe is not carried
+into the design: RFdiffusion holds protein only, and `not_carried` lists it. A lobe
+with a gap in its own numbering is refused, and so are lobes that overlap.
+
+After the linker is built, sequence design is `fold_design` on the job: the
+lobes are held at the sequences they went in with and only the linker is
+designed, which is what you want when the lobes were designed already. A linker
+that came back is a backbone. It has not been shown to fold, to hold the lobes
+in the orientation you placed them, or to leave them free to move; say that.
 
 When you do sequence an assembly of more than one protein, use `tie_groups`,
 not `tie`. A C8 axle inside a C4 rotor is two proteins; `tie` would demand one

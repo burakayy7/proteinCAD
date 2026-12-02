@@ -287,3 +287,8 @@ def interface(text: str, *, between, and_, name: str = "structure.pdb",
 def merge(parts: list) -> dict:
     """Several structures into one frame, each placed where it is told."""
     return call("merge", parts=parts)
+
+
+def link_lobes(lobes: list, *, length=None) -> dict:
+    """Two lobes as one chain with room for a linker, and whether the linker can reach."""
+    return call("link_lobes", lobes=lobes, length=length)

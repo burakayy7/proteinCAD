@@ -28,8 +28,8 @@ import {
   SelectionError, describeSelection, expandToResidues, select,
 } from '../core/selection.js';
 import {
-  buildEsm3Spec, buildJobSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec, cropMask, cropSpans,
-  ligandsIn, summariseSpec,
+  buildEsm3Spec, buildJobSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec, contigChainProblems,
+  cropMask, cropSpans, ligandsIn, summariseSpec,
   ESM3_MODE_NEEDS, MODE_NEEDS, PROTEINA_MODE_NEEDS, RFAA_MODE_NEEDS, RFD3_MODE_NEEDS,
 } from '../design/spec.js';
 import {
@@ -4583,19 +4583,20 @@ ACTIONS.merge = (request) => {
         + 'column of the file, and a contig names its chain with one letter.');
     }
 
+    // Where the part's numbering starts. Not in the tool's schema: it is for the
+    // callers that know what the room between two parts is for. `link_lobes` makes
+    // it the linker, so the numbers a design comes back under are the numbers it
+    // was sent under.
+    const startAt = given.start_at === undefined || given.start_at === null
+      ? null : Math.round(number(given.start_at, NaN));
+    if (startAt !== null && (!asChain || !(startAt >= 1))) {
+      throw new Fault(`${where}: \`start_at\` is a residue number of 1 or more, and only for a `
+        + 'part written as one chain with `as_chain`');
+    }
+
     const copies = Math.round(number(given.copies, 1));
     if (!(copies >= 1 && copies <= 60)) throw new Fault(`${where}: \`copies\` is 1 to 60`);
-    const turn = number(given.turn, 0);
-    const rise = number(given.rise, 0);
-    const copyRise = number(given.copy_rise, 0);
-    const vector = Array.isArray(given.shift) && given.shift.length === 3
-      ? given.shift.map((v) => number(v, 0)) : null;
-    if (given.shift !== undefined && given.shift !== null && !vector) {
-      throw new Fault(`${where}: \`shift\` is a translation in angstroms: [x, y, z]`);
-    }
-    const axis = given.axis && given.axis.direction
-      ? { direction: unitOf(given.axis.direction), point: (given.axis.point || [0, 0, 0]).map(Number) }
-      : { direction: [0, 0, 1], point: [0, 0, 0] };
+    const { turn, rise, copyRise, vector, axis } = placementOf(given, where);
 
     // Copy k is turned a further 360/copies round the axis and lifted a further
     // `copy_rise` along it, which is the same arrangement `ring` makes -- so one
@@ -4613,6 +4614,7 @@ ACTIONS.merge = (request) => {
       chains,
       copies,
       as_chain: asChain || undefined,
+      start_at: startAt === null ? undefined : startAt,
       firstEntry,
       applied: { turn: turn || null, rise: rise || null, copy_rise: copyRise || null,
                  shift: vector ? vector.map((v) => round(v, 3)) : null },
@@ -4672,6 +4674,29 @@ ACTIONS.merge = (request) => {
 };
 
 /**
+ * How a part is put where it goes: a turn and a rise about an axis (z through
+ * the origin unless one is given), and then an explicit shift. One reading of
+ * those words for `merge` and `link_lobes`, so a lobe is placed the same way
+ * whichever of them it is given to.
+ */
+function placementOf(given, where) {
+  const vector = Array.isArray(given.shift) && given.shift.length === 3
+    ? given.shift.map((v) => number(v, 0)) : null;
+  if (given.shift !== undefined && given.shift !== null && !vector) {
+    throw new Fault(`${where}: \`shift\` is a translation in angstroms: [x, y, z]`);
+  }
+  return {
+    turn: number(given.turn, 0),
+    rise: number(given.rise, 0),
+    copyRise: number(given.copy_rise, 0),
+    vector,
+    axis: given.axis && given.axis.direction
+      ? { direction: unitOf(given.axis.direction), point: (given.axis.point || [0, 0, 0]).map(Number) }
+      : { direction: [0, 0, 1], point: [0, 0, 0] },
+  };
+}
+
+/**
  * Parts that become one chain, numbered so the chain makes sense.
  *
  * Each stretch is shifted, not renumbered from nothing, so a stretch keeps the
@@ -4699,10 +4724,21 @@ function joinParts(entries, describe) {
         + 'chain is written in one stretch of the file.');
     }
     if (!chain) {
-      chain = { next: 1, ranges: [], residues: 0, parts: [] };
+      chain = { next: 1, last: 0, ranges: [], residues: 0, parts: [] };
       made.set(id, chain);
     }
+    if (part.start_at !== undefined && part.start_at <= chain.last) {
+      throw new Fault(`part ${index + 1} is asked to start at residue ${part.start_at} of chain ${id}, `
+        + `which an earlier part of that chain already reaches (${chain.last}). A chain's parts `
+        + 'are numbered upwards, one after the other.');
+    }
     before = id;
+    // A start the caller named outright is a room it chose, and the one number a
+    // contig across it can be written with: the linker has to be exactly that
+    // long for the parts to come back under the numbers they went out under.
+    if (part.start_at !== undefined && chain.last && chain.room === undefined) {
+      chain.room = part.start_at - chain.last - 1;
+    }
     chain.parts.push(index + 1);
     part.numbered = [];
 
@@ -4720,7 +4756,7 @@ function joinParts(entries, describe) {
         const basis = polymer.length ? polymer : here;
         let first = Infinity;
         for (const res of basis) if (res.seq < first) first = res.seq;
-        const offset = chain.next - first;
+        const offset = (part.start_at !== undefined ? part.start_at : chain.next) - first;
         entry.renumber.set(source.index, offset);
 
         for (const res of here) {
@@ -4751,6 +4787,7 @@ function joinParts(entries, describe) {
         part.numbered.push(...spelled);
         chain.ranges.push(...spelled);
         chain.residues += numbers.length;
+        chain.last = Math.max(chain.last, numbers[numbers.length - 1]);
         chain.next = Math.ceil((numbers[numbers.length - 1] + 20) / 100) * 100 + 1;
       }
     }
@@ -4761,7 +4798,8 @@ function joinParts(entries, describe) {
     parts: chain.parts, residues: chain.residues, ranges: chain.ranges,
   }]));
   const two = [...made.values()].find((chain) => chain.ranges.length >= 2);
-  const example = two ? `${two.ranges[0]}/12-12/${two.ranges[1]}` : '';
+  const built = two && two.room !== undefined && two.ranges.length === 2 ? two.room : 12;
+  const example = two ? `${two.ranges[0]}/${built}-${built}/${two.ranges[1]}` : '';
   return {
     reply: {
       chains,
@@ -4769,10 +4807,262 @@ function joinParts(entries, describe) {
     },
     note: ' Parts that share a chain are numbered with room between them, and `chains` '
       + 'says which numbers each has.' + (example
-        ? ` A linker is diffused across that room with a contig like \`${example}\` (12-12 is `
+        ? ` A linker is diffused across that room with a contig like \`${example}\` (${built}-${built} is `
           + 'the length to build), as the `contigs` of a motif job.' : ''),
   };
 }
+
+/**
+ * The longest two consecutive alpha carbons can be apart: a trans peptide's. It
+ * is the one hard number a linker has, because it bounds how far n residues can
+ * reach however they are folded -- n residues between two attachment points make
+ * n + 1 steps of at most this, so the points are at most (n + 1) * 3.8 apart.
+ */
+const CA_CA = 3.8;
+/** The share of that reach a suggested linker spans, so it has some slack to bend in. */
+const LINK_COMFORT = 0.8;
+/** Past this a linker has to be all but a straight line, which a built one almost never is. */
+const LINK_TIGHT = 0.85;
+
+/**
+ * One of the two lobes `link_lobes` joins: which chain, which residues, whether
+ * the chain is one a linker can be drawn from.
+ *
+ * Refused here, each in words that name the fix, because every one of them is
+ * a job that would otherwise be accepted and then fail or quietly build the
+ * wrong thing on a card: a lobe of several chains has no one end to join; a gap
+ * in the numbering is read by RFdiffusion as a bond across the hole.
+ */
+function readLobe(given, index) {
+  const where = index === 0 ? 'the first lobe' : 'the second lobe';
+  const structure = parse({ structure: given.structure });
+  const proteinChains = structure.chains.filter((chain) => structure.residues
+    .some((res) => res.chainIndex === chain.index && res.kind === Kind.PROTEIN));
+  const named = asked(given.chains);
+  if (named && named.length !== 1) {
+    throw new Fault(`${where} is one chain, and \`chains\` names ${named.length} `
+      + `(${named.join(', ')}). A lobe that is several chains has no one end for a linker to join.`);
+  }
+  let chain;
+  if (named) {
+    chain = proteinChains.find((c) => c.id === named[0]);
+    if (!chain) {
+      throw new Fault(`${where} (${structure.name}) has no protein chain ${named[0]}. It has `
+        + `${proteinChains.map((c) => c.id).join(', ') || 'none'}.`);
+    }
+  } else if (proteinChains.length === 1) {
+    chain = proteinChains[0];
+  } else if (proteinChains.length) {
+    throw new Fault(`${where} (${structure.name}) has ${proteinChains.length} protein chains `
+      + `(${proteinChains.map((c) => c.id).join(', ')}), and a lobe is one chain: say which `
+      + 'with `chains`.');
+  } else {
+    throw new Fault(`${where} (${structure.name}) has no protein in it.`);
+  }
+
+  const residues = structure.residues
+    .filter((res) => res.chainIndex === chain.index && res.kind === Kind.PROTEIN)
+    .sort((a, b) => a.seq - b.seq);
+  const inserted = residues.find((res) => String(res.insCode || '').trim());
+  if (inserted) {
+    throw new Fault(`${where} (${structure.name}) has residue ${inserted.seq}${inserted.insCode}, `
+      + 'with an insertion code, and a contig has no way to write one. Renumber the chain first.');
+  }
+  for (let i = 1; i < residues.length; i++) {
+    if (residues[i].seq === residues[i - 1].seq) {
+      throw new Fault(`${where} (${structure.name}) numbers two residues ${residues[i].seq} in `
+        + `chain ${chain.id}.`);
+    }
+    if (residues[i].seq !== residues[i - 1].seq + 1) {
+      throw new Fault(`${where} (${structure.name}) is missing residues ${residues[i - 1].seq + 1}-`
+        + `${residues[i].seq - 1} of chain ${chain.id}. RFdiffusion reads a contig across a gap `
+        + 'as though the two sides were bonded, so a lobe with a hole in it would be joined '
+        + 'across the hole. Build the missing stretch first, or take the lobe without it.');
+    }
+  }
+  const noCa = residues.find((res) => !alphaCarbon(structure, res));
+  if (noCa) {
+    throw new Fault(`${where} (${structure.name}) has no alpha carbon at ${chain.id}${noCa.seq}, `
+      + 'so the distance a linker has to span cannot be measured.');
+  }
+  const others = structure.residues
+    .filter((res) => res.chainIndex === chain.index
+      && (res.kind === Kind.LIGAND || res.kind === Kind.ION))
+    .map((res) => `${res.name} ${chain.id}${res.seq}`);
+  return {
+    where, structure, chain, residues, others,
+    first: residues[0], last: residues[residues.length - 1],
+  };
+}
+
+/** `attach` is the residue the linker joins, and it has to be the end the linker is at. */
+function checkAttach(value, lobe, end) {
+  if (value === undefined || value === null || String(value).trim() === '') return;
+  const match = String(value).trim().match(/^([A-Za-z]?)(\d+)$/);
+  if (!match) {
+    throw new Fault(`${lobe.where}: \`attach\` is a residue number, like 74 or ${lobe.chain.id}74.`);
+  }
+  if (match[1] && match[1] !== lobe.chain.id) {
+    throw new Fault(`${lobe.where}: \`attach\` names chain ${match[1]}, and the lobe is chain `
+      + `${lobe.chain.id}.`);
+  }
+  const seq = Number(match[2]);
+  const want = end === 'last' ? lobe.last : lobe.first;
+  if (seq === want.seq) return;
+  const label = `${lobe.chain.id}${want.seq}`;
+  if (!lobe.residues.some((res) => res.seq === seq)) {
+    throw new Fault(`${lobe.where} (${lobe.structure.name}) has no residue ${seq} in chain `
+      + `${lobe.chain.id}; it runs ${lobe.first.seq}-${lobe.last.seq}.`);
+  }
+  const beyond = end === 'last'
+    ? `${lobe.chain.id}${seq + 1}-${lobe.last.seq}` : `${lobe.chain.id}${lobe.first.seq}-${seq - 1}`;
+  const count = end === 'last' ? lobe.last.seq - seq : seq - lobe.first.seq;
+  throw new Fault(`${lobe.where}: a linker joins the ${end === 'last' ? 'end' : 'start'} of a `
+    + `chain, which is ${label}, and ${lobe.chain.id}${seq} is not it -- ${beyond} (${count} `
+    + `residue${count === 1 ? '' : 's'}) would have to go, and this does not cut a lobe. Attach at `
+    + `${label}, or cut it first: \`crop_structure\` with \`site\` \`chain ${lobe.chain.id} and `
+    + `resi ${end === 'last' ? `${lobe.first.seq}-${seq}` : `${seq}-${lobe.last.seq}`}\` and a `
+    + '`radius` of 0.5 keeps just those.');
+}
+
+/**
+ * Two lobes, joined by a linker to be built between them: the file to send, the
+ * contig that says so, and whether the linker can reach.
+ *
+ * `merge` with `as_chain` already makes the two one chain, which is what lets
+ * RFdiffusion diffuse between them at all. This is the rest of what has to be
+ * right before a card is booked, and each part was a way to lose a job:
+ *
+ *   the reach.  The attachment points are a measurable distance apart, and
+ *               consecutive alpha carbons are at most 3.8 A apart, so a linker
+ *               of n residues cannot span more than (n + 1) * 3.8 A however it
+ *               folds. A shorter one is refused with the numbers instead of
+ *               being built and failing to close.
+ *   the room.   The gap between the lobes is exactly the linker, so the chain
+ *               comes back numbered as it was sent: lobe one keeps its numbers,
+ *               the linker takes the ones between, lobe two follows. RFdiffusion
+ *               numbers a chain it builds from 1, so a file with a gap of some
+ *               other size would come back under different numbers than it went
+ *               out under, and every later call that names a residue would be
+ *               naming the wrong one.
+ *   the order.  A chain has a direction. The first lobe's last residue is joined
+ *               to the second's first; to join the other ends, swap them.
+ *
+ * Nothing is moved that was not asked for: each lobe is placed with the turn,
+ * rise, shift and axis `merge` takes, and otherwise stays where its file has it.
+ */
+ACTIONS.link_lobes = (request) => {
+  const given = Array.isArray(request.lobes) ? request.lobes : [];
+  if (given.length !== 2) {
+    throw new Fault('`lobes` takes exactly two: the lobe the chain starts with and the one it '
+      + "ends with. The linker joins the first's last residue to the second's first; to join "
+      + 'the other ends, put them the other way round.');
+  }
+  const lobes = given.map((entry, index) => readLobe(entry, index));
+  checkAttach(given[0].attach, lobes[0], 'last');
+  checkAttach(given[1].attach, lobes[1], 'first');
+
+  const moved = given.map((entry, index) => {
+    const { turn, rise, vector, axis } = placementOf(entry, lobes[index].where);
+    let matrix = turnAbout(axis.direction, axis.point, turn, rise);
+    if (vector) matrix = mul(translateBy(vector), matrix);
+    return matrix;
+  });
+  const end = applyTo(moved[0], alphaCarbon(lobes[0].structure, lobes[0].last));
+  const start = applyTo(moved[1], alphaCarbon(lobes[1].structure, lobes[1].first));
+  const distance = Math.hypot(end[0] - start[0], end[1] - start[1], end[2] - start[2]);
+
+  const join = `${lobes[0].chain.id}${lobes[0].last.seq} to ${lobes[1].chain.id}${lobes[1].first.seq}`;
+  const shortest = Math.max(1, Math.ceil(distance / CA_CA) - 1);
+  const comfortable = Math.max(shortest, 3, Math.ceil(distance / (CA_CA * LINK_COMFORT)) - 1);
+  const asked_ = request.length;
+  const chosen = asked_ === undefined || asked_ === null || asked_ === '';
+  const length = chosen ? comfortable : Math.round(number(asked_, NaN));
+  if (!(length >= 1)) throw new Fault('`length` is the number of linker residues, 1 or more');
+  const reach = (length + 1) * CA_CA;
+  if (length < shortest) {
+    throw new Fault(`the attachment points (${join}) are ${round(distance, 1)} A apart, alpha `
+      + `carbon to alpha carbon, and consecutive alpha carbons are at most ${CA_CA} A apart, so a `
+      + `linker of ${length} residue${length === 1 ? '' : 's'} reaches ${round(reach, 1)} A at `
+      + `the very most. The shortest that can span them is ${shortest}; about ${comfortable} `
+      + 'leaves it room to bend. Or bring the lobes closer: `shift`, `turn` and `rise` on a '
+      + 'lobe move it, as they do in merge_structures.');
+  }
+
+  const first = lobes[0].residues.length;
+  const second = lobes[1].residues.length;
+  const secondStarts = first + length + 1;
+  const merged = ACTIONS.merge({
+    parts: given.map((entry, index) => ({
+      structure: entry.structure,
+      chains: [lobes[index].chain.id],
+      as_chain: 'A',
+      turn: entry.turn, rise: entry.rise, shift: entry.shift, axis: entry.axis,
+      ...(index === 1 ? { start_at: secondStarts } : {}),
+    })),
+  });
+  if (!merged.fit.fits) {
+    throw new Fault(`the two lobes overlap (${merged.fit.verdict}) A linker cannot be built `
+      + 'between lobes that are inside each other.');
+  }
+
+  const one = `A1-${first}`;
+  const two = `A${secondStarts}-${secondStarts + second - 1}`;
+  const linker = `A${first + 1}-${first + length}`;
+  const numbered = merged.parts.map((part) => (part.numbered || []).join(','));
+  if (numbered[0] !== one || numbered[1] !== two) {
+    // Not a refusal about the question: the numbers it wrote are not the ones it
+    // was asked to, which is a fault in this and not in anything sent.
+    throw new Error(`link_lobes numbered the lobes ${numbered.join(' and ')} and meant ${one} and ${two}`);
+  }
+  const contigs = `${one}/${length}-${length}/${two}`;
+  const problems = contigChainProblems(contigs);
+  if (problems.length) throw new Error(`link_lobes wrote a contig it should not have: ${problems[0]}`);
+
+  const used = distance / reach;
+  const notCarried = lobes.flatMap((lobe) => lobe.others.map((name) => `${name} (${lobe.where})`));
+  return {
+    pdb: merged.pdb,
+    contigs,
+    length,
+    length_was: chosen ? 'chosen from the gap' : 'as asked',
+    residues: first + length + second,
+    numbering: { lobe_1: one, linker, lobe_2: two },
+    lobes: lobes.map((lobe, index) => ({
+      file: lobe.structure.name,
+      chain: lobe.chain.id,
+      residues: lobe.residues.length,
+      original: `${lobe.chain.id}${lobe.first.seq}-${lobe.last.seq}`,
+      numbered: index === 0 ? one : two,
+      // What to add to a number in the lobe's own file to get the one it has here.
+      offset: (index === 0 ? 1 : secondStarts) - lobe.first.seq,
+    })),
+    gap: {
+      from: `A${first}`,
+      to: `A${secondStarts}`,
+      distance: round(distance, 2),
+      reach_per_residue: CA_CA,
+      reach: round(reach, 1),
+      shortest_length: shortest,
+      comfortable_length: comfortable,
+      share_of_reach: round(used, 2),
+      ...(used > LINK_TIGHT ? {
+        tight: `the linker would have to span ${Math.round(used * 100)}% of its longest possible `
+          + 'reach, which takes a chain that is all but straight. Give it more residues.',
+      } : {}),
+    },
+    fit: merged.fit,
+    atoms: merged.atoms,
+    ...(notCarried.length ? {
+      not_carried: notCarried,
+      not_carried_note: 'RFdiffusion holds protein and nothing else, so these are not in what '
+        + 'comes back. They are in the file that was written, and `place_ion` or merge_structures '
+        + 'puts one back once there is a design.',
+    } : {}),
+    note: `the first lobe is ${one}, the linker ${linker} and the second lobe ${two}: the room `
+      + 'between the lobes is exactly the linker, so the design comes back under these numbers.',
+  };
+};
 
 /**
  * An orthonormal frame about an axis, with a zero to measure angles from.

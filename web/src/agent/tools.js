@@ -178,7 +178,10 @@ export function costOf(context, name, args) {
   // because it runs nothing.
   //
   // One exception, and it is the same thing: a dock has its dry run inside it.
-  if (name === 'dock_structures' && args && args.dry_run) return 'none';
+  //
+  // And the same for `link_lobes`, whose dry run writes the lobes file and measures
+  // the gap and runs nothing.
+  if ((name === 'dock_structures' || name === 'link_lobes') && args && args.dry_run) return 'none';
   return entry.cost;
 }
 
@@ -1956,6 +1959,71 @@ body('merge_structures', async (context, args) => {
     out, await carry(context, built.pdb, ...sources));
   const { pdb, ...rest } = built;
   return { file: written, ...rest };
+});
+
+/**
+ * Two lobes, a linker between them, one chain back.
+ *
+ * The geometry, the numbering and every refusal are `ACTIONS.link_lobes`, which
+ * the Python agent reaches through node, so the two cannot disagree. What is
+ * here is what only a host can do: read the two files, write the lobes file,
+ * and queue the job through the same spec builder `submit_design` uses.
+ */
+body('link_lobes', async (context, args) => {
+  const given = Array.isArray(args.lobes) ? args.lobes : [];
+  const parts = [];
+  const sources = [];
+  for (const entry of given) {
+    const source = name(entry && entry.file);
+    sources.push(source);
+    const { file, ...rest } = entry;
+    parts.push({ ...rest, structure: { text: await readText(context, source), name: source } });
+  }
+  const { pdb, ...plan } = ACTIONS.link_lobes({ lobes: parts, length: args.length });
+  const stems = sources.map((source) => source.replace(/\.[^.]*$/, ''));
+  const out = name(args.name || (stems[0] !== stems[1]
+    ? `${stems[0]}-${stems[1]}-lobes.pdb` : `${stems[0]}-lobes.pdb`));
+  const written = await context.campaign.writeFile(out, await carry(context, pdb, ...sources));
+  const reply = { file: written, ...plan };
+  const note = await placeholderNote(context, ...sources);
+  if (note) { reply.placeholder_input = true; reply.warning = note; }
+
+  if (args.dry_run) {
+    return {
+      ...reply,
+      dry_run: true,
+      note: `nothing was run. ${plan.note} Call it again without \`dry_run\` to run the job.`,
+    };
+  }
+
+  await refusePlaceholderInput(context, ...sources);
+  // The same spec the Design panel builds for a motif job over this file. `polymer`
+  // is every residue of both lobes, so what is sent is the whole of each, and the
+  // contig is the plan's.
+  const [spec, summary] = await specFor(context, {
+    file: written,
+    mode: 'motif',
+    site: 'polymer',
+    contigs: plan.contigs,
+    length_min: plan.residues,
+    length_max: plan.residues,
+    num_designs: args.num_designs,
+    seed: args.seed,
+    options: args.options,
+  });
+  const job = await context.api.submit(spec);
+  context.note('job', `queued job ${job.id}: link ${plan.lobes[0].numbered} to `
+    + `${plan.lobes[1].numbered} through ${plan.length} residues on the hosted GPU`);
+  return {
+    ...reply,
+    job: job.id,
+    status: job.status,
+    total: job.total,
+    runner: 'cloud',
+    spec: summary,
+    note: `${plan.note} When it finishes, \`assemble_complex\` on the job writes the whole `
+      + 'chain to the workspace.',
+  };
 });
 
 /* ------------------------------------------------------------- the landscape */
