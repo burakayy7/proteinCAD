@@ -2546,6 +2546,44 @@ def _check_measuring_a_ring(agent_tools, context):
           _refused(lambda: agent_tools.run_tool(
               context, "merge_structures", {"parts": [{"file": "ring4.pdb"}]})))
 
+    # Whether two parts of one design are two lobes, asked of the one backbone.
+    # The test is the shared JS, so the answer and the refusals are the same
+    # words in both agents; this checks they travel through the Python tool.
+    def _blob(z0):
+        return [(i * 4 - 6, j * 4 - 6, z0 + k * 4)
+                for i in range(4) for j in range(4) for k in range(4)]
+
+    def _pdb(points):
+        return "".join(
+            f"ATOM  {n + 1:5d}  CA  ALA A{n + 1:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00           C  \n"
+            for n, (x, y, z) in enumerate(points)) + "END\n"
+
+    _link = [(0.0, 0.0, -34.0 + i * 5) for i in range(6)]
+    context.campaign.write_file("two.pdb", _pdb(_blob(-50) + _link + _blob(0)))
+    context.campaign.write_file("bundle.pdb", _pdb(_blob(0)))
+    _apart = agent_tools.run_tool(context, "measure_structure", {
+        "file": "two.pdb", "split": "resi 1-64", "against": "resi 71-134"})
+    check("measure_structure with split and against says two lobes, linker left out",
+          _apart["architecture"]["separate"] is True
+          and _apart["architecture"]["other_residues"] == 64, str(_apart.get("architecture")))
+    _cut = agent_tools.run_tool(context, "measure_structure",
+                                {"file": "bundle.pdb", "split": "resi 1-32"})
+    check("and one body when the two sides are one bundle",
+          _cut["architecture"]["separate"] is False
+          and "one body" in _cut["architecture"]["reads_as"], _cut["architecture"]["reads_as"][:50])
+    check("with no split the reply carries no architecture",
+          "architecture" not in agent_tools.run_tool(context, "measure_structure",
+                                                     {"file": "two.pdb"}))
+    _wrong = ""
+    try:
+        agent_tools.run_tool(context, "measure_structure", {"file": "two.pdb", "against": "resi 1-5"})
+    except Exception as error:  # a ToolError, carrying the shared refusal
+        _wrong = str(error)
+    check("against without split is refused in the shared words", "needs `split`" in _wrong, _wrong[:70])
+    _props = next(s for s in agent_tools.schemas()
+                  if s["name"] == "measure_structure")["parameters"]["properties"]
+    check("and the schema offers both to the agent", "split" in _props and "against" in _props)
+
     # Two lobes designed apart are two chains; written as one, a linker can be
     # diffused between them. The tool carries the letter through to the shared JS.
     def _lobe(first, last):

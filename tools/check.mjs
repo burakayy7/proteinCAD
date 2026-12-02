@@ -940,6 +940,84 @@ section('which way a mode turns');
       && /none of the modes found a hinge/.test(none.note), none.note.slice(-120));
 }
 
+// Are two parts of one structure separate lobes? `lobes` is that test, and it was
+// reachable only through compare_states with a second state. A design has to be
+// askable before one exists: `measure_structure` with `split` is the same test on
+// one backbone.
+section('two lobes, asked of one structure');
+{
+  const blob = (z0) => {
+    const out = [];
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let l = 0; l < 4; l++) {
+      out.push([i * 4 - 6, j * 4 - 6, z0 + l * 4]);
+    }
+    return out;
+  };
+  const write = (points, extra = []) => `${[...points.map((p, n) => `ATOM  ${String(n + 1).padStart(5)}  CA  ALA A${String(n + 1).padStart(4)}    `
+    + `${p[0].toFixed(3).padStart(8)}${p[1].toFixed(3).padStart(8)}${p[2].toFixed(3).padStart(8)}`
+    + '  1.00  0.00           C  '), ...extra].join('\n')}\nEND\n`;
+  const linker = Array.from({ length: 6 }, (_, i) => [0, 0, -34 + i * 5]);
+  const two = write([...blob(-50), ...linker, ...blob(0)]);
+  const bundle = write(blob(0));
+  const ask = (text, more) => ACTIONS.measure({ structure: { text, name: 'x.pdb' }, ...more });
+  const refused = (text, more) => { try { ask(text, more); return ''; } catch (e) { return e.message; } };
+
+  const apart = ask(two, { split: 'resi 1-64' }).architecture;
+  check('two compact lobes with a gap between them are two lobes',
+    apart.separate === true && apart.separation > apart.must_exceed,
+    `${apart.separation} A apart against ${apart.must_exceed}`);
+  check('and it says what each side was, and how many residues',
+    apart.split === 'resi 1-64' && apart.held_residues === 64 && apart.other_residues === 70
+      && apart.against === 'everything else that is polymer', JSON.stringify(apart).slice(0, 120));
+  const cut = ask(bundle, { split: 'resi 1-32' }).architecture;
+  check('one bundle with a line drawn through it is one body, and says so',
+    cut.separate === false && /one body/.test(cut.reads_as) && /inside each other/.test(cut.reads_as),
+    `${cut.separation} A apart against ${cut.must_exceed}`);
+
+  // The linker belongs to neither lobe when both are named.
+  const named = ask(two, { split: 'resi 1-64', against: 'resi 71-134' }).architecture;
+  check('naming the second lobe leaves the linker out of both',
+    named.other_residues === 64 && named.against === 'resi 71-134' && named.separate === true
+      && Math.abs(named.separation - 50) < 0.5 && named.moving_radius < apart.moving_radius,
+    `${named.separation} A, other lobe radius ${named.moving_radius} against ${apart.moving_radius}`);
+
+  // The same numbers compare_states gives, for the same split: this is that
+  // test, not another one that happens to be called the same.
+  const states = ACTIONS.compare_states({
+    closed: { text: bundle, name: 'a.pdb' }, open: { text: bundle, name: 'a.pdb' },
+    hold_still: 'resi 1-32' }).architecture;
+  check('and they are the numbers compare_states gives the same split, field for field',
+    states.separation === cut.separation && states.held_radius === cut.held_radius
+      && states.moving_radius === cut.moving_radius && states.separate === cut.separate,
+    `${JSON.stringify(states)} vs ${cut.separation} ${cut.held_radius} ${cut.moving_radius}`);
+
+  // A ligand does not move a centre.
+  const ligand = 'HETATM 9001 CA    CA A 900     100.000 100.000 100.000  1.00  0.00          CA';
+  const withLigand = ask(write([...blob(-50), ...linker, ...blob(0)], [ligand]),
+    { split: 'resi 1-64' }).architecture;
+  check('a ligand across the box is not counted in either lobe',
+    withLigand.separation === apart.separation && withLigand.other_residues === 70,
+    `${withLigand.separation} against ${apart.separation}`);
+
+  // Chains are parts, as they are everywhere else.
+  const chained = `${write(blob(-50)).replace(/END\n$/, '')}${write(blob(0)).replace(/ ALA A/g, ' ALA B')
+    .replace(/^ATOM  (\d{5})/gm, (m, n) => `ATOM  ${String(Number(n) + 64).padStart(5)}`)}`;
+  const byChain = ask(chained, { split: 'A' }).architecture;
+  check('a chain is a lobe, read as chains', byChain.read_as === 'chains' && byChain.separate === true
+    && byChain.held_residues === 64 && byChain.other_residues === 64,
+    JSON.stringify(byChain).slice(0, 140));
+
+  check('against without split is refused', /needs `split`/.test(refused(two, { against: 'resi 1-5' })));
+  check('the same residues in both lobes are refused', /share 5 residues/.test(
+    refused(two, { split: 'resi 1-10', against: 'resi 6-20' })));
+  check('a split that is the whole polymer has nothing to be separate from', /nothing\s+left/.test(
+    refused(two, { split: 'resi 1-134' })));
+  check('a split that is only a ligand is not a lobe', /no protein or nucleic acid/.test(
+    refused(write(blob(0), [ligand]), { split: 'resi 900' })));
+  check('and no split means no architecture, and the rest of the reply as it was',
+    ask(two, {}).architecture === undefined && ask(two, {}).geometry.radius_of_gyration > 0);
+}
+
 // --- flagellar motor-hook complex: the large-assembly stress test -----------
 section('7cgo.cif  (Salmonella flagellar motor-hook complex, stress test)');
 const big = load('data/cache/7cgo.cif');

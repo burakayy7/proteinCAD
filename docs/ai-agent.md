@@ -547,6 +547,14 @@ November 2026 whose "open state" was the closed one cut in half and turned by th
 40° the agent had typed. The moved part fitted itself at 0.82 Å, so the second
 state held nothing the first did not.
 
+That test is a question about one backbone, and it was reachable only through a
+second state — so a design had to come back, and an "open" state had to be made
+for it, before anyone could ask whether the two-lobe architecture it was built
+for ever existed. `measure_structure` now takes `split` (one lobe; the other is
+the rest of the polymer) and `against` (the other lobe, when a linker should
+belong to neither) and returns the same `architecture` block. One free call, on
+the design as it comes back, before a sequence or a fold check.
+
 `switch_evidence` is the gate after that. `compare_states` compares two files;
 this asks whether one *sequence* reaches both states, given predictions of it
 under each condition. It returns `sc_rmsd_switch`, which is the **worse** of the

@@ -521,7 +521,10 @@ written across it is still wrong. The reply says what each part came out as
 That contig, given as `contigs` of a motif job on the merged file, keeps both
 lobes where they are and diffuses a 12-residue linker between them; change the
 `12-12` for the linker you want, as a range if you want it sampled. It is how a
-linker gets built between two independently designed lobes. Parts that share a
+linker gets built between two independently designed lobes. Before the GPU
+sees it, `measure_structure` with `split: "resi 1-74"` and `against: "resi 101-166"`
+says whether the two lobes you merged are two lobes (see the architecture check
+below). Parts that share a
 chain have to be next to each other in `parts`; and a ligand or ion in a part,
 numbered past its chain, can land on the next part's numbers -- the refusal says
 so, and `strip_ligand` takes it out first. Without `as_chain` nothing changes: a
@@ -1104,8 +1107,16 @@ So make the second state a sampled conformation rather than a placed one:
     rigid move that leaves a designable structure at both ends.
 
 And check the architecture before spending anything on the sequence.
-`compare_states` reports `architecture`: if the two sides of your domain split
-have centres closer together than their own radii, you do not have two domains
+`measure_structure` with `split` reports `architecture` for ONE backbone --
+`split: "resi 1-74"` is one lobe and the rest of the polymer is the other, and
+`against: "resi 101-166"` names the second lobe when there is a linker, so the
+linker belongs to neither. `compare_states` reports the same block for two
+states. `separation` is centre to centre, `held_radius` is the radius of
+gyration of the `split` part and `moving_radius` the other's, `separate` is the
+verdict and `reads_as` says it in words: separate means the centres are further
+apart than 0.9 of the two radii added, which is what two bodies touching at one
+face look like; under that, if the two sides of your domain split have centres
+closer together than their own radii, you do not have two domains
 with a hinge between them, you have one bundle with a selection drawn through
 it. Every tool here will still answer questions about "the two domains", because
 each of them takes the selection it is handed. In the calcium-hinge campaign

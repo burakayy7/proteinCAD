@@ -198,6 +198,12 @@ def modes(text: str, *, name: str = "structure.pdb", chains=None, count: int = 6
                 iterations=iterations, parts=parts)
 
 
+def architecture(text: str, *, split, against=None, name: str = "structure.pdb") -> dict:
+    """Are two parts of one structure separate lobes, or one interdigitated body?"""
+    return call("measure", structure={"text": text, "name": name}, split=split,
+                against=against)["architecture"]
+
+
 def compare_states(closed_text: str, open_text: str, *, hold_still=None,
                    closed_name: str = "closed.pdb", open_name: str = "open.pdb") -> dict:
     """What moved between two states, superposed on the part that holds still."""

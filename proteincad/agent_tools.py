@@ -813,10 +813,37 @@ def inspect_site(context: ToolContext, args: dict) -> dict:
     """Centre of mass, radius of gyration, extent, composition and chain
 contacts for a structure in the workspace. Numbers, not pictures: use this to
 check a design is the size and shape you asked for, and that it actually
-touches the target.""",
+touches the target.
+
+**Is it two lobes?** Name a `split` and the reply gains `architecture`: whether
+that part and the rest are two separate lobes or one body with a line drawn
+through it. Two compact lobes of a hinge have their centres further apart than
+the lobes are wide; a single bundle cut in half has them much closer, and it
+will still report a latch, an interface and a soft mode, because every tool that
+takes a selection takes the one it is given. This is the gate before any of
+them -- one free call on one backbone, no second state needed. It returns
+`separation` (centre to centre, angstroms), the two radii of gyration
+(`held_radius` is the `split` part, `moving_radius` the other), `separate`, and
+`reads_as` in words. `split` is chain ids, a selection like `resi 1-74`, or
+residue labels. The other lobe is everything else that is polymer; if the
+design has a linker, name the second lobe in `against` and the linker is left
+out of both, because linker residues drag the centre of whichever lobe they are
+counted in. Polymer only, so a ligand does not move a centre.""",
     {
         "type": "object",
-        "properties": {"file": {"type": "string"}},
+        "properties": {
+            "file": {"type": "string"},
+            "split": {"description": "One lobe: chain ids, a selection expression like "
+                                     "`resi 1-74`, or residue labels. Adds `architecture`.",
+                      "anyOf": [{"type": "string"},
+                                {"type": "array", "items": {"type": "string"}}]},
+            "against": {"description": "The other lobe, when it is not simply everything "
+                                       "else -- a design with a linker between two lobes "
+                                       "should name both, so the linker belongs to neither. "
+                                       "Needs `split`.",
+                        "anyOf": [{"type": "string"},
+                                  {"type": "array", "items": {"type": "string"}}]},
+        },
         "required": ["file"],
     },
 )
@@ -826,7 +853,18 @@ def measure_structure(context: ToolContext, args: dict) -> dict:
     parsed = parse(text, name=name)
     if not parsed.coords:
         raise ToolError(f"{name} has no atoms in it")
-    return analyse_structure(parsed)
+    reply = analyse_structure(parsed)
+    asked = [value for value in (args.get("split"), args.get("against"))
+             if value not in (None, "")]
+    if asked:
+        # The same function the browser agent runs, so the answer and the
+        # refusals are one set of words, not a copy of them.
+        try:
+            reply["architecture"] = headless.architecture(
+                text, split=args.get("split"), against=args.get("against"), name=name)
+        except HeadlessError as error:
+            raise ToolError(str(error)) from error
+    return reply
 
 
 @tool(

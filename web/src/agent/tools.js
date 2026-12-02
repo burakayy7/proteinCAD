@@ -677,7 +677,13 @@ body('inspect_site', async (context, args) => {
 
 body('measure_structure', async (context, args) => {
   const file = name(args.file);
-  return ACTIONS.measure({ structure: { text: await readText(context, file), name: file } });
+  // `split` and `against` are passed through only when given, and not defaulted:
+  // the action answers "against without split" itself, and an empty one sent
+  // here would answer it first.
+  const request = { structure: { text: await readText(context, file), name: file } };
+  if (args.split !== undefined && args.split !== null) request.split = args.split;
+  if (args.against !== undefined && args.against !== null) request.against = args.against;
+  return ACTIONS.measure(request);
 });
 
 body('crop_structure', async (context, args) => {

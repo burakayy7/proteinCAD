@@ -5083,5 +5083,112 @@ export function geometryOf(structure) {
 ACTIONS.measure = (request) => {
   const structure = parse(request);
   if (!structure.atomCount) throw new Fault(`${request.structure.name} has no atoms in it`);
-  return { ...ACTIONS.summary(request), geometry: geometryOf(structure) };
+  const reply = { ...ACTIONS.summary(request), geometry: geometryOf(structure) };
+  const named = (value) => value !== undefined && value !== null && value !== '';
+  if (named(request.against) && !named(request.split)) {
+    throw new Fault('`against` is the other lobe of a split, so it needs `split`, the first one');
+  }
+  if (named(request.split)) {
+    reply.architecture = architectureOf(structure, request.split, named(request.against)
+      ? request.against : null);
+  }
+  return reply;
 };
+
+/**
+ * Are these two parts of one structure separate lobes, or one interdigitated body?
+ *
+ * `lobes` is the test, and until now it was reachable only through
+ * `compare_states` with `hold_still`, which needs two states -- so a design had
+ * to be built, and then a second state had to be made, before anyone could ask
+ * whether the architecture asked for was ever built. It is a question about ONE
+ * backbone. A latch, an interface and a soft mode are all computed from whatever
+ * selection they are given, and a single bundle with a line drawn through the
+ * middle of it will report every one of them; this is what says the line was
+ * drawn through one body.
+ *
+ * `split` is one lobe; the other is everything else that is polymer, or
+ * `against` when it is named -- which is what a design with a linker wants,
+ * since a stretch of linker belongs to neither lobe and drags the centre of
+ * whichever one it is counted in. Polymer only, so a ligand does not move a
+ * centre. The fields are the ones `compare_states` calls `architecture`.
+ */
+function architectureOf(structure, split, against) {
+  const polymer = (index) => {
+    const kind = structure.residues[index].kind;
+    return kind === Kind.PROTEIN || kind === Kind.NUCLEIC;
+  };
+  const first = partOf(structure, split, 'split');
+  const held = first.residues.filter(polymer);
+  if (!held.length) {
+    throw new Fault(`\`split\` (${first.label}) has no protein or nucleic acid in it, and a lobe `
+      + 'is a part of the polymer');
+  }
+  const inFirst = new Set(held);
+
+  let other;
+  let otherLabel = 'everything else that is polymer';
+  if (against) {
+    const second = partOf(structure, against, 'against');
+    other = second.residues.filter(polymer);
+    if (!other.length) {
+      throw new Fault(`\`against\` (${second.label}) has no protein or nucleic acid in it`);
+    }
+    const shared = other.filter((index) => inFirst.has(index));
+    if (shared.length) {
+      throw new Fault(`\`split\` and \`against\` share ${shared.length} residue`
+        + `${shared.length > 1 ? 's' : ''}, and a residue is in one lobe or the other. `
+        + 'Name two parts that do not overlap.');
+    }
+    otherLabel = second.label;
+  } else {
+    other = [];
+    structure.residues.forEach((_, index) => {
+      if (polymer(index) && !inFirst.has(index)) other.push(index);
+    });
+    if (!other.length) {
+      throw new Fault(`\`split\` (${first.label}) is all of the polymer, so there is nothing `
+        + 'left for it to be separate from. Name the part that is one lobe.');
+    }
+  }
+
+  let pairing;
+  try {
+    pairing = pairStructures(structure, structure);
+  } catch (error) {
+    if (error instanceof MorphError) throw new Fault(error.message);
+    throw error;
+  }
+  const keep = new Set([...held, ...other]);
+  const shape = lobes(structure, { residues: pairing.residues.filter((e) => keep.has(e.index)),
+    atoms: pairing.atoms }, held);
+  if (!shape) {
+    throw new Fault('a lobe needs at least three atoms, and one of these has fewer');
+  }
+  const reach = round(0.9 * (shape.held_radius + shape.moving_radius), 2);
+  return {
+    split: first.label,
+    against: otherLabel,
+    read_as: first.how,
+    held_residues: held.length,
+    other_residues: other.length,
+    separation: shape.separation,
+    held_radius: shape.held_radius,
+    moving_radius: shape.moving_radius,
+    separate: shape.separate,
+    must_exceed: reach,
+    reads_as: shape.separate
+      ? `two lobes: the centres are ${shape.separation} A apart, which is more than the `
+        + `${reach} A (0.9 of the two radii of gyration added) that two bodies touching at one `
+        + 'face would have, so these are separate bodies and a hinge between them is a hinge '
+        + 'between two things'
+      : `one body: the centres are only ${shape.separation} A apart, under the ${reach} A `
+        + '(0.9 of the two radii of gyration added) that two bodies touching at one face would '
+        + 'have. The two parts are inside each other, so a latch, an interface or a soft mode '
+        + 'between them is a line drawn through a single body -- the two-lobe architecture '
+        + 'was not built, whatever it was meant to be',
+    note: '`held_radius` is the radius of gyration of `split` and `moving_radius` that of the '
+      + 'other part -- the names `compare_states` gives `architecture`, kept so the two '
+      + 'read the same. Polymer atoms only, from this one structure.',
+  };
+}

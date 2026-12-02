@@ -2988,3 +2988,38 @@ section('two lobes can be merged into one chain, through the browser agent');
   check('a name that is not one letter is refused', /single letter/.test(refused), refused.slice(0, 80));
 }
 
+section('two lobes can be asked of one design, through the browser agent');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign, fakeApi());
+  const blob = (z0) => {
+    const out = [];
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let l = 0; l < 4; l++) {
+      out.push([i * 4 - 6, j * 4 - 6, z0 + l * 4]);
+    }
+    return out;
+  };
+  const write = (points) => `${points.map((p, n) => `ATOM  ${String(n + 1).padStart(5)}  CA  ALA A${String(n + 1).padStart(4)}    `
+    + `${p[0].toFixed(3).padStart(8)}${p[1].toFixed(3).padStart(8)}${p[2].toFixed(3).padStart(8)}`
+    + '  1.00  0.00           C  ').join('\n')}\nEND\n`;
+  const linker = Array.from({ length: 6 }, (_, i) => [0, 0, -34 + i * 5]);
+  await campaign.writeFile('two.pdb', write([...blob(-50), ...linker, ...blob(0)]));
+  await campaign.writeFile('bundle.pdb', write(blob(0)));
+
+  const apart = await tools.runTool(context, 'measure_structure',
+    { file: 'two.pdb', split: 'resi 1-64', against: 'resi 71-134' });
+  check('measure_structure with a split says whether it is two lobes',
+        apart.architecture.separate === true && apart.architecture.held_residues === 64
+        && apart.architecture.other_residues === 64, JSON.stringify(apart.architecture).slice(0, 110));
+  const cut = await tools.runTool(context, 'measure_structure', { file: 'bundle.pdb', split: 'resi 1-32' });
+  check('and says so when the two sides are one bundle',
+        cut.architecture.separate === false && /one body/.test(cut.architecture.reads_as),
+        cut.architecture.reads_as.slice(0, 60));
+  const plain = await tools.runTool(context, 'measure_structure', { file: 'two.pdb' });
+  check('with no split the reply is what it was, and has no architecture',
+        plain.architecture === undefined && plain.geometry.radius_of_gyration > 0);
+  const wrong = await tools.runTool(context, 'measure_structure',
+    { file: 'two.pdb', against: 'resi 1-5' }).then(() => '', (error) => error.message);
+  check('against without split is refused', /needs `split`/.test(wrong), wrong.slice(0, 70));
+}
+
