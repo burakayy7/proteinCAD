@@ -212,6 +212,47 @@ export function partialContigs(spans, pickedChains) {
   }).join('/0 ');
 }
 
+/**
+ * Every block of a contig whose one output chain draws from two input chains.
+ *
+ * RFdiffusion builds an output chain from the fixed fragments of one input
+ * chain. Written across two, as `A1-74/12-12/B1-66` is, the contig parses, the
+ * spec is accepted, a machine boots and loads the model, and then
+ * `AssertionError: Error: Multiple chain IDs in chain` ends it. A block is a
+ * whitespace-separated piece and a `0` fragment is a chain break inside it; the
+ * builders above write one block per chain, so only a contig typed by hand can
+ * be refused.
+ *
+ * Word for word the same as `contig_chain_problems` in proteincad/design.py,
+ * which is what refuses it on the server. Checked against each other in
+ * tools/check_agent.py.
+ */
+export function contigChainProblems(contigs) {
+  const problems = [];
+  for (const block of String(contigs || '').split(/\s+/).filter(Boolean)) {
+    const runs = [[]];
+    for (const fragment of block.split('/')) {
+      if (fragment === '0') runs.push([]);
+      else if (/^[A-Za-z]/.test(fragment) && !runs[runs.length - 1].includes(fragment[0])) {
+        runs[runs.length - 1].push(fragment[0]);
+      }
+    }
+    const mixed = runs.find((run) => run.length > 1);
+    if (mixed) {
+      const named = `${mixed.slice(0, -1).join(', ')} and ${mixed[mixed.length - 1]}`;
+      problems.push(
+        `contig '${block}' takes residues from chains ${named} into one output `
+        + 'chain, and RFdiffusion stops on that once the machine has booted '
+        + '(Multiple chain IDs in chain). One output chain has to come from one '
+        + 'input chain. To diffuse a linker between parts of different chains, put '
+        + 'the parts in one chain first -- merge_structures with as_chain -- and '
+        + 'write the contig on that chain, like A1-74/12-12/A101-166. To keep '
+        + 'them as two chains, break the chain between them: A1-74/0 B1-66');
+    }
+  }
+  return problems;
+}
+
 /** The contig for a protocol, given what the scene has in it. */
 export function contigsFor(mode, spans, lengthMin, lengthMax, pickedChains) {
   if (mode === 'monomer' || mode === 'symmetry') {
@@ -298,6 +339,10 @@ export function buildJobSpec(input) {
   // starting point and is what most runs use, but every protocol past binder
   // design eventually needs a contig nothing can infer from a click.
   const auto = contigsFor(mode, spans, lengthMin, lengthMax, picked);
+  // The generated one cannot fail this; a typed one can, and the server would
+  // only say so after a machine had booted for it.
+  const chains = contigChainProblems(contigs);
+  if (chains.length) throw new Error(chains.join('; '));
 
   return {
     version: 1,

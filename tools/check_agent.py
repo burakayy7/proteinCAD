@@ -886,6 +886,27 @@ def test_headless():
           ((_rfd3.get("preview") or {}).get("document") or {}).get("ligand") == "Z1",
           str(((_rfd3.get("preview") or {}).get("document") or {}).get("ligand")))
 
+    # One output chain from one input chain: refused where the spec is built, in
+    # the JS the panel and the browser agent share, and again where it is
+    # validated, in Python. Two copies of one sentence is how two agents come to
+    # give different advice, so the words are compared rather than trusted.
+    from proteincad.design import contig_chain_problems
+    for _contig in ("A1-74/12-12/B1-66", "A1-5/B1-5/C1-5/0 20-30", "A1-5/0 B1-5/C1-5/0 20-30"):
+        _said, _said_why = _tried(lambda: headless.spec(
+            "", engine="rfdiffusion", mode="monomer",
+            settings={"lengthMin": 60, "lengthMax": 90, "numDesigns": 1, "model": "mock",
+                      "contigs": _contig, "options": {}}))
+        check(f"the JS builder refuses `{_contig}` in the Python validator's words",
+              not _said and _said_why.endswith("; ".join(contig_chain_problems(_contig))),
+              _said_why[:200])
+    _fine, _fine_why = _tried(lambda: headless.spec(
+        "", engine="rfdiffusion", mode="monomer",
+        settings={"lengthMin": 60, "lengthMax": 90, "numDesigns": 1, "model": "mock",
+                  "contigs": "A1-74/12-12/A101-166", "options": {}}))
+    check("and builds the merged-chain spelling of the same job",
+          (_fine.get("spec") or {}).get("binder", {}).get("contigs") == "A1-74/12-12/A101-166",
+          _fine_why)
+
     # The refusal, across the pipe: a placement that cannot be right is a
     # HeadlessError with the atoms in it, not a file.
     _refused = ""

@@ -395,6 +395,13 @@ would fit. While one runs, `wait_for` reports `seconds_per_step` and
 `projected_total`: if the projection is past the limit, cancel and resubmit
 smaller immediately -- waiting costs the same hour and returns nothing. A rate
 far worse than the estimate usually means the job landed on a machine without
+A third thing fails the same way, and `build_spec` refuses it too: one output
+chain has to come from ONE input chain. `A1-74/12-12/B1-66` -- a linker drawn
+between residues of chain A and chain B -- parses, is accepted, boots a machine,
+and then stops inside RFdiffusion on `Multiple chain IDs in chain`. Two chains
+with a break between them (`A1-74/0 B1-66`) are fine, and so is a linker on one
+chain (`A1-74/12-12/A101-166`). To diffuse a linker between two parts that are
+different chains, `merge_structures` them into one chain first.
 a working GPU, and that is also worth cancelling rather than hoping.
 
 Use `wait_for` with a long `seconds` rather than polling every five minutes,

@@ -389,6 +389,40 @@ check("no symmetry means a range is fine",
 check("a hand-written contig states its own lengths",
       check_symmetry_divides(_sym(700, 750, "c10", "A1-75/0 60-80")) is None)
 
+print("\na contig whose one chain draws from two input chains")
+# `A1-74/12-12/B1-66` passed build_spec and then died inside RFdiffusion, after a
+# machine had booted, on `AssertionError: Multiple chain IDs in chain`.
+from proteincad.design import contig_chain_problems  # noqa: E402
+
+
+def _joined(contigs):
+    return {"binder": {"lengthMin": 60, "lengthMax": 90, "contigs": contigs}}
+
+
+_mixed = contig_chain_problems("A1-74/12-12/B1-66")
+check("a linker drawn between two input chains is refused", len(_mixed) == 1, str(_mixed))
+check("naming the block, both chains, and the way forward",
+      _mixed and "contig 'A1-74/12-12/B1-66'" in _mixed[0] and "chains A and B" in _mixed[0]
+      and "merge_structures with as_chain" in _mixed[0]
+      and "A1-74/12-12/A101-166" in _mixed[0], str(_mixed))
+check("the same linker on one merged chain is accepted",
+      contig_chain_problems("A1-74/12-12/A101-166") == [])
+check("two chains with a chain break between them is accepted",
+      contig_chain_problems("A1-74/0 B1-66") == []
+      and contig_chain_problems("A1-74/0/B1-66") == [])
+check("only the run that mixes is named",
+      "chains B and C " in contig_chain_problems("A1-5/0 B1-5/C1-5/0 20-30")[0]
+      and "chains A, B and C " in contig_chain_problems("A1-5/B1-5/C1-5/0 20-30")[0])
+check("a contig with only lengths, or none, has nothing to refuse",
+      contig_chain_problems("60-90") == [] and contig_chain_problems("") == []
+      and contig_chain_problems(None) == [])
+check("validate_spec refuses it for a spec that is otherwise good",
+      "Multiple chain IDs" in str(_raises(lambda: validate_spec(
+          {"engine": "rfdiffusion", "mode": "monomer", **_joined("A1-74/12-12/B1-66")}))))
+check("and accepts the merged-chain spelling of the same job",
+      validate_spec({"engine": "rfdiffusion", "mode": "monomer",
+                     **_joined("A1-74/12-12/A101-166")}).get("mode") == "monomer")
+
 keys = [option["key"] for option in RFDIFFUSION_OPTIONS]
 check("every setting has a distinct key", len(keys) == len(set(keys)), f"{len(keys)} settings")
 flags = [flag for option in RFDIFFUSION_OPTIONS for flag in option["flags"]]

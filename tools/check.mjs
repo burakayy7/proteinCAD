@@ -17,7 +17,7 @@ import { select, describeSelection, countMask } from '../web/src/core/selection.
 import { getBonds } from '../web/src/core/bonds.js';
 import { writePDB, chainIdsFor } from '../web/src/io/write.js';
 import {
-  buildContigs, buildEsm3Spec, buildJobSpec, chainMask, contigsFor, cropSpans,
+  buildContigs, buildEsm3Spec, buildJobSpec, chainMask, contigChainProblems, contigsFor, cropSpans,
   ESM3_MODE_NEEDS, motifContigs, partialContigs,
   residuesForVolume, summariseSpec,
 } from '../web/src/design/spec.js';
@@ -335,6 +335,40 @@ if (crn) {
   check('an empty box means the generated one',
     buildJobSpec({ structure: crn, label: '1CRN', hotspots, cropRadius: 10,
       lengthMin: 60, lengthMax: 90, contigs: '   ' }).binder.contigs.endsWith('/0 60-90'));
+
+  // One output chain has to come from one input chain. A contig written across
+  // two parses, passes the server, boots a machine and then dies inside
+  // RFdiffusion on `Multiple chain IDs in chain`; this is the refusal that
+  // comes before the boot. The words are the server's, checked in check_agent.py.
+  const across = 'A1-74/12-12/B1-66';
+  const acrossWhy = contigChainProblems(across);
+  check('a contig whose one chain draws from two input chains is refused',
+    acrossWhy.length === 1 && acrossWhy[0].startsWith(`contig '${across}'`), acrossWhy[0]);
+  check('and the refusal names both chains and the way forward',
+    /chains A and B/.test(acrossWhy[0]) && acrossWhy[0].includes('merge_structures with as_chain')
+      && acrossWhy[0].includes('A1-74/12-12/A101-166'), acrossWhy[0]);
+  check('the same two chains as two output chains are fine',
+    contigChainProblems('A1-74/0 B1-66').length === 0
+      && contigChainProblems('A1-74/0/B1-66').length === 0);
+  check('one chain with a linker and a gap in its numbers is fine',
+    contigChainProblems('A1-74/12-12/A101-166').length === 0
+      && contigChainProblems('10-40/A22-25/10-40/0 B1-9').length === 0);
+  check('only the chain that mixes is named, among several',
+    /chains A, B and C /.test(contigChainProblems('A1-5/B1-5/C1-5/0 20-30')[0])
+      && contigChainProblems('A1-5/0 B1-5/C1-5/0 20-30')[0].includes('chains B and C '));
+  check('no contig, or only lengths, has nothing to refuse',
+    contigChainProblems('').length === 0 && contigChainProblems(undefined).length === 0
+      && contigChainProblems('60-90').length === 0);
+  check('the spec builder refuses a typed contig that does this', (() => {
+    try {
+      buildJobSpec({ structure: crn, label: '1CRN', hotspots, cropRadius: 10,
+        lengthMin: 60, lengthMax: 90, contigs: 'A22-25/12-12/B1-6' });
+      return false;
+    } catch (error) { return /one output chain/.test(error.message); }
+  })());
+  check('and still takes the one it generates for two target chains',
+    buildContigs([{ chain: 'A', from: 1, to: 50 }, { chain: 'B', from: 3, to: 40 }], 70, 70)
+      .split(/\s+/).every((block) => contigChainProblems(block).length === 0));
 
   check('the preview survives a spec with no target',
     summariseSpec(mono).target.pdb.includes('nothing'), summariseSpec(mono).target.pdb);

@@ -2588,9 +2588,58 @@ def validate_spec(spec) -> dict:
     if bad:
         raise ValueError("; ".join(bad))
     check_symmetry_divides(spec)
+    check_contig_one_chain(spec)
 
     spec.setdefault("model", "mock")
     return spec
+
+
+def contig_chain_problems(contigs: str) -> list:
+    """Every block of a contig whose one output chain draws from two input chains.
+
+    RFdiffusion builds an output chain from the fixed fragments of one input
+    chain. Written across two, as `A1-74/12-12/B1-66` is, the contig parses, the
+    spec is accepted, a machine boots and loads the model, and then
+    `AssertionError: Error: Multiple chain IDs in chain: {'B', 'A'}` ends it.
+    That is minutes and a card for a mistake that is visible in the string.
+
+    A block is a whitespace-separated piece, as `check_against_target` reads it,
+    and a `0` fragment is a chain break inside it. The builders write one block
+    per chain, so nothing they produce can be refused here; only a contig typed
+    by hand can. The chain is the first character, as it is for RFdiffusion.
+
+    Word for word the same as `contigChainProblems` in web/src/design/spec.js,
+    which says it first in the panel and in the browser agent. Checked against
+    each other in tools/check_agent.py.
+    """
+    problems = []
+    for block in str(contigs or "").split():
+        runs = [[]]
+        for fragment in block.split("/"):
+            if fragment == "0":
+                runs.append([])
+            elif fragment[:1].isalpha() and fragment[0] not in runs[-1]:
+                runs[-1].append(fragment[0])
+        mixed = next((run for run in runs if len(run) > 1), None)
+        if mixed:
+            named = ", ".join(mixed[:-1]) + " and " + mixed[-1]
+            problems.append(
+                f"contig '{block}' takes residues from chains {named} into one output "
+                "chain, and RFdiffusion stops on that once the machine has booted "
+                "(Multiple chain IDs in chain). One output chain has to come from one "
+                "input chain. To diffuse a linker between parts of different chains, put "
+                "the parts in one chain first -- merge_structures with as_chain -- and "
+                "write the contig on that chain, like A1-74/12-12/A101-166. To keep "
+                "them as two chains, break the chain between them: A1-74/0 B1-66")
+    return problems
+
+
+def check_contig_one_chain(spec: dict) -> None:
+    """Refuse in the spec what RFdiffusion would refuse after the machine boots."""
+    binder = spec.get("binder") or {}
+    problems = contig_chain_problems(binder.get("contigs"))
+    if problems:
+        raise ValueError("; ".join(problems))
 
 
 def check_symmetry_divides(spec: dict) -> None:
