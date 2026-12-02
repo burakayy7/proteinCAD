@@ -718,6 +718,7 @@ function shapeOf(network, vector) {
   const threshold = 0.2 * mean;
 
   const hinges = [];
+  const hingeNodes = [];
   for (let i = 1; i < n - 1; i++) {
     if (magnitude[i] > threshold) continue;
     // A local minimum within its own chain: a chain break is not a hinge, it is
@@ -726,6 +727,7 @@ function shapeOf(network, vector) {
       || network.chainOf[i + 1] !== network.chainOf[i]) continue;
     if (magnitude[i] <= magnitude[i - 1] && magnitude[i] < magnitude[i + 1]) {
       hinges.push({ residue: network.labels[i], displacement: round(magnitude[i] / mean, 4) });
+      hingeNodes.push(i);
     }
   }
 
@@ -742,7 +744,177 @@ function shapeOf(network, vector) {
       residue: network.labels[i], displacement: round(magnitude[i] / mean, 4),
     })),
     per_chain: perChain(network, magnitude, mean),
+    // Of every hinge, not the dozen listed above: the centroid of twelve of
+    // forty would be a different point.
+    pivot: pivotOf(network, vector, magnitude, mean, hingeNodes),
   };
+}
+
+/**
+ * Where a mode pivots, and the axis it turns about there.
+ *
+ * `centroid` is the centre of all of the mode's hinges. `axis` is the rotation
+ * of one side of the pivot against the other, fitted to the mode's displacement
+ * field about that point.
+ *
+ * Two sides, because a mode of an elastic network has no net rotation (the six
+ * rigid motions are projected out), so when one domain turns the other turns
+ * back, and a single rotation fitted to the whole field comes out near zero and
+ * explains nothing -- which is what a clean hinge looks like to that fit. So:
+ *
+ *   1. each residue's d x u, with d its position from the centroid and u its
+ *      displacement, points along the axis of the turn it is part of (plus a
+ *      part that depends on where it sits), and does so with either sign on the
+ *      two sides. The principal axis of the sum of their outer products does not
+ *      care about the sign, and is the first guess at the axis;
+ *   2. the sign of d x u along that guess says which side a residue is on;
+ *   3. each side gets its own rotation omega about the centroid, the one that
+ *      minimises the sum of |u - omega x d|^2 over that side -- the normal
+ *      equations J omega = L, J the sum of (|d|^2 I - d d^T) and L the sum of
+ *      d x u. Three unknowns, no iteration;
+ *   4. the axis is the DIFFERENCE of the two, which is the relative turn: a side
+ *      that holds still contributes nothing and the other one is the axis.
+ *
+ * Fitted over the residues that move at least as much as the average. The
+ * others are the still part and the pivot itself, and including them asks a
+ * rotation to also explain a domain that is not turning.
+ *
+ * `explained` is the share of that motion the two rotations account for: near 1
+ * is a clean hinge, and a low number says this mode is not a turn about this
+ * point -- a shear, a breathing, a loop, or hinges that are not where the pivot
+ * is -- and the axis should not be used. The sign of the direction means
+ * nothing, because a mode's sign is arbitrary; it is flipped to make the
+ * largest component positive so that the same mode reads the same way twice.
+ *
+ * This is FITTED. Nothing was measured from any symmetry or from any structure
+ * but this one network's own softest motions.
+ */
+export function pivotOf(network, vector, magnitude, mean, hingeNodes) {
+  if (!hingeNodes.length) return null;
+  const centroid = [0, 0, 0];
+  for (const i of hingeNodes) {
+    centroid[0] += network.x[i]; centroid[1] += network.y[i]; centroid[2] += network.z[i];
+  }
+  for (let a = 0; a < 3; a++) centroid[a] /= hingeNodes.length;
+
+  const used = [];
+  for (let i = 0; i < network.count; i++) if (magnitude[i] >= mean) used.push(i);
+  if (used.length < 6) return { centroid, axis: null };
+
+  const at = (i) => [network.x[i] - centroid[0], network.y[i] - centroid[1],
+    network.z[i] - centroid[2]];
+  const push = (i) => [vector[i * 3], vector[i * 3 + 1], vector[i * 3 + 2]];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0]];
+
+  // 1. The first guess at the axis, sign-free.
+  const Q = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  let total = 0;
+  const spun = new Map();
+  for (const i of used) {
+    const u = push(i);
+    const q = cross(at(i), u);
+    spun.set(i, q);
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) Q[a][b] += q[a] * q[b];
+    total += u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+  }
+  const guess = principalAxis(Q);
+  if (!guess || !(total > 0)) return { centroid, axis: null };
+
+  // 2 and 3. A rotation per side.
+  const sides = [[], []];
+  for (const i of used) {
+    const q = spun.get(i);
+    sides[q[0] * guess[0] + q[1] * guess[1] + q[2] * guess[2] >= 0 ? 0 : 1].push(i);
+  }
+  const rotations = sides.map((nodes) => {
+    if (nodes.length < 3) return [0, 0, 0];
+    const J = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    const L = [0, 0, 0];
+    for (const i of nodes) {
+      const d = at(i);
+      const d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+      for (let a = 0; a < 3; a++) {
+        for (let b = 0; b < 3; b++) J[a][b] += (a === b ? d2 : 0) - d[a] * d[b];
+      }
+      const q = spun.get(i);
+      L[0] += q[0]; L[1] += q[1]; L[2] += q[2];
+    }
+    return solve3(J, L) || [0, 0, 0];
+  });
+
+  // 4. The relative turn.
+  const relative = [0, 1, 2].map((a) => rotations[0][a] - rotations[1][a]);
+  const size = Math.hypot(relative[0], relative[1], relative[2]);
+  if (!(size > 1e-12)) return { centroid, axis: null };
+
+  let residual = 0;
+  sides.forEach((nodes, side) => {
+    for (const i of nodes) {
+      const u = push(i);
+      const turned = cross(rotations[side], at(i));
+      for (let a = 0; a < 3; a++) residual += (u[a] - turned[a]) ** 2;
+    }
+  });
+  const direction = relative.map((value) => value / size);
+  let biggest = 0;
+  for (let a = 1; a < 3; a++) if (Math.abs(direction[a]) > Math.abs(direction[biggest])) biggest = a;
+  if (direction[biggest] < 0) for (let a = 0; a < 3; a++) direction[a] = -direction[a];
+  return {
+    centroid,
+    axis: {
+      direction,
+      explained: Math.max(0, 1 - residual / total),
+      nodes: used.length,
+      sides: sides.map((nodes) => nodes.length),
+    },
+  };
+}
+
+/** The direction of greatest spread of a symmetric 3x3, by power iteration. */
+function principalAxis(M) {
+  let v = [1, 0.7, 0.4];
+  for (let step = 0; step < 200; step++) {
+    const next = [0, 1, 2].map((a) => M[a][0] * v[0] + M[a][1] * v[1] + M[a][2] * v[2]);
+    const size = Math.hypot(next[0], next[1], next[2]);
+    if (!(size > 1e-300)) return null;
+    v = next.map((value) => value / size);
+  }
+  return v;
+}
+
+/** A 3x3 linear solve, or null when it is singular for this purpose. */
+function solve3(A, b) {
+  const det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1])
+    - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
+    + A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+  const scale = Math.abs(A[0][0]) + Math.abs(A[1][1]) + Math.abs(A[2][2]);
+  // Nodes on one line cannot say which way they turn about it.
+  if (!(Math.abs(det) > 1e-9 * scale ** 3)) return null;
+  const replace = (column) => A.map((row, r) => row.map((value, c) => (c === column ? b[r] : value)));
+  const d3 = (M) => M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1])
+    - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0])
+    + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+  return [d3(replace(0)) / det, d3(replace(1)) / det, d3(replace(2)) / det];
+}
+
+/**
+ * Mean displacement of each named group of nodes, over the mean of the whole
+ * network: `perChain`'s number for a part that is not a chain.
+ */
+export function displacementOf(network, vector, groups) {
+  let mean = 0;
+  const magnitude = new Float64Array(network.count);
+  for (let i = 0; i < network.count; i++) {
+    magnitude[i] = Math.hypot(vector[i * 3], vector[i * 3 + 1], vector[i * 3 + 2]);
+    mean += magnitude[i];
+  }
+  mean /= network.count;
+  return groups.map((nodes) => {
+    let total = 0;
+    for (const i of nodes) total += magnitude[i];
+    return round(total / nodes.length / (mean || 1), 4);
+  });
 }
 
 /** Mean displacement per chain, which is how a domain motion shows itself. */

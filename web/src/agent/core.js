@@ -37,7 +37,8 @@ import {
   guessSplit, inertiaAxis, rotationalCase, singleComponent, splitComponents,
 } from '../core/landscape.js';
 import {
-  ModesError, elasticNetwork, lowestModes, motionCost, motionOfNodes, overlapWith,
+  ModesError, displacementOf, elasticNetwork, lowestModes, motionCost, motionOfNodes,
+  overlapWith,
 } from '../core/modes.js';
 import { MorphError, lobes, pairStructures, rigidPart, strain, tmScore } from '../core/morph.js';
 import { chainIdsFor, writePDB } from '../io/write.js';
@@ -809,7 +810,17 @@ function nodesOfPart(network, part, what) {
  * The mode vectors are not returned. Each is three numbers per residue, so six
  * modes of a rotor is tens of thousands of floats through a tool reply, and
  * nothing downstream of here can use them -- what is readable is the shape:
- * collectivity, which chains move, where it pivots.
+ * collectivity, which chains move, where it pivots, and about what axis.
+ *
+ * That axis is the one number a mode vector was needed for. A guiding potential
+ * that turns one domain against another wants an origin and an axis, and the
+ * origin was obtainable (the hinges' centroid) while the axis was not -- so each
+ * mode carries `pivot_centroid` and `hinge_axis`, the rotation that best fits
+ * its displacement field about that point. Fitted, and said to be.
+ *
+ * `parts` is `per_chain` for a part that is not a chain: a stretch of one chain,
+ * or a selection, read the way `moving` is. Two lobes of one monomer are the
+ * case it exists for, and `per_chain` cannot see them.
  */
 ACTIONS.modes = (request) => {
   const structure = parse(request);
@@ -843,6 +854,28 @@ ACTIONS.modes = (request) => {
     throw error;
   }
 
+  // Named parts, to be reported on the way per_chain is. Read the way `moving`
+  // is -- chains, a selection, or residue labels -- and said back as what each
+  // was read as, because "chain A" and "chain A and resi 1-95" differ by a
+  // clause and should not differ silently.
+  const askedParts = request.parts === undefined || request.parts === null || request.parts === ''
+    ? [] : (Array.isArray(request.parts) ? request.parts : [request.parts]);
+  if (askedParts.length > 12) {
+    throw new Fault(`\`parts\` takes at most 12 selections, and this has ${askedParts.length}`);
+  }
+  const named = askedParts.map((value, index) => {
+    const part = partOf(structure, value, `parts[${index}]`);
+    return { part, nodes: nodesOfPart(network, part, `parts[${index}]`) };
+  });
+  const seen = new Set();
+  for (const { part } of named) {
+    if (seen.has(part.label)) {
+      throw new Fault(`\`parts\` names \`${part.label}\` twice, and each part is reported under `
+        + 'its own name. Say them differently, or once.');
+    }
+    seen.add(part.label);
+  }
+
   // The joint half, only when asked: it needs to know which part moves.
   let joint = null;
   if (request.moving !== undefined && request.moving !== null && request.moving !== '') {
@@ -866,17 +899,34 @@ ACTIONS.modes = (request) => {
     let axisNote = '';
     const given = request.axis && request.axis.direction;
     const stay = [...new Set(network.chainOf)].filter((id) => !part.chains.includes(id));
+    // A stretch of one chain has no symmetry to measure an axis from, but the
+    // modes have already said where this structure turns: take the hinge axis
+    // of the mode in which THIS part turns most like a rigid body about it.
+    const fitted = !given && !(part.whole && stay.length) ? fittedAxis(network, solved.modes, nodes) : null;
     if (given || (part.whole && stay.length)) {
       axis = placeAxis(structure, part.chains, stay, given ? request.axis : null);
+    } else if (fitted && fitted.axis) {
+      axis = fitted.axis;
+      axisNote = `The axis is fitted, not measured: ${fitted.axis.source}. It is the hinge `
+        + 'axis of one mode, which is as good as that mode is a rotation -- `hinge_axis.'
+        + 'explained` says how good. Pass `axis` to measure about another.';
+    } else {
+      axisNote = 'No slide or turn: those are measured about an axis, and this part is a '
+        + 'stretch of a chain rather than whole chains, so there is no symmetry to measure '
+        + (fitted
+          ? `one from, and no hinge axis the modes gave describes its motion: the best was `
+            + `mode ${fitted.mode}'s, at a cosine of ${round(fitted.overlap, 3)} with that mode `
+            + `against the ${FITTED_AXIS_FLOOR} it takes to be above chance. `
+          : 'one from, and none of the modes found a hinge to fit one about. ')
+        + 'Pass `axis` explicitly to get them (any mode\'s `hinge_axis` is one). `open` '
+        + 'needs no axis.';
+    }
+    if (axis) {
       for (const kind of ['slide', 'turn']) {
         const motion = motionOfNodes(network, nodes, axis, kind);
         costs[kind] = motionCost(network, motion.field);
         overlaps[kind] = overlapWith(solved.modes, motion.field).cumulative;
       }
-    } else {
-      axisNote = 'No slide or turn: those are measured about an axis, and this part is a '
-        + 'stretch of a chain rather than whole chains, so there is no symmetry to measure '
-        + 'one from. Pass `axis` explicitly to get them. `open` needs no axis.';
     }
 
     const ratio = costs.turn > 0 ? costs.slide / costs.turn : null;
@@ -926,20 +976,89 @@ ACTIONS.modes = (request) => {
       hinge_count: mode.hinge_count,
       moves_most: mode.moves_most,
       per_chain: mode.per_chain,
+      ...(named.length ? {
+        per_part: Object.fromEntries(named.map(({ part }, k) => [
+          part.label, displacementOf(network, mode.vector, [named[k].nodes])[0]])),
+      } : {}),
+      pivot_centroid: mode.pivot ? mode.pivot.centroid.map((v) => round(v, 3)) : null,
+      hinge_axis: mode.pivot && mode.pivot.axis ? {
+        direction: mode.pivot.axis.direction.map((v) => round(v, 5)),
+        point: mode.pivot.centroid.map((v) => round(v, 3)),
+        explained: round(mode.pivot.axis.explained, 4),
+        fitted_over: mode.pivot.axis.nodes,
+      } : null,
       converged: mode.converged,
       // Unrounded. A converged residual is 1e-12 and rounding it to nine
       // places prints 0, which reads as exact rather than as converged.
       residual: mode.residual,
     })),
+    ...(named.length ? {
+      parts: named.map(({ part, nodes: inPart }) => ({
+        part: part.label,
+        read_as: part.how,
+        chains: part.chains,
+        residues: part.residues.length,
+        nodes: inPart.length,
+      })),
+    } : {}),
     joint,
     unit: solved.unit,
     note: 'an anisotropic network model: one node per residue at its Cα, equal springs '
       + 'within the cutoff, nothing else. The lowest modes are the large collective '
       + 'motions and that is what it is good for. It is not a force field, the '
       + 'eigenvalues are ratios rather than energies, and a mode with a collectivity '
-      + 'near zero is one loop or a terminus flapping rather than a mechanism.',
+      + 'near zero is one loop or a terminus flapping rather than a mechanism. '
+      + '`pivot_centroid` is the centre of a mode\'s hinges and `hinge_axis` is the rotation '
+      + 'that best fits its displacement field about that point: FITTED, not measured from '
+      + 'any symmetry, and only as good as `explained` says (near 1 is a clean hinge, low is '
+      + 'a mode that is not a rotation there). Its sign is arbitrary. `per_part` is '
+      + '`per_chain` for the selections in `parts`.',
   };
 };
+
+/**
+ * The axis a stretch of one chain turns about, taken from the modes.
+ *
+ * For each mode with a fitted hinge axis, ask how much of that mode the moving
+ * part turning rigidly about it accounts for -- the cosine between the mode and
+ * that turn -- and take the mode where it is most. Chosen that way rather than
+ * as "the softest" because the softest mode of a structure is often a loop, and
+ * the part the caller named is what decides which hinge is the one in question.
+ *
+ * Null when no mode has a hinge to fit an axis about. `{axis: null, ...}` when
+ * some does and none of them describes this part's motion above chance.
+ */
+const FITTED_AXIS_FLOOR = 0.1;
+
+function fittedAxis(network, modes, nodes) {
+  let best = null;
+  for (const mode of modes) {
+    const pivot = mode.pivot;
+    if (!pivot || !pivot.axis) continue;
+    const axis = { direction: pivot.axis.direction, point: pivot.centroid };
+    let field;
+    try { field = motionOfNodes(network, nodes, axis, 'turn').field; } catch { continue; }
+    const overlap = Math.abs(overlapWith([mode], field).cumulative);
+    if (!best || overlap > best.overlap) best = { mode, axis, overlap };
+  }
+  if (!best) return null;
+  // A hinge axis that describes none of the part's motion is not an axis for it.
+  // Random directions in a network this size agree with a mode at about
+  // 1/sqrt(3N) -- 0.06 for ninety residues -- so a cosine under 0.1 is noise,
+  // and a slide-versus-turn verdict about it would be a confident wrong answer.
+  if (best.overlap < FITTED_AXIS_FLOOR) return { axis: null, mode: best.mode.index, overlap: best.overlap };
+  return {
+    axis: {
+      direction: best.axis.direction,
+      point: best.axis.point,
+      source: `mode ${best.mode.index}'s hinge axis, the one this part turns about most like `
+        + `a rigid body (cosine ${round(best.overlap, 3)} with that mode, `
+        + `${round(best.mode.pivot.axis.explained, 3)} of its motion explained by the rotation)`,
+    },
+    mode: best.mode.index,
+    overlap: best.overlap,
+  };
+}
 
 /**
  * Where a part can sit: sweep the arrangement and score every one of them.

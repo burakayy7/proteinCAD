@@ -2510,6 +2510,21 @@ def _check_measuring_a_ring(agent_tools, context):
           where["radius"]["min"] < where["radius"]["max"],
           f"{where['radius']['min']}..{where['radius']['max']}")
 
+    # `parts` is `per_chain` for a selection, and every mode says which way it
+    # turns. Both go through the tool's own schema and out of the shared JS.
+    _modes = agent_tools.run_tool(context, "normal_modes", {
+        "file": "ring4.pdb", "modes": 2, "parts": ["A", "resi 1-5"]})
+    check("normal_modes takes `parts` and reports each, per mode, under what it was read as",
+          [p["part"] for p in _modes["parts"]] == ["chain A", "resi 1-5"]
+          and all(set(m["per_part"]) == {"chain A", "resi 1-5"} for m in _modes["modes"]),
+          str(_modes.get("parts")))
+    check("and each mode has where it pivots and about which axis, or null",
+          all("pivot_centroid" in m and "hinge_axis" in m for m in _modes["modes"]),
+          str([m["hinge_axis"] for m in _modes["modes"]]))
+    check("and the tool's schema offers `parts` to the agent",
+          "parts" in next(s for s in agent_tools.schemas()
+                          if s["name"] == "normal_modes")["parameters"]["properties"])
+
     joined = agent_tools.run_tool(context, "merge_structures", {
         "parts": [{"file": "ring4.pdb"},
                   {"file": "rod.pdb", "shift": [0, 0, 60]}],

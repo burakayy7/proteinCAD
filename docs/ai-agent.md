@@ -606,6 +606,23 @@ about it, which is the question "is this prismatic or revolute" reduced to one
 ratio. That half needs no eigenproblem at all — the elastic energy of a named
 displacement field is ½uᵀHu, one pass over the springs, exact.
 
+Each mode also says which way it turns, because a guiding potential that swings
+one domain against another wants an origin and an axis and only the origin was
+obtainable (the mode vectors are not returned). `pivot_centroid` is the centre of
+all the mode's hinges; `hinge_axis` is the relative rotation of the two sides of
+that point that best fits the mode's displacement field, with `explained` saying
+how well. Two sides, not one rotation: a network mode has no net rotation, so
+when one domain turns the other turns back and a single fitted rotation comes
+out near zero — a clean hinge looks like nothing to it. Fitted, and said to be;
+`tools/check.mjs` recovers the axis of a synthetic hinge exactly, and the real
+modes of a dumbbell it builds come out at 0.3–0.5 explained, which is what an
+elastic network gives for a hinge that also deforms. That axis is also what
+`moving` falls back on for a stretch of one chain (the mode in which that part
+turns most like a rigid body, named in `joint.axis.source`), where `slide` and
+`turn` used to be `null`. `parts` adds a `per_part` number to every mode, the
+`per_chain` number for a selection, so the asymmetry between two lobes of one
+monomer can be read at all.
+
 The numerics are in `web/src/core/modes.js` and are checked rather than
 trusted: `tools/check.mjs` builds the Hessian column by column out of the same
 matrix-vector product the solver uses, diagonalises it densely with the Jacobi

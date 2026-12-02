@@ -44,8 +44,11 @@ the two groups was tried and is degenerate — that point lies on the line betwe
 the two centres by construction, so the projected vectors are always
 antiparallel, the angle is always 180° and the gradient is always zero. The
 potential ran, reported a plausible value and moved nothing. Compose it with
-`normal_modes`, which returns the pivoting residues as `hinges`: their centroid
-is the origin, the soft mode's axis is the axis.
+`normal_modes`, which returns each mode's `pivot_centroid` (the centre of its
+`hinges`) and `hinge_axis` (the rotation that best fits the mode about that
+point, with `explained` saying how well): the first is the origin and the
+direction of the second is the axis. The axis is fitted, not measured, and a mode
+that is not a rotation there gives an `explained` near zero.
 
 **It measures orbit, not spin.** A domain rotating about its own centre moves
 neither coordinate. A hinge swings, so this is the right coordinate for one.

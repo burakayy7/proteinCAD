@@ -691,6 +691,25 @@ that stay still while their neighbours move -- the pivot -- and `moves_most`
 and `per_chain` say which parts swing. That is where a joint goes, and it beats
 a guess.
 
+Each mode also says which way it turns there. `pivot_centroid` is the centre of
+all of its hinges, and `hinge_axis` is the rotation of one side of that point
+against the other that best fits the mode: `direction`, `point` (the same
+centroid, so the object is an `axis` you can pass straight back), `explained`
+and `fitted_over`. `explained` is the share of the motion of the residues that
+move most that one turn accounts for -- near 1 is a clean hinge, about 0.3 is a
+hinge with a lot else going on, near 0 is a mode that is not a rotation there
+and its axis should not be used. It is FITTED, not measured from any symmetry,
+and its sign means nothing (an axis and its reverse are the same axis). A mode
+with no hinges has neither field: `null`, and that is the answer, not a gap.
+
+`per_chain` is chain-only, so two lobes of one monomer cannot be told apart by
+it. Give `parts`, a list of selections read the way `moving` is --
+`["resi 1-75", "resi 80-148"]` -- and every mode gains `per_part`: each part's
+mean displacement over the whole network's, which is the number `per_chain`
+gives for a chain. `1.0` is average; a lobe at 0.3 against 1.7 is a mode in
+which one lobe moves and the other holds still. The reply's `parts` says what
+each selection was read as.
+
 **After you have built an assembly.** Give `moving` -- the chains that are
 supposed to move -- and the reply gains a `joint` block that costs a rigid
 slide along the axis and a rigid turn about it. `slide_over_turn` is the
@@ -705,6 +724,19 @@ reading:
 `slide_overlap` and `turn_overlap` say how much of each motion the modes
 account for: near 1 means the structure's own cheapest motion is the one you
 asked about, which is what a designed joint looks like from the inside.
+
+When `moving` is a stretch of one chain -- a lobe, a latch -- there is no
+symmetry to measure an axis from, and `slide_cost`, `turn_cost` and
+`slide_over_turn` used to be `null` for that reason. They are not now: the axis
+is fitted from the modes, namely the hinge axis of the mode in which that part
+turns most like a rigid body about it, and `joint.axis.source` says which mode
+and how well (the cosine with that mode, and how much of its motion the rotation
+explains). Read the verdict as being about THAT axis. A low cosine or a low
+`explained` says the axis is a poor description, and `joint.axis` is an `axis`
+you can replace by passing your own -- any mode's `hinge_axis` is one. Below a
+cosine of 0.1 (noise, at this size) nothing is fitted: `slide_cost` and
+`turn_cost` stay `null` and the `note` says which mode came closest and by how
+much, rather than a verdict read off an axis that describes none of the motion.
 
 The honesty is the same as everywhere else here. It is not a force field. The
 eigenvalues are in units of an unset spring constant, so they are ratios --
@@ -1043,9 +1075,12 @@ So make the second state a sampled conformation rather than a placed one:
     can turn against each other without their centres moving apart at all.
     `group_distance` cannot see that motion and `group_rotation` can.
 
-    **Compose `group_rotation` with `normal_modes`.** It returns the pivoting
-    residues as `hinges`; their centroid is the `origin` and the soft mode's
-    axis is the axis. The origin is REQUIRED and there is no default, because
+    **Compose `group_rotation` with `normal_modes`.** Each mode returns
+    `pivot_centroid`, the centre of its hinges, and `hinge_axis.direction`: the
+    first is the `origin_x/y/z` and the second is the `axis_x/y/z`. Take them
+    from the same mode, and look at its `explained` first -- the axis is fitted
+    to that mode and a mode that is not a rotation there gives one that means
+    nothing. The origin is REQUIRED and there is no default, because
     the obvious one is wrong: the centroid of the two groups lies on the line
     between their centres, which makes the angle 180 degrees always and the
     gradient zero always -- the potential runs, reports a sensible number and

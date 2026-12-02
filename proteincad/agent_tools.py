@@ -4060,12 +4060,35 @@ still while their neighbours move -- the pivot -- and `moves_most` and
 `per_chain` say which parts swing. That is where a joint goes, and it is a far
 better place to put one than a guess.
 
+**About which axis.** Each mode carries `pivot_centroid`, the centre of its
+hinges, and `hinge_axis`: the rotation of one side of that point against the
+other that best fits the mode's displacement field -- `direction`, `point` (the
+centroid, so the object is an `axis` you can hand straight back), and
+`explained`, the share of the motion of the residues that move most that this
+one turn accounts for. Near 1 is a clean hinge; 0.3 is a hinge with a lot else
+going on; near 0 is a mode that is not a rotation there. It is FITTED, not
+measured from any symmetry, and its sign means nothing. `pivot_centroid` and
+`hinge_axis.direction` are the `origin` and the axis a `group_rotation`
+potential needs. A mode with no hinges has neither.
+
+**Parts that are not chains.** `per_chain` cannot see two lobes of one monomer.
+Give `parts` -- a list of selections, read the way `moving` is -- and every mode
+gains `per_part`, each part's mean displacement over the mean of the whole
+network, the number `per_chain` gives for a chain. The reply's `parts` says what
+each was read as.
+
 **Whether it is a joint.** Give `moving` -- the chains that are supposed to move
 -- and the reply gains a `joint` block. It costs a rigid slide of those chains
 along the axis and a rigid turn of them about it, and `slide_over_turn` is the
 ratio: well under 1 is prismatic (it slides -- a piston), well over 1 is
 revolute (it turns -- a bearing), and near 1 means neither and the part is just
-loosely in contact. `slide_overlap` and `turn_overlap` say how much of each
+loosely in contact. For `moving` that is whole chains the axis is the assembly's
+measured symmetry axis. For a stretch of one chain there is no symmetry to
+measure, so the axis is FITTED: the hinge axis of the mode in which that part
+turns most like a rigid body, with which mode and how well said in `axis.source`
+-- or pass `axis` to measure about another. When no mode's hinge axis describes
+that part's motion above chance (a cosine under 0.1) nothing is fitted, and the
+reply says that instead of reading a verdict off a noise axis. `slide_overlap` and `turn_overlap` say how much of each
 motion the modes account for: near 1 means the structure's own cheapest motion
 is the one you asked about, which is what a designed joint looks like.
 
@@ -4099,6 +4122,14 @@ modes.""",
                                       "joint in question. Adds the `joint` block.",
                        "anyOf": [{"type": "string"},
                                  {"type": "array", "items": {"type": "string"}}]},
+            "parts": {"type": "array",
+                      "description": "Selections to report on the way `per_chain` reports "
+                                     "chains: each is chain ids, a selection expression "
+                                     "like `resi 1-75`, or residue labels. Every mode "
+                                     "gains `per_part`, keyed by what each was read as. "
+                                     "Up to 12.",
+                      "items": {"anyOf": [{"type": "string"},
+                                          {"type": "array", "items": {"type": "string"}}]}},
             "axis": {"type": "object",
                      "description": "Override the axis the slide and turn are measured "
                                     "along: {direction: [x,y,z], point: [x,y,z]}. Defaults "
@@ -4125,7 +4156,8 @@ def normal_modes(context: ToolContext, args: dict) -> dict:
             text, name=name, chains=args.get("chains"),
             count=_as_int(args.get("modes")) or 6,
             moving=args.get("moving"), axis=args.get("axis"),
-            cutoff=args.get("cutoff"), iterations=_as_int(args.get("iterations")) or None)
+            cutoff=args.get("cutoff"), iterations=_as_int(args.get("iterations")) or None,
+            parts=args.get("parts"))
     except HeadlessError as error:
         raise ToolError(str(error)) from error
 

@@ -187,11 +187,15 @@ def fit(text: str, *, move, name: str = "structure.pdb", radius=None, turn=None,
 
 
 def modes(text: str, *, name: str = "structure.pdb", chains=None, count: int = 6,
-          moving=None, axis=None, cutoff=None, iterations=None) -> dict:
-    """The cheapest motions, and what a motion you name costs."""
+          moving=None, axis=None, cutoff=None, iterations=None, parts=None) -> dict:
+    """The cheapest motions, and what a motion you name costs.
+
+    `parts` is a list of selections reported the way `per_chain` is, for the
+    parts that are not chains.
+    """
     return call("modes", structure={"text": text, "name": name}, chains=chains,
                 modes=count, moving=moving, axis=axis, cutoff=cutoff,
-                iterations=iterations)
+                iterations=iterations, parts=parts)
 
 
 def compare_states(closed_text: str, open_text: str, *, hold_still=None,

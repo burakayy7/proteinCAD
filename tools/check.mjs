@@ -32,6 +32,7 @@ import { descriptors, riseGrid } from '../web/src/core/landscape-descriptors.js'
 import { guessSplit, rotationalCase, RING_FOLD } from '../web/src/core/landscape.js';
 import { SasaCalculator } from '../web/src/core/sasa.js';
 import { ACTIONS } from '../web/src/agent/core.js';
+import { displacementOf, elasticNetwork, lowestModes, pivotOf } from '../web/src/core/modes.js';
 import {
   ContactModel, EnsembleModel, chooseDomain, foldingUnits, unitLabel,
   packStructure, unpackStructure, modelById, OPENING_MODELS,
@@ -742,6 +743,201 @@ section('parts merged into one chain');
   check('numbers past what four columns hold are refused',
     /four columns/.test(refusal(Array.from({ length: 5 }, () => (
       { structure: lobe('A', [[1, 2200]]), as_chain: 'A' })))));
+}
+
+// Which way a mode turns. A guiding potential that swings one domain against
+// another wants an origin and an axis; the origin was obtainable (the hinges'
+// centroid) and the axis was not, because the mode vectors are not returned.
+// So each mode carries `pivot_centroid` and `hinge_axis`, fitted, and `parts`
+// reports a selection the way `per_chain` reports a chain.
+section('which way a mode turns');
+{
+  // Two 4x4x4 blobs of CA atoms joined by a short thick neck, along z. Chain
+  // order runs blob, neck, blob, so the neck is where the hinges are.
+  const dumbbell = () => {
+    const pts = [];
+    for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
+      pts.push([i * 4 - 6, j * 4 - 6, -30 + k * 4]);
+    }
+    for (let n = 0; n < 7; n++) {
+      for (const [a, b] of [[-2, -2], [2, -2], [2, 2], [-2, 2]]) pts.push([a, b, -14 + n * 4]);
+    }
+    for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
+      pts.push([i * 4 - 6, j * 4 - 6, 14 + k * 4]);
+    }
+    return `${pts.map((p, n) => `ATOM  ${String(n + 1).padStart(5)}  CA  ALA A${String(n + 1).padStart(4)}    `
+      + `${p[0].toFixed(3).padStart(8)}${p[1].toFixed(3).padStart(8)}${p[2].toFixed(3).padStart(8)}`
+      + '  1.00  0.00           C  ').join('\n')}\nEND\n`;
+  };
+  const structure = parseStructure(dumbbell(), 'dumbbell.pdb');
+  const network = elasticNetwork(structure, { cutoff: 9 });
+  const lower = (i) => network.z[i] < -16;
+  const upper = (i) => network.z[i] > 12;
+  const pivot = [0, 0, -2];
+  const hingeNodes = [];
+  for (let i = 0; i < network.count; i++) if (Math.abs(network.z[i] - pivot[2]) < 3) hingeNodes.push(i);
+  const magnitudes = (v) => {
+    const m = new Float64Array(network.count);
+    let mean = 0;
+    for (let i = 0; i < network.count; i++) {
+      m[i] = Math.hypot(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]);
+      mean += m[i];
+    }
+    return { m, mean: mean / network.count };
+  };
+  const turnedField = (omegaLower, omegaUpper) => {
+    const v = new Float64Array(network.count * 3);
+    for (let i = 0; i < network.count; i++) {
+      const omega = lower(i) ? omegaLower : upper(i) ? omegaUpper : [0, 0, 0];
+      const d = [network.x[i] - pivot[0], network.y[i] - pivot[1], network.z[i] - pivot[2]];
+      v[i * 3] = omega[1] * d[2] - omega[2] * d[1];
+      v[i * 3 + 1] = omega[2] * d[0] - omega[0] * d[2];
+      v[i * 3 + 2] = omega[0] * d[1] - omega[1] * d[0];
+    }
+    return v;
+  };
+
+  // The case a single fitted rotation gets wrong: a network mode has no net
+  // rotation, so when one blob turns +t the other turns -t, and one omega fitted
+  // to the whole field comes out near zero -- a clean hinge looks like nothing.
+  const both = turnedField([0.01, 0, 0], [-0.01, 0, 0]);
+  const { m: bothM, mean: bothMean } = magnitudes(both);
+  const clean = pivotOf(network, both, bothM, bothMean, hingeNodes);
+  check('the pivot is the centroid of the hinges',
+    clean.centroid.every((v, a) => Math.abs(v - pivot[a]) < 1e-9), clean.centroid.join(','));
+  check('and a hinge whose two sides turn against each other gives the axis it turns about',
+    Math.abs(Math.abs(clean.axis.direction[0]) - 1) < 1e-9
+      && Math.abs(clean.axis.direction[1]) < 1e-9 && Math.abs(clean.axis.direction[2]) < 1e-9,
+    clean.axis.direction.join(','));
+  check('explaining all of it, on both sides',
+    clean.axis.explained > 0.999999 && clean.axis.sides.join() === '48,48',
+    `${clean.axis.explained} ${clean.axis.sides}`);
+  check('with the sign made canonical, because a mode\'s own sign means nothing',
+    clean.axis.direction[0] > 0
+      && pivotOf(network, both.map((v) => -v), bothM, bothMean, hingeNodes).axis.direction[0] > 0);
+
+  // One side still: the relative turn is the other side's turn.
+  const one = turnedField([0, 0.02, 0], [0, 0, 0]);
+  const { m: oneM, mean: oneMean } = magnitudes(one);
+  const single = pivotOf(network, one, oneM, oneMean, hingeNodes);
+  check('a hinge with one side still turns about that side\'s axis',
+    Math.abs(single.axis.direction[1] - 1) < 1e-9 && single.axis.explained > 0.999999,
+    `${single.axis.direction.join(',')} ${single.axis.explained}`);
+  const lopsided = turnedField([0.03, 0, 0], [-0.01, 0, 0]);
+  const { m: lopM, mean: lopMean } = magnitudes(lopsided);
+  check('and an unequal pair finds the same axis, since each side has its own turn',
+    Math.abs(pivotOf(network, lopsided, lopM, lopMean, hingeNodes).axis.direction[0] - 1) < 1e-9);
+
+  // The fit is not an invention: a field with no rotation in it is not given one.
+  const stretch = new Float64Array(network.count * 3);
+  for (let i = 0; i < network.count; i++) stretch[i * 3 + 2] = lower(i) ? -0.01 : upper(i) ? 0.01 : 0;
+  const { m: stretchM, mean: stretchMean } = magnitudes(stretch);
+  const stretched = pivotOf(network, stretch, stretchM, stretchMean, hingeNodes);
+  check('the two blobs pulling apart is not a turn, and says so',
+    !stretched.axis || stretched.axis.explained < 0.1,
+    stretched.axis ? String(stretched.axis.explained) : 'no axis');
+  check('no hinges, no pivot', pivotOf(network, both, bothM, bothMean, []) === null);
+
+  // The real modes of that structure, which are bends about the neck.
+  const solved = lowestModes(network, 2);
+  check('the lowest modes of the dumbbell pivot at its neck',
+    solved.modes.every((mode) => mode.pivot && Math.abs(mode.pivot.centroid[2] - pivot[2]) < 3
+      && Math.hypot(mode.pivot.centroid[0], mode.pivot.centroid[1]) < 2),
+    solved.modes.map((mode) => mode.pivot && mode.pivot.centroid.map((v) => v.toFixed(1)).join(','))
+      .join(' / '));
+  check('and turn about an axis across it, not along it',
+    solved.modes.every((mode) => mode.pivot.axis && Math.abs(mode.pivot.axis.direction[2]) < 0.2),
+    solved.modes.map((mode) => mode.pivot.axis.direction.map((v) => v.toFixed(2)).join(',')).join(' / '));
+  check('with an honest number for how much of the motion that turn is',
+    solved.modes.every((mode) => mode.pivot.axis.explained > 0.05 && mode.pivot.axis.explained < 1),
+    solved.modes.map((mode) => mode.pivot.axis.explained.toFixed(2)).join(' '));
+
+  // displacementOf is per_chain's number for any group of residues.
+  const modeOne = solved.modes[0];
+  const everyone = Array.from({ length: network.count }, (_, i) => i);
+  check('a part that is everything moves at the average, by definition',
+    Math.abs(displacementOf(network, modeOne.vector, [everyone])[0] - 1) < 1e-3);
+  const lobes2 = [everyone.filter(lower), everyone.filter(upper)];
+  const shares = displacementOf(network, modeOne.vector, lobes2);
+  check('and two lobes of one chain can be told apart',
+    shares.length === 2 && shares.every((v) => v > 0), shares.join(' vs '));
+}
+
+{
+  // Through the action, as the tool calls it.
+  const pts = [];
+  for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) pts.push([i * 4 - 6, j * 4 - 6, -30 + k * 4]);
+  for (let n = 0; n < 7; n++) for (const [a, b] of [[-2, -2], [2, -2], [2, 2], [-2, 2]]) pts.push([a, b, -14 + n * 4]);
+  for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) pts.push([i * 4 - 6, j * 4 - 6, 14 + k * 4]);
+  const text = `${pts.map((p, n) => `ATOM  ${String(n + 1).padStart(5)}  CA  ALA A${String(n + 1).padStart(4)}    `
+    + `${p[0].toFixed(3).padStart(8)}${p[1].toFixed(3).padStart(8)}${p[2].toFixed(3).padStart(8)}`
+    + '  1.00  0.00           C  ').join('\n')}\nEND\n`;
+  const ask = (more) => ACTIONS.modes({ structure: { text, name: 'dumbbell.pdb' }, modes: 3,
+    cutoff: 9, ...more });
+  const refused = (more) => { try { ask(more); return ''; } catch (error) { return error.message; } };
+
+  const plain = ask({});
+  check('every mode says where it pivots and which way, as plain numbers',
+    plain.modes.every((mode) => mode.pivot_centroid === null || (mode.pivot_centroid.length === 3
+      && (mode.hinge_axis === null || (mode.hinge_axis.direction.length === 3
+        && mode.hinge_axis.point.join() === mode.pivot_centroid.join())))));
+  check('and the reply does not carry the internal fit, which is not for sending',
+    plain.modes.every((mode) => mode.pivot === undefined && mode.vector === undefined));
+  check('and says the axis is fitted, not measured',
+    /FITTED, not measured/.test(plain.note));
+  check('with no parts asked for there is no per_part',
+    plain.parts === undefined && plain.modes.every((mode) => mode.per_part === undefined));
+
+  const parted = ask({ parts: ['resi 1-64', 'resi 93-156'] });
+  check('parts are reported per mode, under what each was read as',
+    parted.modes.every((mode) => Object.keys(mode.per_part).join('|') === 'resi 1-64|resi 93-156'
+      && Object.values(mode.per_part).every((v) => v > 0)),
+    JSON.stringify(parted.modes[0].per_part));
+  check('and said back, with how many residues and nodes each has',
+    parted.parts.length === 2 && parted.parts[0].read_as === 'selection'
+      && parted.parts[0].residues === 64 && parted.parts[1].nodes === 64,
+    JSON.stringify(parted.parts[0]));
+  const whole = ask({ parts: ['A'] });
+  check('a part can be chains, as per_chain has it, and the two agree',
+    Object.keys(whole.modes[0].per_part).join() === 'chain A' && whole.parts[0].read_as === 'chains'
+      && Math.abs(whole.modes[0].per_part['chain A'] - whole.modes[0].per_chain.A) < 1e-3,
+    JSON.stringify(whole.modes[0].per_part));
+  check('naming the same part twice is refused', /names `resi 1-64` twice/.test(
+    refused({ parts: ['resi 1-64', 'resi 1-64'] })));
+  check('so is a part with nothing in the network', /none of `parts\[0\]`/.test(
+    refused({ parts: ['resi 400-410'] })) || /parts\[0\]/.test(refused({ parts: ['resi 400-410'] })),
+    refused({ parts: ['resi 400-410'] }).slice(0, 90));
+  check('and more than twelve', /at most 12/.test(refused({
+    parts: Array.from({ length: 13 }, (_, k) => `resi ${k + 1}-${k + 2}`) })));
+
+  // The joint, for a stretch of one chain: `slide_cost`, `turn_cost` and
+  // `slide_over_turn` were all null here because no axis could be measured.
+  const joint = ask({ moving: 'resi 93-156' }).joint;
+  check('a moving selection that is a stretch of one chain now gets slide and turn',
+    joint.slide_cost > 0 && joint.turn_cost > 0 && joint.slide_over_turn > 0,
+    `${joint.slide_cost} ${joint.turn_cost} ${joint.slide_over_turn}`);
+  check('about an axis that says it is fitted, from which mode, and how well',
+    /^mode \d+'s hinge axis/.test(joint.axis.source) && /cosine \d/.test(joint.axis.source)
+      && /explained/.test(joint.axis.source) && /fitted, not measured/.test(joint.note),
+    joint.axis.source);
+  const given = ask({ moving: 'resi 93-156', axis: { direction: [0, 0, 1], point: [0, 0, 0] } }).joint;
+  check('an axis passed in is used as given, not replaced by the fit',
+    !/hinge axis/.test(given.axis.source) && given.axis.direction.join() === '0,0,1',
+    given.axis.source);
+
+  // No mode found a hinge, so there is nothing to fit: say so, as before.
+  const helix = [];
+  for (let i = 0; i < 30; i++) {
+    const t = (i * 100 * Math.PI) / 180;
+    helix.push(`ATOM  ${String(i + 1).padStart(5)}  CA  ALA A${String(i + 1).padStart(4)}    `
+      + `${(2.3 * Math.cos(t)).toFixed(3).padStart(8)}${(2.3 * Math.sin(t)).toFixed(3).padStart(8)}`
+      + `${(1.5 * i).toFixed(3).padStart(8)}  1.00  0.00           C  `);
+  }
+  const none = ACTIONS.modes({ structure: { text: `${helix.join('\n')}\nEND\n`, name: 'helix.pdb' },
+    modes: 2, cutoff: 9, moving: 'resi 16-30' }).joint;
+  check('and with no hinge anywhere there is still no slide or turn, and it says why',
+    none.axis === null && none.turn_cost === null && none.slide_over_turn === null
+      && /none of the modes found a hinge/.test(none.note), none.note.slice(-120));
 }
 
 // --- flagellar motor-hook complex: the large-assembly stress test -----------

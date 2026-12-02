@@ -834,10 +834,28 @@ section('a latch is a stretch of a chain, and can now be asked about');
         modes.joint.read_as === 'selection' && modes.joint.moving_nodes === 30
         && modes.joint.open_cost > 0,
         `${modes.joint.moving_nodes} nodes, open ${modes.joint.open_cost}`);
+  // It had no axis here for want of symmetry to measure one from. The modes
+  // can fit one when a mode has a hinge and describes this part's motion above
+  // chance; for this latch none does (the best hinge axis agrees with its mode
+  // at a cosine of 0.02, which is noise), so it still has no slide or turn --
+  // and now says why, and where an axis to pass in comes from.
   check('and says why it has no slide or turn, rather than inventing an axis',
         modes.joint.slide_cost === null && modes.joint.axis === null
-        && /no symmetry to measure/.test(modes.joint.note),
-        modes.joint.note.slice(-72));
+        && /no symmetry to measure/.test(modes.joint.note)
+        && /no hinge axis the modes gave describes its motion/.test(modes.joint.note)
+        && /above chance/.test(modes.joint.note),
+        modes.joint.note.slice(-150));
+  check('and every mode carries where it pivots and which way, as null when it has no hinge',
+        modes.modes.every((m) => m.pivot_centroid === null || m.pivot_centroid.length === 3)
+        && modes.modes.every((m) => m.hinge_axis === null || m.hinge_axis.direction.length === 3),
+        modes.modes.map((m) => (m.hinge_axis ? m.hinge_axis.explained : 'none')).join(', '));
+  const parted = await tools.runTool(context, 'normal_modes', {
+    file: 'closed.pdb', modes: 2, parts: ['chain A and resi 1-60', 'chain A and resi 61-90'],
+  });
+  check('parts come through the browser tool, reported per mode the way per_chain is',
+        parted.parts.length === 2
+        && parted.modes.every((m) => Object.keys(m.per_part).length === 2),
+        JSON.stringify(parted.modes[0].per_part));
 
   // The competition. Same groove is the arrangement the mechanism needs; the
   // far face is the finding that no affinity tuning can rescue.
