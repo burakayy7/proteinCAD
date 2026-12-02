@@ -4102,12 +4102,226 @@ def split_marked(pdb_text: str) -> tuple:
 
     A file with nothing marked is taken as generated throughout -- that is what
     a design already stripped of its target looks like.
+
+    The unit is the chain, not the atom. A chain the model built any of is the
+    design's own, and the residues in it that were handed over -- the two lobes
+    either side of a linker, the motif a scaffold is grown around -- are part of
+    that design, not a target set beside it. Only a chain that is marked all the
+    way along is the target. Split by atom, a linker job's two lobes were taken
+    for target and left behind, and what came back was the linker.
     """
-    generated, given = [], []
-    for line in atom_lines(pdb_text):
-        column = line[60:66].strip()
-        (given if column and float(column) >= 0.5 else generated).append(line)
+    atoms = list(atom_lines(pdb_text))
+    made = {line[21] for line in atoms if not _is_given(line)}
+    generated = [line for line in atoms if line[21] in made]
+    given = [line for line in atoms if line[21] not in made]
     return (generated, given) if generated else (given, [])
+
+
+def _is_given(line: str) -> bool:
+    column = line[60:66].strip()
+    return bool(column) and float(column) >= 0.5
+
+
+def ranges_of(chain: str, numbers) -> list:
+    """`A1-74`, `A87-152`: residue numbers as the ranges a contig is written in."""
+    ordered = sorted(set(numbers))
+    out, start = [], 0
+    while start < len(ordered):
+        end = start
+        while end + 1 < len(ordered) and ordered[end + 1] == ordered[end] + 1:
+            end += 1
+        out.append(f"{chain}{ordered[start]}-{ordered[end]}")
+        start = end + 1
+    return out
+
+
+def held_ranges(chain: str, pairs) -> list:
+    """[{"input": "A101-166", "output": "A87-152"}]: where each stretch of held
+    residues came from and where it is in the design, for (output number,
+    (input chain, input number)) pairs in order. A new stretch starts wherever
+    either side jumps."""
+    groups: list = []
+    for number, (source, seq) in pairs:
+        seq = int(seq)
+        last = groups[-1][-1] if groups else None
+        if last and last[1] + 1 == number and last[2] == source and last[3] + 1 == seq:
+            groups[-1].append((chain, number, source, seq))
+        else:
+            groups.append([(chain, number, source, seq)])
+    return [{"input": f"{g[0][2]}{g[0][3]}-{g[-1][3]}",
+             "output": f"{chain}{g[0][1]}-{g[-1][1]}"} for g in groups]
+
+
+def restyled(line: str, chain: str, number: int, given: bool) -> str:
+    """An atom line under the chain and residue number it has in the design, with
+    the marker that says whether the model was handed the residue (1) or built
+    it (0). Everything else about the line -- atom, coordinates, element -- is
+    left as it was."""
+    padded = line.ljust(66)
+    return (padded[:21] + chain + f"{number:4d}" + " " + padded[27:60]
+            + f"{1.0 if given else 0.0:6.2f}" + padded[66:]).rstrip()
+
+
+def contig_blocks(contigs: str):
+    """A contig as RFdiffusion's own `ContigMap` reads it, or None if it is written
+    in a form this does not read.
+
+    Blocks are the whitespace-separated pieces; fragments are cut on `/`. A block
+    that is fixed fragments and ends in `0` is a *receptor* chain, and so is a
+    last block that is fixed all the way through (upstream appends the `0`). Any
+    other block is *designed*: its fixed fragments and its generated lengths are
+    one chain, in the order written. Upstream lays the designed blocks out first,
+    in order, and the receptors after them, and that is the order of the chains
+    in the file it writes.
+
+    Fragments: ("fixed", chain, first, last), ("free", low, high), and ("break",)
+    for the `0`. A single residue, `A5`, is not a form upstream's own expansion
+    reads either, so it is not read here.
+    """
+    words = str(contigs or "").split()
+    if not words:
+        return None
+    blocks = []
+    for word in words:
+        fragments = []
+        for text in word.split("/"):
+            fixed = re.fullmatch(r"([A-Za-z])(\d+)-(\d+)", text)
+            free = re.fullmatch(r"(\d+)(?:-(\d+))?", text)
+            if fixed:
+                first, last = int(fixed.group(2)), int(fixed.group(3))
+                if last < first:
+                    return None
+                fragments.append(("fixed", fixed.group(1), first, last))
+            elif free:
+                low = int(free.group(1))
+                high = int(free.group(2)) if free.group(2) is not None else low
+                if high < low:
+                    return None
+                fragments.append(("break",) if high == 0 else ("free", low, high))
+            else:
+                return None
+        blocks.append(fragments)
+    if all(fragment[0] == "fixed" for fragment in blocks[-1]):
+        blocks[-1] = blocks[-1] + [("break",)]       # upstream: the receptor may come last
+    out = []
+    for fragments in blocks:
+        receptor = (len(fragments) >= 2 and fragments[-1] == ("break",)
+                    and all(fragment[0] == "fixed" for fragment in fragments[:-1]))
+        out.append({"kind": "receptor" if receptor else "designed", "fragments": fragments})
+    return out
+
+
+def designed_sources(contigs: str) -> set:
+    """The input chains whose residues sit inside a chain the model builds.
+
+    Their residues are in the design already, so a target joined to the design
+    for the next stage must not bring them a second time.
+    """
+    out: set = set()
+    for block in contig_blocks(contigs) or []:
+        built = any(fragment[0] == "free" for fragment in block["fragments"])
+        if block["kind"] == "designed" and built:
+            out.update(fragment[1] for fragment in block["fragments"] if fragment[0] == "fixed")
+    return out
+
+
+def chain_runs(pdb_text: str) -> list:
+    """The chains of a file RFdiffusion wrote, in order, as lists of residues.
+
+    It writes no TER between chains, so a chain is a run of one letter. Each
+    residue is {"number", "name", "given", "lines"}; `given` is the B-factor
+    marker, which is on every atom of a residue alike.
+    """
+    runs: list = []
+    for line in atom_lines(pdb_text):
+        if not runs or runs[-1]["chain"] != line[21]:
+            runs.append({"chain": line[21], "residues": [], "_key": None})
+        run = runs[-1]
+        key = line[22:27]
+        if key != run["_key"]:
+            run["_key"] = key
+            run["residues"].append({"number": int(line[22:26]), "name": line[17:20].strip(),
+                                    "given": _is_given(line), "lines": []})
+        run["residues"][-1]["lines"].append(line)
+    for run in runs:
+        del run["_key"]
+    return runs
+
+
+def designed_map(contigs: str, runs: list):
+    """Which input residue each residue of a chain the model built came from.
+
+    RFdiffusion renumbers a chain it builds from 1 and keeps the numbering only
+    of a chain that is all fixed (`model_runners.py`: "Renumber this chain from
+    1" against "maintain the chain and residue numbering"). So a held residue of
+    a built chain is not found by looking its number up in the file that was
+    sent: lobe two of `A1-74/12-12/A101-166` is A87 in the output and A101 in
+    the input. The contig says where each came from. The held residues of a
+    chain are the marked ones, in order, and the contig's fixed fragments in
+    order are what they were; the lengths between them are then whatever they
+    came out as, and each has to be one the contig allowed.
+
+    Returns ({chain index in `runs`: [source (chain, number) or None per residue]},
+    "") or (None, why). Chains with nothing built, or nothing held, are not in it.
+    """
+    blocks = contig_blocks(contigs)
+    if blocks is None:
+        return None, "the contig is not written in a form that can be read back"
+    order = ([b for b in blocks if b["kind"] == "designed"]
+             + [b for b in blocks if b["kind"] == "receptor"])
+    if len(order) != len(runs):
+        return None, (f"the design has {len(runs)} chain{'s' if len(runs) != 1 else ''} and "
+                      f"the contig makes {len(order)}")
+    found: dict = {}
+    for index, (run, block) in enumerate(zip(runs, order)):
+        residues = run["residues"]
+        built = [r for r in residues if not r["given"]]
+        held = [i for i, r in enumerate(residues) if r["given"]]
+        fixed = [fragment for fragment in block["fragments"] if fragment[0] == "fixed"]
+        if block["kind"] == "receptor" or not built or not held:
+            continue
+        if not any(fragment[0] == "free" for fragment in block["fragments"]):
+            continue                       # all fixed: numbering was kept, nothing to map
+        if run["chain"] != fixed[0][1]:
+            # A chain with fixed residues in it takes their chain's letter. A
+            # different one means these two are not the same chain, and mapping
+            # one onto the other would put residues where they never were.
+            return None, (f"chain {run['chain']} of the design is not the chain the contig's "
+                          f"{fixed[0][1]} residues would be written as")
+        sources = [(f[1], n) for f in fixed for n in range(f[2], f[3] + 1)]
+        if len(sources) != len(held):
+            return None, (f"chain {run['chain']} holds {len(held)} given residues and the "
+                          f"contig names {len(sources)}; a residue whose sequence was masked "
+                          "(inpaint_seq) is not marked as given, so it cannot be told from one "
+                          "that was built")
+        place = 0
+        cursor = 0                         # next output position a fragment may start at
+        slack = [0, 0]                     # what the free fragments since the last fixed one allow
+        for fragment in block["fragments"]:
+            if fragment[0] == "free":
+                slack = [slack[0] + fragment[1], slack[1] + fragment[2]]
+            elif fragment[0] == "fixed":
+                size = fragment[3] - fragment[2] + 1
+                start = held[place]
+                if held[place:place + size] != list(range(start, start + size)):
+                    return None, (f"chain {run['chain']}: {fragment[1]}{fragment[2]}-"
+                                  f"{fragment[3]} is not one unbroken stretch in the design")
+                if not slack[0] <= start - cursor <= slack[1]:
+                    return None, (f"chain {run['chain']}: {start - cursor} residues were built "
+                                  f"before {fragment[1]}{fragment[2]}, and the contig allows "
+                                  f"{slack[0]}-{slack[1]}")
+                place += size
+                cursor = start + size
+                slack = [0, 0]
+        if not slack[0] <= len(residues) - cursor <= slack[1]:
+            return None, (f"chain {run['chain']}: {len(residues) - cursor} residues were built "
+                          f"after the last fixed fragment, and the contig allows "
+                          f"{slack[0]}-{slack[1]}")
+        mapped: list = [None] * len(residues)
+        for position, source in zip(held, sources):
+            mapped[position] = source
+        found[index] = mapped
+    return found, ""
 
 
 def thread_sequence(lines, sequence: str) -> list:
@@ -8045,7 +8259,7 @@ class RFdiffusionGenerator(Generator):
     atom_lines = staticmethod(atom_lines)
     centroid = staticmethod(centroid)
 
-    def place_on_target(self, design_pdb: str, target_pdb: str):
+    def place_on_target(self, design_pdb: str, target_pdb: str, contigs: str = ""):
         """Put a design back where it was designed to go.
 
         RFdiffusion centres its input on the kept motif's centre of mass and
@@ -8059,28 +8273,65 @@ class RFdiffusionGenerator(Generator):
         Exactly is checked rather than assumed: if the motif does not land back
         on the target, the design is returned untouched and says so.
 
-        The motif is matched to the target by chain and residue number rather
-        than by position in the file. RFdiffusion keeps both for the blocks it
-        was given -- `self.idx_pdb += [contig_ref[1] ...]` and `self.chain_idx +=
-        [list(chain_ids)[0]] ...` -- so the names line the two files up directly.
-        Matching by order instead meant the two lists had to come out the same
-        length, and a single residue missing a CA anywhere in a five-fragment
-        crop was enough to refuse a design that was perfectly placeable.
+        Which residue is which is two different questions, because upstream
+        answers them two ways. A chain that is all fixed keeps its chain and its
+        residue numbers, so the names line the two files up directly. A chain the
+        model builds any of is renumbered from 1, so a held residue in it is not
+        under its input number and has to be found through the contig
+        (`designed_map`). Matching by name alone only ever worked for the first
+        kind, and was wrong for the second in two ways: where the numbers differ
+        it matched nothing and the design came back unplaced, and where they
+        happened to agree -- a lobe held at the start of its chain -- it placed
+        the design and then returned only what was built.
 
-        What comes back is the binder alone. The target is already in the scene
-        -- a second copy of it would only fight with the first.
+        What comes back is the design: every chain the model built any of, whole,
+        the residues it was handed included. A chain that is all fixed is the
+        target, which is already in the scene -- a second copy of it would only
+        fight with the first. The held residues of a built chain are written back
+        as the atoms they were sent with, not as the four backbone atoms the model
+        returns for them, so a lobe that went in with its side chains comes out
+        with them, exactly where it was.
         """
+        target_lines: dict = {}
         target_ca = {}
         for line in atom_lines(target_pdb):
+            target_lines.setdefault(residue_key(line), []).append(line)
             if line[12:16].strip() == "CA":
                 target_ca[residue_key(line)] = coordinates(line)
 
-        binder, motif = split_marked(design_pdb)
-        pairs = [(coordinates(line), target_ca[residue_key(line)])
-                 for line in motif
-                 if line[12:16].strip() == "CA" and residue_key(line) in target_ca]
+        runs = chain_runs(design_pdb)
+        made = [i for i, run in enumerate(runs)
+                if any(not residue["given"] for residue in run["residues"])]
+        mixed = [i for i in made if any(r["given"] for r in runs[i]["residues"])]
+        mapping, why = ({}, "")
+        if mixed:
+            # A built chain is renumbered, so its held residues cannot be found by
+            # name. Without the contig there is nothing else to find them by, and
+            # matching by name anyway would pair residues that only share a number.
+            mapping, why = designed_map(contigs, runs) if contigs else (
+                None, "the job's contig was not passed, and a built chain is renumbered")
+            if mapping is None:
+                return design_pdb, {"placed": False, "why": (
+                    f"which input residue each held residue is could not be worked out: {why}")}
 
-        if not binder or len(pairs) < 3:
+        def source_of(index, position):
+            """The (chain, number) of the file that was sent, for a held residue."""
+            if index in mapping:
+                return mapping[index][position]
+            return (runs[index]["chain"], str(runs[index]["residues"][position]["number"]))
+
+        pairs = []
+        for index, run in enumerate(runs):
+            for position, residue in enumerate(run["residues"]):
+                if not residue["given"]:
+                    continue
+                key = source_of(index, position)
+                key = (key[0], str(key[1])) if key else None
+                here = [l for l in residue["lines"] if l[12:16].strip() == "CA"]
+                if here and key in target_ca:
+                    pairs.append((coordinates(here[0]), target_ca[key]))
+
+        if not made or len(pairs) < 3:
             return design_pdb, {"placed": False, "why": (
                 f"only {len(pairs)} of the design's target residues could be matched "
                 f"back to the file it was sent")}
@@ -8094,13 +8345,50 @@ class RFdiffusionGenerator(Generator):
                 f"the target would land {off:.1f} A from where it was sent, so this is "
                 "not the simple offset it should be")}
 
-        moved = [with_coordinates(line, [coordinates(line)[i] + shift[i] for i in range(3)])
-                 for line in binder]
-        return "\n".join(moved) + "\nEND\n", {
+        out: list = []
+        held, built, restored = [], [], 0
+        for index in made:
+            run = runs[index]
+            if out:
+                out.append("TER")
+            held_in, built_in, span = [], [], None
+            for position, residue in enumerate(run["residues"]):
+                number = residue["number"]
+                key = source_of(index, position) if residue["given"] else None
+                key = (key[0], str(key[1])) if key else None
+                if key and index in mapping and key in target_lines:
+                    # Held, and found: the atoms it was sent with, already in the
+                    # scene's frame, which is where the translation puts the rest.
+                    lines = [restyled(l, run["chain"], number, True) for l in target_lines[key]]
+                    restored += 1
+                else:
+                    lines = [restyled(with_coordinates(
+                        l, [coordinates(l)[i] + shift[i] for i in range(3)]),
+                        run["chain"], number, residue["given"]) for l in residue["lines"]]
+                out.extend(lines)
+                if residue["given"] and key and index in mapping:
+                    held_in.append((number, key))
+                elif not residue["given"]:
+                    built_in.append(number)
+            held.extend(held_ranges(run["chain"], held_in))
+            built.extend(ranges_of(run["chain"], built_in))
+
+        serial = 0
+        text = []
+        for line in out:
+            if line == "TER":
+                text.append(line)
+                continue
+            serial += 1
+            text.append(f"{line[:6]}{serial:5d}{line[11:]}")
+        return "\n".join(text) + "\nEND\n", {
             "placed": True,
-            "residues": len({residue_key(line) for line in binder}),
+            "residues": sum(len(runs[i]["residues"]) for i in made),
             "matched": len(pairs),
             "fit_to_target": round(off, 3),
+            "chains": [runs[i]["chain"] for i in made],
+            "built": built,
+            **({"held": held, "held_as_sent": restored} if held else {}),
         }
 
     def fetch_checkpoint(self, run: dict, hotspots, models_dir: Path, job) -> str:
@@ -8288,7 +8576,7 @@ class RFdiffusionGenerator(Generator):
                                                             "why": "designed from nothing"}
                     else:
                         pdb, placement = self.place_on_target(
-                            path.read_text(), target_pdb.read_text())
+                            path.read_text(), target_pdb.read_text(), contigs)
                     if not placement["placed"] and target_pdb is not None:
                         print(f"[proteincad] {path.stem} could not be placed: "
                               f"{placement['why']}", flush=True)

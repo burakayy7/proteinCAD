@@ -2793,6 +2793,305 @@ _, declined = placer.place_on_target(
 check("a design whose motif does not match is declined", declined["placed"] is False,
       declined["why"][:56])
 
+# ---- a design that holds part of its own chain -----------------------------
+#
+# The two lobes either side of a linker, or the motif a scaffold is grown around,
+# are residues the model was handed and then built a chain around. RFdiffusion
+# renumbers a chain it builds from 1, so a held residue is not under the number
+# it was sent with (lobe two of A1-74/8-16/A101-166 is A86 in the output and A101
+# in the input), and a job that kept both lobes came back as the fragment between
+# them, or unplaced.
+#
+# Where the layouts below come from: each is what RFdiffusion's own ContigMap and
+# the numbering loop in model_runners.sample_init (copied verbatim) produce for the
+# contig and seed named, taken from an upstream checkout on 2 Dec 2026. The same
+# comparison was run over 12 contigs x 40 seeds, 480 layouts, and designed_map
+# recovered upstream's `ref` for every one. The checkout is the ground truth, so
+# these tables are not derived from the code under test.
+#   (chain in the design, "held" or "built", first number, last number, source)
+UPSTREAM_LAYOUTS = {
+    "A1-74/8-16/A101-166": [                     # seed 3
+        ("A", "held", 1, 74, "A1-74"), ("A", "built", 75, 85, None),
+        ("A", "held", 86, 151, "A101-166")],
+    "A1-60/12-12/A101-155": [                    # seed 0
+        ("A", "held", 1, 60, "A1-60"), ("A", "built", 61, 72, None),
+        ("A", "held", 73, 127, "A101-155")],
+    "10-20/A5-15/10-20": [                       # seed 7
+        ("A", "built", 1, 15, None), ("A", "held", 16, 26, "A5-15"),
+        ("A", "built", 27, 38, None)],
+    "A1-30/10-10/A35-60/0 B1-20": [              # seed 1: a receptor after the design
+        ("A", "held", 1, 30, "A1-30"), ("A", "built", 31, 40, None),
+        ("A", "held", 41, 66, "A35-60"), ("B", "held", 1, 20, "B1-20")],
+    "A17-145/0 70-100": [                        # seed 2: the binder is written first
+        ("B", "built", 1, 100, None), ("A", "held", 17, 145, "A17-145")],
+    "20-20/A1-10/0-5/A50-70": [                  # seed 4
+        ("A", "built", 1, 20, None), ("A", "held", 21, 30, "A1-10"),
+        ("A", "built", 31, 32, None), ("A", "held", 33, 53, "A50-70")],
+    "A1-74/21-21": [                             # seed 5: held at the start, so the numbers agree
+        ("A", "held", 1, 74, "A1-74"), ("A", "built", 75, 95, None)],
+}
+NAMES = ["ALA", "LEU", "GLU", "LYS", "SER", "VAL", "ILE", "ASP"]
+
+
+def residue_atoms(chain, number, name, at, serial=1):
+    """N, CA, C, O and CB of one residue at a point -- a side chain, so what is
+    put back as sent can be told from the backbone the model returns."""
+    out = []
+    for k, (atom, offset) in enumerate((("N", (-1.3, 0.4, 0.0)), ("CA", (0.0, 0.0, 0.0)),
+                                        ("C", (1.2, 0.5, 0.0)), ("O", (1.6, 1.6, 0.0)),
+                                        ("CB", (-0.3, -1.0, 1.2)))):
+        out.append("ATOM  %5d %-4s %3s %s%4d    %8.3f%8.3f%8.3f  1.00 20.00           %s"
+                   % (serial + k, f" {atom:<3}", name, chain, number,
+                      at[0] + offset[0], at[1] + offset[1], at[2] + offset[2], atom[0]))
+    return out
+
+
+def spiral(n):
+    """A point for residue n, far from the origin as a cropped subunit of a large
+    assembly is."""
+    return (310.0 + 2.3 * math.cos(n * 1.7), 140.0 + 2.3 * math.sin(n * 1.7), -75.0 + n * 1.5)
+
+
+def sent_for(contig):
+    """The file a job was sent: the fixed residues of the contig, side chains
+    included. Returns its text and where each residue's CA is."""
+    atoms, serial, where = [], 1, {}
+    for word in contig.split():
+        for piece in word.split("/"):
+            m = re.fullmatch(r"([A-Z])(\d+)-(\d+)", piece)
+            if not m:
+                continue
+            for number in range(int(m.group(2)), int(m.group(3)) + 1):
+                if (m.group(1), number) in where:
+                    continue
+                at = spiral(number + (500 if m.group(1) == "B" else 0))
+                where[(m.group(1), number)] = at
+                lines = residue_atoms(m.group(1), number, NAMES[number % len(NAMES)], at, serial)
+                serial += len(lines)
+                atoms += lines
+    return "\n".join(atoms) + "\nEND\n", where
+
+
+def as_rfdiffusion_wrote(layout, where):
+    """What RFdiffusion writes for a layout: backbone only; held residues at the
+    input's coordinates less the motif's centre of mass, marked 1; built ones
+    anywhere, glycine, marked 0; no TER and no element column."""
+    com = worker.centroid(list(where.values()))
+    out, serial = [], 1
+    for chain, kind, first, last, source in layout:
+        for number in range(first, last + 1):
+            if kind == "held":
+                key = (source[0], int(source[1:].split("-")[0]) + number - first)
+                at, name = where[key], NAMES[key[1] % len(NAMES)]
+            else:
+                at = (com[0] + 11.0 + 3.0 * (number % 7), com[1] + 14.0, com[2] + 0.4 * number)
+                name = "GLY"
+            for line in residue_atoms(chain, number, name, at):
+                if line[12:16].strip() == "CB":
+                    continue
+                x, y, z = (c - m for c, m in zip(worker.coordinates(line), com))
+                out.append("ATOM  %5d %-4s %3s %s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f"
+                           % (serial, line[12:16], name, chain, number, x, y, z, 1.0,
+                              1.0 if kind == "held" else 0.0))
+                serial += 1
+    return "\n".join(out) + "\n"
+
+
+import math  # noqa: E402
+
+golden = {}
+for contig, layout in UPSTREAM_LAYOUTS.items():
+    sent_text, where = sent_for(contig)
+    golden[contig] = (layout, where, sent_text, as_rfdiffusion_wrote(layout, where))
+
+
+def atoms_of(text):
+    return [line for line in text.splitlines() if line.startswith("ATOM")]
+
+
+def numbers_in(text, chain):
+    out = []
+    for line in atoms_of(text):
+        if line[21] == chain and (not out or out[-1] != int(line[22:26])):
+            out.append(int(line[22:26]))
+    return out
+
+
+layout, where, sent_text, design_text = golden["A1-74/8-16/A101-166"]
+check("the stand-in writes the file as upstream lays it out: one chain, renumbered from 1",
+      numbers_in(design_text, "A") == list(range(1, 152))
+      and {line[21] for line in atoms_of(design_text)} == {"A"},
+      f"{len(numbers_in(design_text, 'A'))} residues")
+check("and marks what was held 1 and what was built 0",
+      sum(1 for line in atoms_of(design_text) if line[60:66].strip() == "1.00") == 140 * 4
+      and sum(1 for line in atoms_of(design_text) if line[60:66].strip() == "0.00") == 11 * 4)
+
+# --- split_marked reads a chain as the design's own when the model built any of it
+made, given = worker.split_marked(design_text)
+check("split_marked takes a chain the model built any of as the design, held residues in it",
+      len(made) == 151 * 4 and given == [], f"{len(made)} atoms made, {len(given)} given")
+layout, where, sent_text, design_text = golden["A1-30/10-10/A35-60/0 B1-20"]
+made, given = worker.split_marked(design_text)
+check("and a chain that is held all the way along as the target",
+      {line[21] for line in made} == {"A"} and {line[21] for line in given} == {"B"}
+      and len(given) == 20 * 4, f"{len(made)} made, {len(given)} given")
+check("a file with nothing marked is the design throughout, as before",
+      worker.split_marked("\n".join(line[:60] + "  0.00" + line[66:]
+                                    for line in atoms_of(design_text)))[1] == [])
+check("so is one with nothing built at all -- all of it is returned as the design",
+      worker.split_marked("\n".join(line[:60] + "  1.00" + line[66:]
+                                    for line in atoms_of(design_text)))[1] == [])
+
+# --- which input residue each held residue is, against upstream's own answer
+for contig, (layout, where, sent_text, design_text) in golden.items():
+    runs = worker.chain_runs(design_text)
+    found, why = worker.designed_map(contig, runs)
+
+    def upstream_source(chain, number):
+        for c, kind, first, last, source in layout:
+            if c == chain and first <= number <= last and kind == "held":
+                return (source[0], int(source[1:].split("-")[0]) + number - first)
+        return None
+
+    mixed = {i for i, run in enumerate(runs)
+             if any(r["given"] for r in run["residues"])
+             and any(not r["given"] for r in run["residues"])}
+    check(f"designed_map recovers upstream's source of every held residue: {contig}",
+          found is not None and set(found) == mixed and all(
+              found[i] == [upstream_source(runs[i]["chain"], r["number"])
+                           for r in runs[i]["residues"]] for i in mixed),
+          why or f"{len(mixed)} built chain(s) with held residues in them")
+
+# --- the job that came back as the fragment between its lobes
+for contig in ("A1-74/8-16/A101-166", "A1-60/12-12/A101-155"):
+    layout, where, sent_text, design_text = golden[contig]
+    put, how = placer.place_on_target(design_text, sent_text, contig)
+    total = layout[-1][3]
+    check(f"a job that holds both its lobes is placed: {contig}",
+          how["placed"] is True and how["fit_to_target"] < 0.01, str(how)[:90])
+    check("and comes back whole -- both lobes and the linker, not the fragment",
+          numbers_in(put, "A") == list(range(1, total + 1)) and how["residues"] == total,
+          f"{len(numbers_in(put, 'A'))} of {total} residues")
+    check("as one chain, with no TER inside it, ended",
+          {line[21] for line in atoms_of(put)} == {"A"} and "TER" not in put
+          and put.rstrip().endswith("END"))
+    lobe_two = layout[2]
+    came = [line for line in atoms_of(put) if int(line[22:26]) == lobe_two[2]]
+    went = [line for line in atoms_of(sent_text)
+            if int(line[22:26]) == int(lobe_two[4][1:].split("-")[0])]
+    check("a lobe comes back as the atoms it went in with, side chain and all",
+          len(came) == 5 and [line[12:16] for line in came] == [line[12:16] for line in went]
+          and all(abs(a - b) < 0.0011 for x, y in zip(came, went)
+                  for a, b in zip(worker.coordinates(x), worker.coordinates(y))),
+          f"{len(came)} atoms against {len(went)}")
+    check("both lobes are whole, five atoms to the residue",
+          sum(1 for line in atoms_of(put)
+              if int(line[22:26]) <= layout[0][3] or int(line[22:26]) >= lobe_two[2])
+          == 5 * (layout[0][3] + lobe_two[3] - lobe_two[2] + 1))
+    com = worker.centroid(list(where.values()))
+    built_at = layout[1][2]
+    got_built = [line for line in atoms_of(put) if int(line[22:26]) == built_at]
+    was_built = [line for line in atoms_of(design_text) if int(line[22:26]) == built_at]
+    check("built residues are the model's, moved back to the scene by the same offset",
+          len(got_built) == 4 and all(
+              abs(worker.coordinates(b)[i] - (worker.coordinates(e)[i] + com[i])) < 0.0011
+              for b, e in zip(got_built, was_built) for i in range(3)),
+          f"{len(got_built)} atoms")
+    check("held residues are marked 1 and built ones 0, as the model wrote them",
+          {line[60:66].strip() for line in got_built} == {"0.00"}
+          and {line[60:66].strip() for line in atoms_of(put)
+               if int(line[22:26]) == 1} == {"1.00"})
+    check("it says which stretch of the input each held one is, and what was built",
+          how["held"] == [{"input": layout[0][4], "output": f"A{layout[0][2]}-{layout[0][3]}"},
+                          {"input": layout[2][4], "output": f"A{layout[2][2]}-{layout[2][3]}"}]
+          and how["built"] == [f"A{layout[1][2]}-{layout[1][3]}"], str(how.get("held")))
+    check("and how many it put back as they were sent",
+          how["held_as_sent"] == layout[0][3] + (lobe_two[3] - lobe_two[2] + 1),
+          str(how.get("held_as_sent")))
+
+# --- held at the start of its chain, where the old matching by name worked
+#
+# The numbers agree here (A1-74 is A1-74), so the design was placed, and then only
+# what was built came back: the 74 residues that were held were set aside as the
+# target. Measured on the previous worker on this very layout: placed, 21 of the 95
+# residues returned.
+layout, where, sent_text, design_text = golden["A1-74/21-21"]
+put, how = placer.place_on_target(design_text, sent_text, "A1-74/21-21")
+check("a lobe held at the start of its chain comes back with the linker built after it",
+      how["placed"] is True and numbers_in(put, "A") == list(range(1, 96))
+      and how["residues"] == 95 and how["built"] == ["A75-95"],
+      f"{len(numbers_in(put, 'A'))} of 95 residues")
+
+# --- a motif in the middle of a built chain: nothing there to match by name
+layout, where, sent_text, design_text = golden["10-20/A5-15/10-20"]
+put, how = placer.place_on_target(design_text, sent_text, "10-20/A5-15/10-20")
+check("a scaffold grown around a motif is placed on it, though the motif was renumbered",
+      how["placed"] is True and how["matched"] == 11 and how["fit_to_target"] < 0.01,
+      str(how)[:90])
+check("and the whole scaffold comes back, the motif in it",
+      numbers_in(put, "A") == list(range(1, 39)) and how["residues"] == 38)
+
+# --- a receptor beside a designed chain stays out
+layout, where, sent_text, design_text = golden["A1-30/10-10/A35-60/0 B1-20"]
+put, how = placer.place_on_target(design_text, sent_text, "A1-30/10-10/A35-60/0 B1-20")
+check("a target chain that was only held is not returned: it is in the scene already",
+      how["placed"] is True and how["chains"] == ["A"]
+      and {line[21] for line in atoms_of(put)} == {"A"}
+      and numbers_in(put, "A") == list(range(1, 67)), str(how.get("chains")))
+check("but it is used to place the design, along with the held residues of the chain",
+      how["matched"] == 30 + 26 + 20, str(how.get("matched")))
+
+# --- the binder job is as it was: one built chain, a target held all the way along
+layout, where, sent_text, design_text = golden["A17-145/0 70-100"]
+put, how = placer.place_on_target(design_text, sent_text, "A17-145/0 70-100")
+check("a binder beside its target is still only the binder",
+      how["placed"] is True and how["chains"] == ["B"]
+      and numbers_in(put, "B") == list(range(1, 101))
+      and {line[21] for line in atoms_of(put)} == {"B"} and "held" not in how, str(how)[:90])
+
+# --- what it will not guess at
+layout, where, sent_text, design_text = golden["A1-74/8-16/A101-166"]
+for label, contig in (
+        ("a chain that holds residues, with no contig to read it by", ""),
+        ("a contig that does not describe the design (a linker it does not allow)",
+         "A1-74/20-30/A101-166"),
+        ("a contig that makes more chains than the design has", "A1-74/8-16/A101-166 10-20"),
+        ("a contig written in a form that cannot be read back", "A1-74/8-16/A101")):
+    got, how = placer.place_on_target(design_text, sent_text, contig)
+    check(f"{label}: declined, unchanged, with the reason",
+          how["placed"] is False and got == design_text
+          and "could not be worked out" in how["why"], how["why"][:80])
+masked = "\n".join(line[:60] + "  0.00" + line[66:]
+                   if int(line[22:26]) in (10, 11, 12) else line
+                   for line in design_text.splitlines()) + "\n"
+got, how = placer.place_on_target(masked, sent_text, "A1-74/8-16/A101-166")
+check("a held residue whose sequence was masked looks built, and the refusal says so",
+      how["placed"] is False and "inpaint_seq" in how["why"], how["why"][:90])
+moved = "\n".join(
+    worker.with_coordinates(line, [worker.coordinates(line)[0] + 3.0,
+                                   *worker.coordinates(line)[1:]])
+    if int(line[22:26]) >= 86 else line for line in design_text.splitlines()) + "\n"
+got, how = placer.place_on_target(moved, sent_text, "A1-74/8-16/A101-166")
+check("a design whose held residues moved relative to each other is not placed",
+      how["placed"] is False and "from where it was sent" in how["why"], how["why"][:90])
+
+# --- the contig, read the way upstream reads it
+check("a contig is read into designed blocks and receptors",
+      [b["kind"] for b in worker.contig_blocks("A1-30/10-10/A35-60/0 B1-20")]
+      == ["designed", "receptor"]
+      and [b["kind"] for b in worker.contig_blocks("A17-145/0 70-100")]
+      == ["receptor", "designed"]
+      and [b["kind"] for b in worker.contig_blocks("A1-100")] == ["receptor"])
+check("which input chains sit inside a chain the model builds",
+      worker.designed_sources("A1-74/12-12/A101-166") == {"A"}
+      and worker.designed_sources("10-20/A5-15/10-20") == {"A"}
+      and worker.designed_sources("A1-30/10-10/A35-60/0 B1-20") == {"A"}
+      and worker.designed_sources("A17-145/0 70-100") == set()
+      and worker.designed_sources("") == set(),
+      "a binder's target is not carried by the binder; a linker's lobes are")
+check("residue numbers are written as the ranges a contig uses",
+      worker.ranges_of("A", [3, 1, 2, 7, 8, 12]) == ["A1-3", "A7-8", "A12-12"])
+
 # A truncated pdb must not be handed to the viewer: without the .trb gate the
 # reader would see whatever had been flushed so far.
 half = Path(tempfile.mkdtemp())
@@ -3956,6 +4255,65 @@ check("a sequence job cannot itself be taken on to sequence design",
 check("chain ids run out loudly rather than silently",
       isinstance(_raises(lambda: free_chain(set(
           "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"))), ValueError))
+
+# A design that holds its own lobes, taken on to sequence design. The lobes are in
+# the design's chain already, so the target they came from must not be joined a
+# second time -- a lobe present twice is not the molecule that was designed -- and
+# they are residues to hold, not a target to design against.
+layout, where, sent_text, design_text = golden["A1-74/8-16/A101-166"]
+linked_pdb, _ = placer.place_on_target(design_text, sent_text, "A1-74/8-16/A101-166")
+linked = Job(11, {"kind": "binder", "model": "mock", "mode": "motif",
+                  "target": {"pdb": sent_text, "hotspots": [], "name": "lobes"},
+                  "binder": {"contigs": "A1-74/8-16/A101-166", "lengthMin": 151,
+                             "lengthMax": 151}}, Path(tempfile.mkdtemp()))
+linked.add_design("design_0", linked_pdb, {"placed": True})
+chained = build_fold_spec(linked, 0, {})
+in_complex = [line for line in chained["complex"]["pdb"].splitlines() if line.startswith("ATOM")]
+check("a linked design is taken on as one chain",
+      chained["complex"]["binderChains"] == ["A"] and {line[21] for line in in_complex} == {"A"},
+      str(chained["complex"]["binderChains"]))
+check("with each lobe in it once, not once from the design and once from the target",
+      len(in_complex) == len(atoms_of(linked_pdb))
+      and len({(line[21], line[22:27]) for line in in_complex}) == 151,
+      f"{len(in_complex)} atoms, {len({line[22:27] for line in in_complex})} residues")
+held_positions = chained["run"]["fixedPositions"]["A"]
+check("and the lobes are held while the linker is designed",
+      held_positions == list(range(1, 75)) + list(range(86, 152)),
+      f"{len(held_positions)} positions held, the linker (75-85) is not among them")
+check("the numbering of the whole chain is the numbering it was sent under",
+      numbers_in("\n".join(in_complex), "A") == list(range(1, 152)))
+
+# The same job where the design came back unplaced, whole, as the old worker
+# returned it: its own copy of the lobes is the one that matches its coordinates.
+unplaced = Job(12, linked.spec, Path(tempfile.mkdtemp()))
+unplaced.add_design("design_0", design_text, {"placed": False})
+raw = build_fold_spec(unplaced, 0, {})
+check("an unplaced linked design is still one chain with its lobes in it once",
+      raw["complex"]["binderChains"] == ["A"]
+      and len({(line[21], line[22:27]) for line in raw["complex"]["pdb"].splitlines()
+               if line.startswith("ATOM")}) == 151)
+
+# A scaffold built around a motif, with a separate target chain beside it, keeps
+# that target: only the chain the motif came from is not joined again.
+layout, where, sent_text, design_text = golden["A1-30/10-10/A35-60/0 B1-20"]
+beside, _ = placer.place_on_target(design_text, sent_text, "A1-30/10-10/A35-60/0 B1-20")
+partner = Job(13, {"kind": "binder", "model": "mock", "mode": "motif",
+                   "target": {"pdb": sent_text, "hotspots": ["B5"], "name": "pair"},
+                   "binder": {"contigs": "A1-30/10-10/A35-60/0 B1-20", "lengthMin": 66,
+                              "lengthMax": 66}}, Path(tempfile.mkdtemp()))
+partner.add_design("design_0", beside, {"placed": True})
+beside_spec = build_fold_spec(partner, 0, {})
+beside_atoms = [line for line in beside_spec["complex"]["pdb"].splitlines()
+                if line.startswith("ATOM")]
+check("a target chain that was only held still travels with the design",
+      {line[21] for line in beside_atoms} >= {"B"}
+      and sum(1 for line in beside_atoms if line[21] == "B") == 20 * 5
+      and len({line[22:27] for line in beside_atoms if line[21] != "B"}) == 66,
+      f"{len(beside_atoms)} atoms")
+check("and the chain the lobes came from is not brought a second time",
+      len(beside_atoms) == len(atoms_of(beside)) + 20 * 5
+      and len(beside_spec["complex"]["binderChains"]) == 1,
+      f"{len(beside_atoms)} atoms: the design's {len(atoms_of(beside))} and 100 of the receptor")
 
 print("\nwhich build of the model code answered")
 # The failure this exists for: a cloud job was refused because a standalone

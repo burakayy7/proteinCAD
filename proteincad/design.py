@@ -64,6 +64,7 @@ from .colab_worker import (
     RFAA_STEPS_MOTIF, rfaa_input_problems, rfaa_mode_spec, rfaa_option_problems,
     RFD3_DEFAULT_MODE, RFD3_MODES_BY_ID, Rfd3Generator,
     marked_positions, position_table, protein_chains, rfd3_mode_spec, rfd3_plan,
+    designed_sources,
     BOLTZ_IDS, BOLTZ_MODEL, BOLTZ_RECYCLES, BOLTZ_SAMPLES, BOLTZ_STEPS,
     BOLTZ_STEP_SCALE, FOLDERS, boltz_chains, boltz_problems, folder_of,
     predict_describe_options, stack_pdb,
@@ -1901,6 +1902,12 @@ def build_fold_spec(job, index: int, run: dict | None = None) -> dict:
         generated, given = list(atom_lines(stored)), []
         marked = marked_positions(generated)
         counterpart = rfd3_plan(job.spec)["context"]
+    elif engine == "rfdiffusion":
+        # A chain the model built any of is the design's own, and what was handed
+        # over inside it -- two lobes either side of a linker, a motif a scaffold
+        # grew around -- is part of that chain. Those are residues to hold, not a
+        # target to set beside it. A binder is built from nothing and has none.
+        marked = marked_positions(generated)
 
     # A protocol whose input is the molecule being redesigned has no counterpart
     # to join, and joining the input anyway would hand the sequence designer a
@@ -1916,6 +1923,12 @@ def build_fold_spec(job, index: int, run: dict | None = None) -> dict:
         target_lines = [line for line in
                         atom_lines(job.spec.get("target", {}).get("pdb", ""))
                         if line[21] in counterpart and line.startswith("ATOM")]
+    if marked and counterpart is None:
+        # Its held residues are in the design already, so the chains they came
+        # from are not joined a second time: a lobe present twice in one complex
+        # is not the molecule that was designed.
+        inside = designed_sources((job.spec.get("binder") or {}).get("contigs"))
+        target_lines = [line for line in target_lines if line[21] not in inside]
     if given:
         # The design could not be placed, so it came back whole. Its own copy of
         # the target is the one that matches its coordinates; the crop sits
@@ -1933,7 +1946,10 @@ def build_fold_spec(job, index: int, run: dict | None = None) -> dict:
         marked = {renamed[chain]: numbers for chain, numbers in marked.items()}
         joined = renumber(target_lines + ["TER"] + generated)
         chains = designable(generated)
-    elif not subject and mode_spec_for(job.spec)["target"] == "required":
+    elif not subject and not marked and mode_spec_for(job.spec)["target"] == "required":
+        # A design that holds its own residues is not short of its target: it
+        # has all of it, in its own chain.
+        #
         # Read through the engine, not the mode id: `generate` is not in
         # RFdiffusion's table, so looking it up there falls back to binder --
         # which requires a target -- and an ESM3 design from nothing could not be
