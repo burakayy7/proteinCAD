@@ -85,11 +85,63 @@ refused, with the spelling that is not.
 
 ## The agent
 
-49 tools, the same set for the server agent and the browser one. Twelve campaigns
+50 tools, the same set for the server agent and the browser one. Twelve campaigns
 from October are written up in [`report/`](../report/README.md), and their
 finding still stands: of 68 structures they produced, **one** was a complete
 design. A later one, on 29 November, designed a calcium hinge whose second state
 was a rotation the agent had typed in; that is why `switch_evidence` exists.
+
+### Joining two lobes with a linker, 2 December
+
+| | state |
+|---|---|
+| `link_lobes`: two lobes in, one chain out with exactly the linker's room, the gap measured, the contig written, a motif job queued | in the tree, both agents. `dry_run` plans it and writes the lobes file for free. **Reaches the browser agent with `tools/push-adumbra.sh`** |
+| Worker: `place_on_target` reads which input residue each held residue is from the contig, returns every chain the model built any of whole, restores held residues as sent | in the tree; **needs an image rebuild**, since it is `colab_worker.py` |
+| Stage two: a design that holds its own lobes is taken on as one chain, lobes fixed, target not joined a second time | in the tree; **needs `cdk deploy`**, since it is `design.py` and so runs in the Lambda |
+
+**No linker has been diffused.** No job was submitted, on any card or on this Mac:
+there was no RFdiffusion to run. What was checked, and against what:
+
+- *The numbering.* RFdiffusion's own `ContigMap` and the numbering loop in
+  `model_runners.sample_init` (copied verbatim) were run from an upstream checkout
+  over 12 contigs at 40 seeds each. `designed_map` recovered which input residue
+  each held residue is for **480 of 480** layouts. Seven of those layouts are in
+  `tools/check_server.py` as tables, so the suite does not need the checkout.
+- *The bug.* The same layouts through the previous `place_on_target`: the three
+  tried came back **unplaced** (`the target would land 13.3 Å from where it was
+  sent`, `29.3 Å`, and `only 0 of the design's target residues could be matched`),
+  because it matched held residues by chain and number, which is right only for a
+  chain held all the way along. RFdiffusion renumbers a chain it builds from 1:
+  lobe two of `A1-74/8-16/A101-166` is A86–151 in the file. Where the numbers
+  happened to agree -- `A1-74/21-21`, a lobe held at the start of its chain -- the
+  design was placed and then returned as only what was built: **21 of 95 residues**,
+  which is the "only the diffused fragment" in the report. The same file now returns
+  all 95. Stage two had the same
+  fault the other way round: given a design that held its lobes, it joined the
+  target to it as well and produced two chains with each lobe in twice
+  (291 residues for a 151-residue design, checked against `design.py` at HEAD).
+- *The geometry.* On calmodulin (PDB 1CLL), N-lobe 5–64 and C-lobe 93–147 are
+  **43.0 Å** apart, alpha carbon to alpha carbon. The shortest linker that can
+  span that is 11 residues, the default is 14, and the crystal's own is 28. A
+  length below 11 is refused with the arithmetic. The default is the shortest that
+  spans at most 80% of its reach: a number from the geometry, **not** a measured
+  optimum, and nothing here says an 11- or 14-residue linker closes.
+
+What this does not establish: that RFdiffusion, given `A1-60/14-14/A75-129`,
+produces a linker that closes, folds, or leaves the lobes where they were placed;
+that the restored lobes survive a real run byte for byte (they do in the tests,
+which write the file the way upstream's `writepdb` does); or anything about the
+sequence designed over the result.
+
+Left alone, and why: RFdiffusionAA places on its ligand (`place_on_ligand`) and
+does not go through any of this. A ligand or ion in a lobe is not carried, because
+RFdiffusion holds protein only; `not_carried` lists it. A held residue whose
+sequence was masked (`inpaint_seq`) is not marked as held in the file, so it cannot
+be told from a built one and the job is declined, with that reason, not placed by
+guesswork. A lobe is one chain with no gaps in its numbering, and the tool does not
+cut a lobe: `attach` must be the end, and says what would have to go if it is not.
+A chain that was held all the way along, beside the design, is not returned — it
+is in the scene already — and that is unchanged.
 
 ### The intra-chain ion-gated hinge, 30 November
 

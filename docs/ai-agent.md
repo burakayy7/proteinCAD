@@ -420,6 +420,34 @@ another. It keeps every atom and sequence as it finds them and returns the
 chain ids each part ended up with, plus the clash count — a merge that
 interpenetrates is not an assembly.
 
+**Linking** — `link_lobes`. Two lobes designed apart and placed where they
+belong are two chains, and RFdiffusion builds an output chain from one input
+chain, so it cannot diffuse a linker between them (a contig that draws one chain
+from two dies on the GPU with `Multiple chain IDs in chain`). `link_lobes` takes
+the two lobes in the order the chain runs, writes them as one chain with exactly
+the linker's room between them, measures the alpha-carbon gap between the
+attachment points, refuses a linker too short to span it (n residues reach at
+most (n + 1) × 3.8 Å), writes the contig, and queues a motif job. Because the
+room is the linker, the design comes back under the numbers it went out under:
+lobe one A1-74, linker A75-86, lobe two A87-152. `attach` is checked, not chosen
+— a linker joins the end of a chain and this does not cut a lobe, so an interior
+point is refused with the residues that would have to go. `dry_run` does
+everything but the job. Nothing about a linker the model returns says it folds or
+holds the lobes in the orientation they were placed in; that is stage two's
+question, and `fold_design` on the job holds the lobes and designs the linker.
+
+What makes the lobes come back is a fix in the worker, not in the tool.
+`place_on_target` used to match the residues a design held to the file it was
+sent by chain and number, which is right only for a chain that is held all the
+way along. RFdiffusion renumbers a chain it builds from 1, so a held residue in
+one is under a different number (lobe two of `A1-74/12-12/A101-166` is A87), and
+a job that held part of its own chain came back unplaced, or placed with only
+the built fragment returned. It now reads which input residue each held residue
+is from the contig, as RFdiffusion's own `ContigMap` lays it out, returns every
+chain the model built any of whole, and restores each held residue as the atoms
+it was sent with. When the contig cannot be read back — a masked sequence
+(`inpaint_seq`) looks built — it declines and says why, rather than guess.
+
 `find_placement` is `place` with the sweep already in it, and it exists because
 `place`'s own description ended with an instruction nobody was going to follow
 properly: *sweep the radius and keep the smallest that clears*. That is a loop
