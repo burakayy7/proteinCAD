@@ -32,7 +32,10 @@ import { descriptors, riseGrid } from '../web/src/core/landscape-descriptors.js'
 import { guessSplit, rotationalCase, RING_FOLD } from '../web/src/core/landscape.js';
 import { SasaCalculator } from '../web/src/core/sasa.js';
 import { ACTIONS } from '../web/src/agent/core.js';
-import { displacementOf, elasticNetwork, lowestModes, pivotOf } from '../web/src/core/modes.js';
+import {
+  counterRotation, displacementOf, elasticEnergy, elasticNetwork, lowestModes, motionCost,
+  motionOfNodes, overlapWith, pivotOf, relativeMotion, rigidBasis, rigidFit, withoutRigid,
+} from '../web/src/core/modes.js';
 import {
   ContactModel, EnsembleModel, chooseDomain, foldingUnits, unitLabel,
   packStructure, unpackStructure, modelById, OPENING_MODELS,
@@ -1113,6 +1116,312 @@ section('which way a mode turns');
   check('and with no hinge anywhere there is still no slide or turn, and it says why',
     none.axis === null && none.turn_cost === null && none.slide_over_turn === null
       && /none of the modes found a hinge/.test(none.note), none.note.slice(-120));
+}
+
+// A hinge inside one chain. `moving` could name a stretch of one chain, but it asked a
+// one-sided question -- this lobe turns, the rest holds still -- and reported its
+// cost and its overlap with the modes as if they were the same motion. They are
+// not: the overlap divides by the whole field, and a lobe turned about a point
+// also moves its own centre, which costs nothing and which no mode can hold. So a
+// cheap turn (slide_over_turn 5.2) read as 0.04 of the soft modes. `hinge` names
+// the two lobes and the pivot, counter-rotates them, and takes that drift out.
+section('a hinge inside one chain');
+{
+  // The maths first, on motions whose answer is known.
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const cloud = 60;
+  const net = { count: cloud, x: new Float64Array(cloud), y: new Float64Array(cloud), z: new Float64Array(cloud) };
+  const left = [];
+  const right = [];
+  for (let i = 0; i < cloud; i++) {
+    const side = i < cloud / 2 ? -1 : 1;
+    net.x[i] = rnd() * 16 - 8 + side * 20; net.y[i] = rnd() * 16 - 8; net.z[i] = rnd() * 16 - 8;
+    (side < 0 ? left : right).push(i);
+  }
+  const unit = (v) => { const n = Math.hypot(...v); return v.map((c) => c / n); };
+  const dir = unit([0.3, -0.5, 0.8]);
+  const P = [3, 4, -2];
+  const theta = 0.02;
+  const slide = 0.05;
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  // The moving group gets `frac` of a screw about (dir, P), the other -(1 - frac) of
+  // it, and everything drifts by `drift`: one relative motion, many ways to write it.
+  const screwField = (frac, drift) => {
+    const v = new Float64Array(cloud * 3);
+    for (let i = 0; i < cloud; i++) {
+      const f = right.includes(i) ? frac : -(1 - frac);
+      const turn = cross(dir.map((c) => c * theta * f), [net.x[i] - P[0], net.y[i] - P[1], net.z[i] - P[2]]);
+      for (let a = 0; a < 3; a++) v[i * 3 + a] = turn[a] + dir[a] * slide * f + drift[a];
+    }
+    return v;
+  };
+  const about = [10, 0, 5];
+  const q = about.map((c, a) => c - P[a]);
+  const along = q[0] * dir[0] + q[1] * dir[1] + q[2] * dir[2];
+  const wantOffset = Math.hypot(...q.map((c, a) => c - along * dir[a]));
+  for (const [frac, drift, label] of [[1, [0, 0, 0], 'one lobe turns'], [0.5, [0, 0, 0], 'two lobes counter-rotate'],
+    [0.2, [1, 1, 1], 'unequal, and the whole thing drifting']]) {
+    const v = screwField(frac, drift);
+    const rel = relativeMotion(rigidFit(net, left, v), rigidFit(net, right, v), about);
+    const sign = Math.sign(rel.direction[0] * dir[0] + rel.direction[1] * dir[1] + rel.direction[2] * dir[2]);
+    check(`the screw axis of a relative motion is recovered, ${label}`,
+      Math.hypot(...rel.direction.map((c, a) => c - sign * dir[a])) < 1e-5
+        && Math.abs(rel.turn - theta) < 1e-6 && Math.abs(rel.pitch - slide / theta) < 1e-4
+        && Math.abs(rel.offset - wantOffset) < 1e-3,
+      `dir err ${Math.hypot(...rel.direction.map((c, a) => c - sign * dir[a])).toExponential(1)} `
+        + `turn ${rel.turn.toFixed(5)} pitch ${rel.pitch.toFixed(4)} offset ${rel.offset.toFixed(4)} vs ${wantOffset.toFixed(4)}`);
+  }
+  const slid = new Float64Array(cloud * 3);
+  for (let i = 0; i < cloud; i++) slid[i * 3] = 0.1;
+  const together = relativeMotion(rigidFit(net, left, slid), rigidFit(net, right, slid), about);
+  check('two lobes sliding together have no relative turn, so no axis is made up',
+    together.direction === null && together.pitch === null && together.offset === null);
+
+  const rigid = rigidFit(net, right, screwField(1, [0.3, -0.2, 0.1]));
+  check('a lobe that moves as a rigid body deforms nothing, however far it goes',
+    rigid.deforms < 1e-9, String(rigid.deforms));
+  const breathing = new Float64Array(cloud * 3);
+  const centre = rigidFit(net, right, breathing).centroid;
+  for (const i of right) {
+    breathing[i * 3] = net.x[i] - centre[0]; breathing[i * 3 + 1] = net.y[i] - centre[1];
+    breathing[i * 3 + 2] = net.z[i] - centre[2];
+  }
+  check('and one that breathes is all deformation: nothing about it is rigid',
+    rigidFit(net, right, breathing).deforms > 0.99, String(rigidFit(net, right, breathing).deforms));
+  check('a lobe that does not move at all has no share to report, rather than 0 or NaN',
+    rigidFit(net, left, screwField(1, [0, 0, 0])).deforms === null);
+  const line = { count: 10, x: new Float64Array(10), y: new Float64Array(10), z: Float64Array.from({ length: 10 }, (_, i) => i * 3.8) };
+  const straight = rigidFit(line, [...Array(10).keys()], new Float64Array(30).fill(0.01));
+  check('nodes on one line do not break the fit, and have no turn about the line',
+    straight.rotation.every(Number.isFinite) && Math.hypot(...straight.rotation) < 1e-12 && straight.deforms < 1e-12);
+
+  // The two lobes of the dumbbell, through the primitives.
+  const bell = [];
+  for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) bell.push([i * 4 - 6, j * 4 - 6, -30 + k * 4]);
+  for (let n = 0; n < 7; n++) for (const [a, b] of [[-2, -2], [2, -2], [2, 2], [-2, 2]]) bell.push([a, b, -14 + n * 4]);
+  for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) bell.push([i * 4 - 6, j * 4 - 6, 14 + k * 4]);
+  const bellText = `${bell.map((p, n) => `ATOM  ${String(n + 1).padStart(5)}  CA  ALA A${String(n + 1).padStart(4)}    `
+    + `${p[0].toFixed(3).padStart(8)}${p[1].toFixed(3).padStart(8)}${p[2].toFixed(3).padStart(8)}`
+    + '  1.00  0.00           C  ').join('\n')}\nEND\n`;
+  const bellNet = elasticNetwork(parseStructure(bellText, 'dumbbell.pdb'), { cutoff: 9 });
+  const lowerNodes = [];
+  const upperNodes = [];
+  for (let i = 0; i < bellNet.count; i++) { if (bellNet.z[i] < -16) lowerNodes.push(i); else if (bellNet.z[i] > 12) upperNodes.push(i); }
+  const swing = { direction: [1, 0, 0], point: [0, 0, -2] };
+  const basis = rigidBasis(bellNet);
+  const dot = (a, b) => a.reduce((t, v, k) => t + v * b[k], 0);
+
+  const oneSided = counterRotation(bellNet, lowerNodes, upperNodes, swing, 1);
+  const turned = motionOfNodes(bellNet, upperNodes, swing, 'turn').field;
+  check('share 1 is the one-sided turn the old question asked: the moving lobe only',
+    oneSided.every((v, k) => Math.abs(v - turned[k]) < 1e-12));
+  const evenly = counterRotation(bellNet, lowerNodes, upperNodes, swing, 0.5);
+  const lowerTurn = motionOfNodes(bellNet, lowerNodes, swing, 'turn').field;
+  check('and the default has the moving lobe turn +1/2 and the fixed lobe -1/2, nothing else moved',
+    evenly.every((v, k) => Math.abs(v - (0.5 * turned[k] - 0.5 * lowerTurn[k])) < 1e-12)
+      && evenly.every((v, k) => (upperNodes.includes(Math.floor(k / 3)) || lowerNodes.includes(Math.floor(k / 3))) || v === 0));
+
+  const oneStripped = withoutRigid(bellNet, oneSided, basis);
+  const evenStripped = withoutRigid(bellNet, evenly, basis);
+  check('what is left once the rigid motions are taken out is orthogonal to all of them',
+    basis.every((b) => Math.abs(dot(oneStripped.field, b)) < 1e-10 && Math.abs(dot(evenStripped.field, b)) < 1e-10));
+  check('most of a one-sided turn is drift: the structure turning, which costs nothing',
+    oneStripped.rigidShare > 0.8, oneStripped.rigidShare.toFixed(3));
+  check('counter-rotating takes some of that out, but not all of it, so the default is not enough alone',
+    evenStripped.rigidShare < oneStripped.rigidShare && evenStripped.rigidShare > 0.5,
+    `${evenStripped.rigidShare.toFixed(3)} vs ${oneStripped.rigidShare.toFixed(3)}`);
+  const pureRotation = new Float64Array(bellNet.count * 3);
+  for (let i = 0; i < bellNet.count; i++) {
+    const t = cross([0, 0, 1], [bellNet.x[i], bellNet.y[i], bellNet.z[i]]);
+    pureRotation.set(t, i * 3);
+  }
+  check('a rigid motion of the whole thing is all drift, and nothing is left of it',
+    withoutRigid(bellNet, pureRotation, basis).rigidShare > 0.999999);
+  const quiet = lowestModes(bellNet, 3);
+  const raw = overlapWith(quiet.modes, oneSided).cumulative;
+  const stripped = overlapWith(quiet.modes, oneStripped.field).cumulative;
+  check('against the modes, the same turn reads low raw and high once the drift is out',
+    raw < 0.5 && stripped > 0.8, `raw ${raw} -> ${stripped}`);
+  // Why a turn can read cheap and low-overlap at once: the energy of drift is zero, so
+  // taking it out leaves the energy as it was and shrinks only the size it is
+  // divided by. The cost per unit of motion rises by exactly 1 / (1 - drift).
+  check('the drift costs nothing: taking it out leaves the elastic energy as it was',
+    Math.abs(elasticEnergy(bellNet, oneSided) - elasticEnergy(bellNet, oneStripped.field)) < 1e-9,
+    `${elasticEnergy(bellNet, oneSided)} vs ${elasticEnergy(bellNet, oneStripped.field)}`);
+  check('so the cost per unit of motion of a one-sided turn is the true one shrunk by the drift',
+    Math.abs(motionCost(bellNet, oneSided) * (1 / (1 - oneStripped.rigidShare))
+      - motionCost(bellNet, oneStripped.field)) < 1e-9,
+    `${motionCost(bellNet, oneSided).toFixed(5)} raw, ${motionCost(bellNet, oneStripped.field).toFixed(5)} stripped`);
+}
+
+{
+  // The action. The dumbbell is one chain: a lobe (resi 1-64), a neck (65-92), a lobe (93-156).
+  const pts = [];
+  for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) pts.push([i * 4 - 6, j * 4 - 6, -30 + k * 4]);
+  for (let n = 0; n < 7; n++) for (const [a, b] of [[-2, -2], [2, -2], [2, 2], [-2, 2]]) pts.push([a, b, -14 + n * 4]);
+  for (let k = 0; k < 4; k++) for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) pts.push([i * 4 - 6, j * 4 - 6, 14 + k * 4]);
+  const text = `${pts.map((p, n) => `ATOM  ${String(n + 1).padStart(5)}  CA  ALA A${String(n + 1).padStart(4)}    `
+    + `${p[0].toFixed(3).padStart(8)}${p[1].toFixed(3).padStart(8)}${p[2].toFixed(3).padStart(8)}`
+    + '  1.00  0.00           C  ').join('\n')}\nEND\n`;
+  const hinge = { fixed: 'resi 1-64', moving: 'resi 93-156', pivot: 'resi 65-92' };
+  const ask = (more, h = hinge) => ACTIONS.modes({ structure: { text, name: 'dumbbell.pdb' }, modes: 3,
+    cutoff: 9, ...(h === null ? {} : { hinge: h }), ...more });
+  const refused = (h, more = {}) => { try { ask(more, h); return ''; } catch (error) { return error.message; } };
+
+  const r = ask({});
+  const h = r.hinge;
+  check('without `hinge` there is no hinge block, and the reply is as it was',
+    ask({}, null).hinge === undefined && ask({}, null).joint === null);
+  check('the three selections are read on the chain as it is, and said back',
+    h.fixed.selection === 'resi 1-64' && h.fixed.nodes === 64 && h.moving.nodes === 64
+      && h.pivot.nodes === 28 && h.fixed.read_as === 'selection',
+    JSON.stringify([h.fixed, h.moving, h.pivot.nodes]));
+  check('the pivot is the centroid of its residues, and the lobes are where they should be',
+    h.pivot.point.every((v, a) => Math.abs(v - [0, 0, -2][a]) < 0.01)
+      && h.geometry.lobe_centroids_apart === 44 && h.geometry.pivot_to_fixed === 22,
+    JSON.stringify([h.pivot.point, h.geometry]));
+  check('the network is the whole chain, not two halves of it',
+    r.nodes === 156 && r.chains.join() === 'A');
+
+  check('the requested motion is the two lobes counter-rotating by default, and says so',
+    h.requested_motion.moving === 0.5 && h.requested_motion.fixed === -0.5
+      && /counter-rotating equally/.test(h.requested_motion.read_as), JSON.stringify(h.requested_motion));
+  check('every mode reports how much each lobe moves and how much it deforms',
+    h.modes.length === 3 && h.modes.every((m) => m.fixed.moves > 0 && m.moving.moves > 0
+      && m.fixed.deforms >= 0 && m.fixed.deforms <= 1 && m.moving.deforms >= 0 && m.moving.deforms <= 1),
+    JSON.stringify(h.modes.map((m) => [m.fixed, m.moving])));
+  check('and what `moves` says is the number per_part gives for the same selection',
+    ask({ parts: ['resi 1-64'] }).modes.every((m, k) => Math.abs(m.per_part['resi 1-64'] - h.modes[k].fixed.moves) < 1e-9));
+  check('the lowest mode turns the lobes rigidly about the neck: nothing deforms, nothing is off the pivot',
+    h.modes[0].fixed.deforms < 0.01 && h.modes[0].moving.deforms < 0.01
+      && h.modes[0].turn.pivot_offset < 0.5 && Math.abs(h.modes[0].turn.pitch) < 0.01,
+    JSON.stringify(h.modes[0]));
+  check('each mode gives the axis it turns about, as a point and a direction that can be handed back',
+    h.modes.filter((m) => m.turn).every((m) => m.turn.direction.length === 3 && m.turn.point.length === 3
+      && ['twist', 'bend', 'oblique turn'].includes(m.turn.kind)),
+    JSON.stringify(h.modes.map((m) => m.turn && [m.turn.direction, m.turn.kind])));
+  check('twist and bend are told apart by the line between the lobes: mode 1 twists, mode 2 bends',
+    h.modes[0].turn.kind === 'twist' && h.modes[1].turn.kind === 'bend',
+    h.modes.map((m) => m.turn && m.turn.kind).join(', '));
+  check('a mode in which the lobes only move together has no axis, and says null rather than one',
+    h.modes[2].turn === null, JSON.stringify(h.modes[2].turn));
+
+  check('with no axis given it is fitted from the modes, and says what that makes the overlap',
+    /^fitted, not given: mode 1's own axis/.test(h.axis.source) && /most the modes could say/.test(h.axis.source),
+    h.axis.source.slice(0, 120));
+  const bend = ask({}, { ...hinge, axis: h.modes[1].turn.direction }).hinge;
+  check('an axis passed in is used as given, and the bend about it is found',
+    bend.axis.source.startsWith('given') && bend.requested.best_mode === 2
+      && bend.requested.best_mode_overlap > 0.95 && bend.axis.kind === 'bend',
+    JSON.stringify(bend.requested));
+  const handedBack = ask({}, { ...hinge, axis: { direction: h.modes[1].turn.direction, point: [50, 50, 50] } }).hinge;
+  check('a mode\'s own axis object can be handed back, and its point is said not to be used',
+    /was not used/.test(handedBack.axis.source)
+      && handedBack.axis.point.every((v, a) => Math.abs(v - h.pivot.point[a]) < 1e-9),
+    handedBack.axis.source);
+  const across = ask({}, { ...hinge, axis: [1, 0, 0] }).hinge;
+  check('an axis through the pivot that no mode turns about scores low, against what axes typically do',
+    across.requested.best_mode_overlap < h.requested.best_mode_overlap
+      && across.requested.typical_axis.tried === 64, JSON.stringify(across.requested));
+  check('and the same question twice gives the same answer',
+    JSON.stringify(ask({}).hinge) === JSON.stringify(ask({}).hinge));
+
+  // The disagreement this exists to fix, with the mechanism and not just the symptom.
+  const one = ask({}, { ...hinge, share: 1 }).hinge;
+  const old = ask({ moving: 'resi 93-156', axis: { direction: one.axis.direction, point: one.pivot.point } }).joint;
+  check('the old one-sided turn is the same field as share 1',
+    old.turn_cost > 0 && old.moving === 'resi 93-156', `turn_overlap ${old.turn_overlap}`);
+  check('and the joint note says why those overlaps read low beside the costs, and where to ask it properly',
+    /divide by the whole one-sided field/.test(old.note) && /`hinge`/.test(old.note),
+    old.note.slice(old.note.indexOf('They divide'), old.note.indexOf('They divide') + 80));
+  check('and its overlap is the rigid-free overlap shrunk by the drift: raw = stripped x sqrt(1 - rigid_share)',
+    Math.abs(old.turn_overlap - one.requested.overlap * Math.sqrt(1 - one.requested.rigid_share)) < 0.002,
+    `${old.turn_overlap} vs ${(one.requested.overlap * Math.sqrt(1 - one.requested.rigid_share)).toFixed(4)}`);
+  check('so a turn the modes hold at 0.97 was reading 0.70, and the new block says 0.97',
+    old.turn_overlap < 0.75 && one.requested.overlap > 0.95,
+    `${old.turn_overlap} -> ${one.requested.overlap}`);
+  check('counter-rotating does less drift than one-sided, and the overlap barely depends on how the turn is shared',
+    h.requested.rigid_share < one.requested.rigid_share
+      && Math.abs(h.requested.overlap - one.requested.overlap) < 0.05,
+    `${h.requested.rigid_share} vs ${one.requested.rigid_share}; ${h.requested.overlap} vs ${one.requested.overlap}`);
+
+  // Unconverged modes are said to be, rather than read as if they were not.
+  const rough = ask({ iterations: 8 });
+  check('modes that have not converged make the block say NOT READ YET, and how to fix it',
+    rough.hinge.converged === false && /^NOT READ YET/.test(rough.hinge.reads_as)
+      && /iterations. 140/.test(rough.hinge.reads_as) && rough.hinge.modes.every((m) => m.converged === false),
+    rough.hinge.reads_as.slice(0, 100));
+  check('and converged ones do not say it', h.converged === true && !/NOT READ YET/.test(h.reads_as));
+
+  // Refusals, in words.
+  check('a hinge that is not an object is refused', /`hinge` is an object/.test(refused('resi 1-64')));
+  for (const key of ['fixed', 'moving', 'pivot']) {
+    const partial = { ...hinge };
+    delete partial[key];
+    check(`a hinge with no ${key} is refused, saying what a hinge is`,
+      new RegExp(`\`hinge.${key}\` is missing`).test(refused(partial)) && /three selections/.test(refused(partial)));
+  }
+  check('a misspelt key is refused rather than ignored, naming what it takes',
+    /no `fixed_lobe`/.test(refused({ ...hinge, fixed_lobe: 'resi 1-9' })) && /takes `fixed`/.test(refused({ ...hinge, fixed_lobe: 'x' })));
+  check('lobes that overlap are refused with how many residues are shared and where the joint goes',
+    /share 4 residues/.test(refused({ ...hinge, moving: 'resi 61-100' })) && /`pivot`/.test(refused({ ...hinge, moving: 'resi 61-100' })),
+    refused({ ...hinge, moving: 'resi 61-100' }).slice(0, 110));
+  check('a lobe of a few residues is refused: its own motion cannot be told from a point\'s',
+    /at least 4/.test(refused({ ...hinge, fixed: 'resi 1-3' })), refused({ ...hinge, fixed: 'resi 1-3' }).slice(0, 100));
+  check('a selection with nothing in the network is refused, naming it',
+    /hinge\.pivot/.test(refused({ ...hinge, pivot: 'resi 400-410' })), refused({ ...hinge, pivot: 'resi 400-410' }).slice(0, 100));
+  for (const bad of [-0.1, 1.5, 'half']) {
+    check(`a share of ${JSON.stringify(bad)} is refused`, /from 0 to 1/.test(refused({ ...hinge, share: bad })));
+  }
+  for (const bad of [[0, 0, 0], [1, 2], 'z', {}]) {
+    check(`an axis of ${JSON.stringify(bad)} is refused`, /`hinge.axis` is a direction/.test(refused({ ...hinge, axis: bad })));
+  }
+  check('the hinge can sit inside one lobe\'s own residues, as the interface of a domain pair does',
+    ask({}, { fixed: 'resi 1-64', moving: 'resi 93-156', pivot: 'resi 60-70' }).hinge.pivot.nodes === 11);
+
+  // A real two-lobe protein, and two splits that are not hinges. Calmodulin's lobes
+  // (1-75, 82-146) are joined by a central helix and are the textbook case; the
+  // other two are the same tool asked about a compact domain and about an
+  // arbitrary split inside one lobe, where there is no hinge to find.
+  const cam = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  const camAsk = (h2, more = {}) => ACTIONS.modes({ structure: { text: cam, name: 'calmodulin-1cll.pdb' },
+    modes: 6, iterations: 140, hinge: h2, ...more }).hinge;
+  const lobesOfCam = { fixed: 'resi 1-75', moving: 'resi 82-146', pivot: 'resi 76-81' };
+  const real = camAsk(lobesOfCam);
+  check('calmodulin\'s three lowest modes are lobe rotations: rigid lobes, about the central helix',
+    real.converged && real.modes.slice(0, 3).every((m) => m.fixed.deforms < 0.01 && m.moving.deforms < 0.01
+      && m.turn.pivot_offset < 3 && Math.abs(m.turn.pitch) < 1),
+    JSON.stringify(real.modes.slice(0, 3).map((m) => [m.fixed.deforms, m.moving.deforms, m.turn.pivot_offset])));
+  check('one of them is a twist and two are bends, by their angle to the line between the lobes',
+    real.modes.slice(0, 3).map((m) => m.turn.kind).sort().join() === 'bend,bend,twist',
+    real.modes.slice(0, 3).map((m) => m.turn.kind).join());
+  check('the fitted axis is a bend, held by one mode at 0.99, and that singles the axis out',
+    real.axis.kind === 'bend' && real.requested.best_mode_overlap > 0.95
+      && real.requested.best_mode_overlap - real.requested.typical_axis.best_mode_overlap > 0.1
+      && /singles this axis out/.test(real.reads_as), real.reads_as.slice(0, 120));
+  check('the total over six modes is near 1 for an axis that is made up, which is why it is not the number to read',
+    camAsk(lobesOfCam).requested.typical_axis.overlap > 0.95
+      && camAsk({ ...lobesOfCam, axis: [1, 0, 0] }).requested.overlap > 0.95,
+    String(camAsk({ ...lobesOfCam, axis: [1, 0, 0] }).requested.overlap));
+  const madeUp = camAsk({ ...lobesOfCam, axis: [1, 0, 0] });
+  check('and a made-up axis is not singled out by its best mode, and the sentence says so',
+    madeUp.requested.best_mode_overlap < real.requested.typical_axis.best_mode_overlap
+      && /does not single this axis out/.test(madeUp.reads_as), madeUp.reads_as.slice(0, 160));
+  const inside = camAsk({ fixed: 'resi 5-35', moving: 'resi 41-70', pivot: 'resi 36-40' });
+  check('an arbitrary split inside one lobe is no hinge: no single mode is the turn, and its axes miss the pivot',
+    inside.requested.best_mode_overlap < 0.5 && /^no single mode is this turn/.test(inside.reads_as)
+      && inside.modes.filter((m) => m.turn).every((m) => m.turn.pivot_offset > 5 || m.overlap < 0.5),
+    `${inside.requested.best_mode_overlap}: ${inside.reads_as.slice(0, 60)}`);
+  const ubq = readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8');
+  const compact = ACTIONS.modes({ structure: { text: ubq, name: '1ubq.pdb' }, modes: 6, iterations: 140,
+    hinge: { fixed: 'resi 1-33', moving: 'resi 38-72', pivot: 'resi 34-37' } }).hinge;
+  check('and neither is one compact domain cut in two',
+    compact.requested.best_mode_overlap < 0.5 && /^no single mode is this turn/.test(compact.reads_as),
+    String(compact.requested.best_mode_overlap));
+  const fewer = camAsk(lobesOfCam, { iterations: 0, modes: 6 });
+  check('at the default step count calmodulin does not converge, and the block refuses to read it',
+    fewer.converged === false && /^NOT READ YET/.test(fewer.reads_as), fewer.reads_as.slice(0, 80));
 }
 
 // Are two parts of one structure separate lobes? `lobes` is that test, and it was

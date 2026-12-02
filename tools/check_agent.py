@@ -2529,6 +2529,46 @@ def _check_measuring_a_ring(agent_tools, context):
           "parts" in next(s for s in agent_tools.schemas()
                           if s["name"] == "normal_modes")["parameters"]["properties"])
 
+    # A hinge inside one chain: two lobes and a pivot, named on the chain as it is.
+    # The Python tool, the node core and the browser tool must say the same words.
+    _hinge_schema = next(s for s in agent_tools.schemas()
+                         if s["name"] == "normal_modes")["parameters"]["properties"]["hinge"]
+    check("the tool's schema offers `hinge`, with fixed, moving and pivot required",
+          _hinge_schema["required"] == ["fixed", "moving", "pivot"]
+          and {"fixed", "moving", "pivot", "axis", "share"} <= set(_hinge_schema["properties"]),
+          str(_hinge_schema["required"]))
+    context.campaign.write_file(
+        "calmodulin.pdb", (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text())
+    _swing = {"fixed": "resi 1-75", "moving": "resi 82-146", "pivot": "resi 76-81"}
+    _hinged = agent_tools.run_tool(context, "normal_modes", {
+        "file": "calmodulin.pdb", "modes": 6, "iterations": 140, "hinge": _swing})
+    _h = _hinged["hinge"]
+    check("a hinge named as three selections comes back with each mode's lobes and axis",
+          _hinged["nodes"] == 144 and _hinged["chains"] == ["A"] and _h["converged"]
+          and len(_h["modes"]) == 6 and _h["fixed"]["nodes"] == 72 and _h["moving"]["nodes"] == 65
+          and all(m["turn"] is None or len(m["turn"]["direction"]) == 3 for m in _h["modes"]),
+          f"{_hinged['nodes']} nodes, {len(_h['modes'])} modes")
+    check("counter-rotating by default, with the drift taken out before the overlap",
+          _h["requested_motion"]["moving"] == 0.5 and _h["requested_motion"]["fixed"] == -0.5
+          and 0 < _h["requested"]["rigid_share"] < 1,
+          str(_h["requested"]["rigid_share"]))
+    check("and the best mode holds the turn, which singles the axis out against the typical one",
+          _h["requested"]["best_mode_overlap"] > 0.95
+          and _h["requested"]["best_mode_overlap"]
+          - _h["requested"]["typical_axis"]["best_mode_overlap"] > 0.1,
+          str(_h["requested"]))
+    check("the same call without `hinge` has no hinge block",
+          "hinge" not in agent_tools.run_tool(context, "normal_modes", {
+              "file": "calmodulin.pdb", "modes": 2}))
+    _overlapping = ""
+    try:
+        agent_tools.run_tool(context, "normal_modes", {
+            "file": "calmodulin.pdb", "hinge": {**_swing, "moving": "resi 70-146"}})
+    except agent_tools.ToolError as error:
+        _overlapping = str(error)
+    check("overlapping lobes are refused through the Python tool, with how many residues",
+          bool(re.search(r"share \d+ residues", _overlapping)), _overlapping[:90])
+
     joined = agent_tools.run_tool(context, "merge_structures", {
         "parts": [{"file": "ring4.pdb"},
                   {"file": "rod.pdb", "shift": [0, 0, 60]}],

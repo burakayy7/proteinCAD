@@ -48,7 +48,10 @@ potential ran, reported a plausible value and moved nothing. Compose it with
 `hinges`) and `hinge_axis` (the rotation that best fits the mode about that
 point, with `explained` saying how well): the first is the origin and the
 direction of the second is the axis. The axis is fitted, not measured, and a mode
-that is not a rotation there gives an `explained` near zero.
+that is not a rotation there gives an `explained` near zero. When the two lobes
+can be named, ask with `hinge: {fixed, moving, pivot}` and take a mode's `turn`
+instead: its `point` and `direction` are measured from those lobes' own motion in
+that mode, and its `pivot_offset` says how far it passes from the pivot you meant.
 
 **It measures orbit, not spin.** A domain rotating about its own centre moves
 neither coordinate. A hinge swings, so this is the right coordinate for one.

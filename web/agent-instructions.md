@@ -767,6 +767,66 @@ gives for a chain. `1.0` is average; a lobe at 0.3 against 1.7 is a mode in
 which one lobe moves and the other holds still. The reply's `parts` says what
 each selection was read as.
 
+**A hinge inside one chain.** `parts` says how far each lobe moves. To ask whether
+two lobes HINGE about a place you name, give `hinge`: three selections on the
+chain as it is. Do not cut the chain or relabel it -- the springs across the cut
+are the hinge, so a chain cut in two is a different question.
+
+    hinge: {fixed: "resi 1-75", moving: "resi 82-146", pivot: "resi 76-81"}
+
+The question put to the modes is the two lobes turning against each other about
+the centroid of the pivot, counter-rotating by default (`share` 0.5; `share` 1
+turns the moving lobe and holds the fixed one still). Residues in neither lobe
+are not moved. The reply's `hinge.modes` has, for every mode:
+
+    fixed, moving   `moves` (the number per_chain gives) and `deforms`: the share
+                    of that lobe's own motion that is NOT a rigid motion of the
+                    lobe. 0 is a rigid body, and it means little where `moves`
+                    is small
+    overlap         how much of the requested turn this mode holds
+    turn            the axis the lobes turn about in THIS mode, measured from
+                    their own motion: `direction`, `point`, `pivot_offset` (A
+                    from the pivot you named), `pitch` (A slid along it per
+                    radian turned; 0 is a pure hinge) and `kind`: a twist of the
+                    chain on itself, a bend across it, or between
+
+**`turn` is the soft mode's axis.** For a `group_rotation` potential take `point`
+as the origin and `direction` as the axis, both from the same mode. When you know
+the two lobes, prefer it to `hinge_axis`: it is the exact relative rotation of
+the lobes you named in that mode, where `hinge_axis` is a fit that has to guess
+where the two sides are.
+
+Read `requested.best_mode_overlap` and `reads_as`, NOT `requested.overlap`. Two
+rigid lobes turn against each other about almost any axis through the pivot at
+little cost, so the first few modes together hold most of a turn about ANY axis:
+a made-up one scored 0.99 on calmodulin. `requested.typical_axis` is what other
+axes through the same pivot score, and an axis is singled out only when its best
+mode beats that by a margin -- `reads_as` says which. Calmodulin's three lowest
+modes are one twist and two bends, each holding its own axis at 0.99, and none of
+that shows in the total. A hinge has to be a mode, and the softest one that
+carries the turn is the one to read.
+
+With no `axis` it is fitted from the modes (the axis of the mode in which the
+lobes turn most like rigid bodies), and then the overlap is the most the modes
+could say about their own hinge. To test a design against the hinge it was meant
+to have, pass `axis` -- `[x, y, z]`, or any mode's `turn`. That is the question
+the modes did not write the answer to.
+
+The overlaps are taken with the rigid-body part of the requested motion taken out
+(`rigid_share` says how much that was). A lobe turned about a point also moves
+its own centre; that costs nothing and no mode can hold it, so left in it makes a
+cheap, clean turn read as 0.3 of the modes where it is 0.9. Counter-rotating
+removes some of that and not all, which is why the default alone was not the fix.
+The same turn asked with `moving` reads low because of it: `moving`'s
+`turn_overlap` is this overlap times the square root of `1 - rigid_share`, exactly.
+
+Two things to check before you believe it. `converged`: while any mode is
+unconverged the block says NOT READ YET and every number is provisional; pass
+`iterations` 140 (calmodulin at the default had its third-softest mode missing
+outright). And the controls that say it can say no: an arbitrary split inside one
+lobe, or one compact domain cut in two, comes back "no single mode is this turn".
+The thresholds behind `kind` and `reads_as` are rules of thumb, not calibrated.
+
 **After you have built an assembly.** Give `moving` -- the chains that are
 supposed to move -- and the reply gains a `joint` block that costs a rigid
 slide along the axis and a rigid turn about it. `slide_over_turn` is the
@@ -1137,7 +1197,10 @@ So make the second state a sampled conformation rather than a placed one:
     first is the `origin_x/y/z` and the second is the `axis_x/y/z`. Take them
     from the same mode, and look at its `explained` first -- the axis is fitted
     to that mode and a mode that is not a rotation there gives one that means
-    nothing. The origin is REQUIRED and there is no default, because
+    nothing. When you can name the two lobes, ask with `hinge` instead and take
+    `point` and `direction` from a mode's `turn`: it is measured from the lobes'
+    own motion, and its `pivot_offset` says how far it passes from the pivot you
+    meant. The origin is REQUIRED and there is no default, because
     the obvious one is wrong: the centroid of the two groups lies on the line
     between their centres, which makes the angle 180 degrees always and the
     gradient zero always -- the potential runs, reports a sensible number and

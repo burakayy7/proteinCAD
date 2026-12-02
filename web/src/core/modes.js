@@ -917,6 +917,157 @@ export function displacementOf(network, vector, groups) {
   });
 }
 
+/* ------------------------------------------------------------------ two lobes */
+
+/**
+ * How rigidly one group of nodes moved: the translation and the turn that best
+ * describe a displacement field over it, and how much of the field they leave.
+ *
+ * Least squares over the group, about its own centroid c: each node moves as
+ * `t + ω × (r - c)`. `deforms` is the share of the group's squared displacement
+ * that this does NOT account for -- 0 is a rigid body, 1 is none of its motion
+ * being rigid -- so a lobe that swings as a unit reads near 0 however far it
+ * swings, and one that breathes or shears reads high.
+ *
+ * It is a share of the group's own motion, so it says nothing when the group
+ * barely moves; read it beside `moves`.
+ */
+export function rigidFit(network, nodes, vector) {
+  const count = nodes.length;
+  if (!count) throw new ModesError('no nodes to fit a rigid motion to');
+  const centroid = [0, 0, 0];
+  const translation = [0, 0, 0];
+  for (const i of nodes) {
+    centroid[0] += network.x[i]; centroid[1] += network.y[i]; centroid[2] += network.z[i];
+    translation[0] += vector[i * 3]; translation[1] += vector[i * 3 + 1];
+    translation[2] += vector[i * 3 + 2];
+  }
+  for (let a = 0; a < 3; a++) { centroid[a] /= count; translation[a] /= count; }
+
+  // The turn: J ω = Σ d × u, with J the inertia of the nodes about the centroid.
+  const J = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  const L = [0, 0, 0];
+  let total = 0;
+  for (const i of nodes) {
+    const d = [network.x[i] - centroid[0], network.y[i] - centroid[1], network.z[i] - centroid[2]];
+    const u = [vector[i * 3], vector[i * 3 + 1], vector[i * 3 + 2]];
+    const d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    for (let a = 0; a < 3; a++) {
+      for (let b = 0; b < 3; b++) J[a][b] += (a === b ? d2 : 0) - d[a] * d[b];
+    }
+    L[0] += d[1] * u[2] - d[2] * u[1];
+    L[1] += d[2] * u[0] - d[0] * u[2];
+    L[2] += d[0] * u[1] - d[1] * u[0];
+    total += u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+  }
+  // Nodes on one line cannot say which way they turn about it, and J is
+  // singular there. A relative nudge on the diagonal gives the minimum-norm
+  // answer -- no turn about the line -- and moves a well-posed one by a part in
+  // a million.
+  const trace = J[0][0] + J[1][1] + J[2][2];
+  for (let a = 0; a < 3; a++) J[a][a] += 1e-6 * trace + 1e-12;
+  const rotation = solve3(J, L) || [0, 0, 0];
+
+  let residual = 0;
+  for (const i of nodes) {
+    const d = [network.x[i] - centroid[0], network.y[i] - centroid[1], network.z[i] - centroid[2]];
+    const turned = [rotation[1] * d[2] - rotation[2] * d[1], rotation[2] * d[0] - rotation[0] * d[2],
+      rotation[0] * d[1] - rotation[1] * d[0]];
+    for (let a = 0; a < 3; a++) residual += (vector[i * 3 + a] - translation[a] - turned[a]) ** 2;
+  }
+  return {
+    centroid, translation, rotation, size: Math.sqrt(total),
+    deforms: total > 1e-300 ? Math.min(1, residual / total) : null,
+  };
+}
+
+/**
+ * How two groups of nodes moved against each other, as one screw motion.
+ *
+ * Two rigid fits give two velocity fields, and the second relative to the first
+ * is `w0 + Ω × x`: a turn Ω and a translation w0. Any such motion is a turn
+ * about one line and a slide along it (Chasles), and that line is
+ *
+ *   direction  Ω / |Ω|
+ *   passes by  (Ω × w0) / |Ω|²   (the point on it nearest the origin)
+ *   pitch      (w0 · Ω) / |Ω|²   (how far the pair slides along it per radian
+ *                                  they turn; 0 is a pure hinge)
+ *
+ * This is MEASURED from the two lobes' own motion in this mode -- nothing is
+ * fitted to a pivot -- so how far it passes from a pivot somebody named
+ * (`about`) is a real test of whether the mode hinges where they said.
+ *
+ * `turn` is |Ω| for a mode of unit size; the mode's sign is arbitrary, so the
+ * direction is flipped to make its largest component positive and the pitch,
+ * which does not depend on that sign, is left as measured.
+ */
+export function relativeMotion(fixedFit, movingFit, about = null) {
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0]];
+  const minus = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const omega = minus(movingFit.rotation, fixedFit.rotation);
+  const w0 = minus(minus(movingFit.translation, cross(movingFit.rotation, movingFit.centroid)),
+    minus(fixedFit.translation, cross(fixedFit.rotation, fixedFit.centroid)));
+  const turn = Math.hypot(omega[0], omega[1], omega[2]);
+  // Both lobes sliding together is a translation, not a hinge, and it has no
+  // axis to speak of. The floor is relative to how much the lobes moved at all.
+  const scale = Math.max(movingFit.size, fixedFit.size, 1e-300);
+  if (!(turn > 1e-9 * scale)) return { turn, direction: null, point: null, pitch: null, offset: null };
+
+  const direction = omega.map((v) => v / turn);
+  const cut = cross(omega, w0).map((v) => v / (turn * turn));
+  const target = about || cut;
+  const along = (target[0] - cut[0]) * direction[0] + (target[1] - cut[1]) * direction[1]
+    + (target[2] - cut[2]) * direction[2];
+  const point = [cut[0] + direction[0] * along, cut[1] + direction[1] * along,
+    cut[2] + direction[2] * along];
+  const offset = about ? Math.hypot(about[0] - point[0], about[1] - point[1], about[2] - point[2]) : null;
+  const pitch = (w0[0] * omega[0] + w0[1] * omega[1] + w0[2] * omega[2]) / (turn * turn);
+
+  let biggest = 0;
+  for (let a = 1; a < 3; a++) if (Math.abs(direction[a]) > Math.abs(direction[biggest])) biggest = a;
+  const flip = direction[biggest] < 0 ? -1 : 1;
+  return { turn, direction: direction.map((v) => v * flip), point, pitch, offset };
+}
+
+/**
+ * Two lobes turning against each other about one axis: the motion a hinge has.
+ *
+ * `share` is how the turn is divided. 0.5 is the default and the right one for
+ * a hinge: the moving lobe turns +½ and the fixed lobe -½ about the same axis
+ * through the same point, which is what a mode of a free structure does (it has
+ * no net rotation, so the lobes cannot turn the same way). 1 turns the moving
+ * lobe and holds the fixed one still. Nodes in neither lobe -- the joint
+ * itself -- are not given a motion.
+ */
+export function counterRotation(network, fixedNodes, movingNodes, axis, share = 0.5) {
+  const moving = motionOfNodes(network, movingNodes, axis, 'turn').field;
+  const fixed = motionOfNodes(network, fixedNodes, axis, 'turn').field;
+  const field = new Float64Array(moving.length);
+  for (let k = 0; k < field.length; k++) field[k] = share * moving[k] - (1 - share) * fixed[k];
+  return field;
+}
+
+/**
+ * A motion with its rigid-body part taken out, and how much that was.
+ *
+ * Rigid motions of the whole network cost nothing and no mode can contain them,
+ * but a field that is built from named parts always carries some: a lobe turned
+ * about a point also moves its own centre of mass, so part of the field is the
+ * structure drifting. The cost is blind to that (a rigid motion costs 0) and a
+ * cosine against the modes is not -- it divides by the whole field, drift
+ * included, and reads low for a motion that is exactly what the modes do.
+ * Comparing the relative motion alone is what is meant, so this is the vector to
+ * compare. `rigidShare` is the part of the field's squared size that was drift.
+ */
+export function withoutRigid(network, field, basis = rigidBasis(network)) {
+  const total = dotOf(field, field);
+  const field2 = Float64Array.from(field);
+  project(basis, field2);
+  const left = dotOf(field2, field2);
+  return { field: field2, rigidShare: total > 0 ? Math.min(1, Math.max(0, 1 - left / total)) : null };
+}
+
 /** Mean displacement per chain, which is how a domain motion shows itself. */
 function perChain(network, magnitude, mean) {
   const sums = new Map();

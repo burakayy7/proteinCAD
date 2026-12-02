@@ -1887,7 +1887,7 @@
     },
     {
       "name": "normal_modes",
-      "description": "Which way this structure bends most easily, where it hinges, and whether\nthe joint you think you built is the joint you built.\n\nAn elastic network model: one node per residue, equal springs between every\npair within 15 angstroms, nothing else. Cheap -- a second, no GPU, no money --\nand the lowest few modes of such a network are the large collective motions a\nprotein actually makes. That is the whole of what it is good for, and it is a\nlot, because a mechanism is specified by a motion and nothing else here could\nlook at a motion before building the thing.\n\n**Where it hinges.** Read `collectivity` first. Near 1 is a whole-domain\nmotion; near 0 is one loop or a terminus flapping, which is not a mechanism\nhowever soft it is. For a collective mode, `hinges` are the residues that stay\nstill while their neighbours move -- the pivot -- and `moves_most` and\n`per_chain` say which parts swing. That is where a joint goes, and it is a far\nbetter place to put one than a guess.\n\n**About which axis.** Each mode carries `pivot_centroid`, the centre of its\nhinges, and `hinge_axis`: the rotation of one side of that point against the\nother that best fits the mode's displacement field -- `direction`, `point` (the\ncentroid, so the object is an `axis` you can hand straight back), and\n`explained`, the share of the motion of the residues that move most that this\none turn accounts for. Near 1 is a clean hinge; 0.3 is a hinge with a lot else\ngoing on; near 0 is a mode that is not a rotation there. It is FITTED, not\nmeasured from any symmetry, and its sign means nothing. `pivot_centroid` and\n`hinge_axis.direction` are the `origin` and the axis a `group_rotation`\npotential needs. A mode with no hinges has neither.\n\n**Parts that are not chains.** `per_chain` cannot see two lobes of one monomer.\nGive `parts` -- a list of selections, read the way `moving` is -- and every mode\ngains `per_part`, each part's mean displacement over the mean of the whole\nnetwork, the number `per_chain` gives for a chain. The reply's `parts` says what\neach was read as.\n\n**Whether it is a joint.** Give `moving` -- the chains that are supposed to move\n-- and the reply gains a `joint` block. It costs a rigid slide of those chains\nalong the axis and a rigid turn of them about it, and `slide_over_turn` is the\nratio: well under 1 is prismatic (it slides -- a piston), well over 1 is\nrevolute (it turns -- a bearing), and near 1 means neither and the part is just\nloosely in contact. For `moving` that is whole chains the axis is the assembly's\nmeasured symmetry axis. For a stretch of one chain there is no symmetry to\nmeasure, so the axis is FITTED: the hinge axis of the mode in which that part\nturns most like a rigid body, with which mode and how well said in `axis.source`\n-- or pass `axis` to measure about another. When no mode's hinge axis describes\nthat part's motion above chance (a cosine under 0.1) nothing is fitted, and the\nreply says that instead of reading a verdict off a noise axis. `slide_overlap` and `turn_overlap` say how much of each\nmotion the modes account for: near 1 means the structure's own cheapest motion\nis the one you asked about, which is what a designed joint looks like.\n\nUse it **before** committing a GPU to anything. A scaffold whose softest modes\npivot in the wrong place is a scaffold to fix now rather than after a fold\ncheck. And use it on a design that came back, where it answers a question\n`scan_landscape` cannot: that scan holds both parts rigid, so it can say an\norientation is blocked and cannot say the part bends out of the way instead.\n\nWhat it is not: a force field. The eigenvalues are in units of an unset spring\nconstant, so they are *ratios* -- `stiffness_vs_softest` is the readable one --\nand never energies, frequencies in wavenumbers, or anything comparable with a\nmeasurement. Check `unconverged`: a mode listed there was not resolved by the\nsubspace and its numbers mean nothing; raise `iterations` or ask for fewer\nmodes.",
+      "description": "Which way this structure bends most easily, where it hinges, and whether\nthe joint you think you built is the joint you built.\n\nAn elastic network model: one node per residue, equal springs between every\npair within 15 angstroms, nothing else. Cheap -- a second, no GPU, no money --\nand the lowest few modes of such a network are the large collective motions a\nprotein actually makes. That is the whole of what it is good for, and it is a\nlot, because a mechanism is specified by a motion and nothing else here could\nlook at a motion before building the thing.\n\n**Where it hinges.** Read `collectivity` first. Near 1 is a whole-domain\nmotion; near 0 is one loop or a terminus flapping, which is not a mechanism\nhowever soft it is. For a collective mode, `hinges` are the residues that stay\nstill while their neighbours move -- the pivot -- and `moves_most` and\n`per_chain` say which parts swing. That is where a joint goes, and it is a far\nbetter place to put one than a guess.\n\n**About which axis.** Each mode carries `pivot_centroid`, the centre of its\nhinges, and `hinge_axis`: the rotation of one side of that point against the\nother that best fits the mode's displacement field -- `direction`, `point` (the\ncentroid, so the object is an `axis` you can hand straight back), and\n`explained`, the share of the motion of the residues that move most that this\none turn accounts for. Near 1 is a clean hinge; 0.3 is a hinge with a lot else\ngoing on; near 0 is a mode that is not a rotation there. It is FITTED, not\nmeasured from any symmetry, and its sign means nothing. `pivot_centroid` and\n`hinge_axis.direction` are the `origin` and the axis a `group_rotation`\npotential needs. A mode with no hinges has neither.\n\n**Parts that are not chains.** `per_chain` cannot see two lobes of one monomer.\nGive `parts` -- a list of selections, read the way `moving` is -- and every mode\ngains `per_part`, each part's mean displacement over the mean of the whole\nnetwork, the number `per_chain` gives for a chain. The reply's `parts` says what\neach was read as.\n\n**A hinge inside one chain.** Give `hinge` -- three selections on the chain as it\nis, none of it cut or relabelled -- to ask whether two lobes of ONE chain hinge\nabout a place you name:\n\n    hinge: {fixed: \"resi 1-75\", moving: \"resi 82-146\", pivot: \"resi 76-81\"}\n\nThe question put to the modes is the two lobes turning against each other about\nthe pivot's centroid, counter-rotating by default (`share` 0.5: the moving lobe\n+1/2, the fixed lobe -1/2; `share` 1 turns the moving lobe and holds the fixed\none still). Residues in neither lobe are not moved. The reply's `hinge` block\ngives, for every mode: how much each lobe moves (`moves`, the number `per_chain`\ngives) and how much it deforms (`deforms`, the share of its own motion that is\nnot a rigid motion of the lobe -- 0 is a rigid body); `overlap`, how much of the\nrequested turn that mode holds; and `turn`, the screw axis of the two lobes' own\nrelative motion in that mode, MEASURED rather than fitted: `direction`, `point`,\n`pivot_offset` (how far it passes from the pivot you named), `pitch` (0 is a pure\nhinge) and `kind` (a twist of the chain on itself, or a bend across it). That\n`turn` is each mode's pivot and axis: `point` and `direction` are the `origin`\nand the axis a `group_rotation` potential needs.\n\nRead `requested.best_mode_overlap`, not `requested.overlap`. Two rigid lobes turn\nagainst each other about almost any axis through the pivot at little cost, so the\nmodes together hold most of a turn about ANY axis -- a made-up one scored 0.99 on\ncalmodulin. `typical_axis` is what other axes through the same pivot score, and\nan axis is singled out only when it beats that. With no `axis` given it is\nfitted from the modes (the axis of the mode in which the lobes turn most like\nrigid bodies), so its overlap is the most the modes could say about their own\nhinge; pass the `axis` the design means to ask a question they did not write.\nThe overlaps are taken with the rigid-body part of the requested motion removed\n(`rigid_share` says how much that was): a lobe turned about a point also moves\nits own centre, no mode can hold that and it costs nothing, so left in it makes\na clean hinge read low. On a few hundred residues pass `iterations` 140 -- at the\ndefault, calmodulin's third-softest mode was missing outright -- and the block\nsays NOT READ YET while any mode is unconverged.\n\n**Whether it is a joint.** Give `moving` -- the chains that are supposed to move\n-- and the reply gains a `joint` block. It costs a rigid slide of those chains\nalong the axis and a rigid turn of them about it, and `slide_over_turn` is the\nratio: well under 1 is prismatic (it slides -- a piston), well over 1 is\nrevolute (it turns -- a bearing), and near 1 means neither and the part is just\nloosely in contact. For `moving` that is whole chains the axis is the assembly's\nmeasured symmetry axis. For a stretch of one chain there is no symmetry to\nmeasure, so the axis is FITTED: the hinge axis of the mode in which that part\nturns most like a rigid body, with which mode and how well said in `axis.source`\n-- or pass `axis` to measure about another. When no mode's hinge axis describes\nthat part's motion above chance (a cosine under 0.1) nothing is fitted, and the\nreply says that instead of reading a verdict off a noise axis. `slide_overlap` and `turn_overlap` say how much of each\nmotion the modes account for: near 1 means the structure's own cheapest motion\nis the one you asked about, which is what a designed joint looks like.\n\nUse it **before** committing a GPU to anything. A scaffold whose softest modes\npivot in the wrong place is a scaffold to fix now rather than after a fold\ncheck. And use it on a design that came back, where it answers a question\n`scan_landscape` cannot: that scan holds both parts rigid, so it can say an\norientation is blocked and cannot say the part bends out of the way instead.\n\nWhat it is not: a force field. The eigenvalues are in units of an unset spring\nconstant, so they are *ratios* -- `stiffness_vs_softest` is the readable one --\nand never energies, frequencies in wavenumbers, or anything comparable with a\nmeasurement. Check `unconverged`: a mode listed there was not resolved by the\nsubspace and its numbers mean nothing; raise `iterations` or ask for fewer\nmodes.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1942,6 +1942,77 @@
                 }
               ]
             }
+          },
+          "hinge": {
+            "type": "object",
+            "description": "A hinge inside one chain: the lobe that holds still, the lobe that swings and the residues it swings about, each a selection on the chain as it is (nothing is cut out). Adds the `hinge` block: per mode, how much each lobe moves and deforms, the overlap with the two lobes counter-rotating about the pivot, and each mode's own axis. Not the same as `moving`, which is the older one-sided question.",
+            "properties": {
+              "fixed": {
+                "description": "The lobe held still: a selection like `resi 1-75`, chain ids, or residue labels.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "moving": {
+                "description": "The lobe that swings, written the same way. Must not overlap `fixed`.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "pivot": {
+                "description": "The residues of the joint itself. The turn is about the centroid of their alpha carbons. May sit between the lobes or inside one.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "axis": {
+                "description": "The axis the lobes turn about, through the pivot: a direction [x,y,z], or an object with that as `direction` (a mode's `turn` or `hinge_axis` can be handed straight back; its `point` is not used). Default: fitted from the modes, which makes the overlap a ceiling -- name the one the design means to test it.",
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  {
+                    "type": "object"
+                  }
+                ]
+              },
+              "share": {
+                "type": "number",
+                "description": "How the turn is divided, 0 to 1. Default 0.5: the lobes counter-rotate equally. 1 turns the moving lobe and holds the fixed one still."
+              }
+            },
+            "required": [
+              "fixed",
+              "moving",
+              "pivot"
+            ]
           },
           "axis": {
             "type": "object",

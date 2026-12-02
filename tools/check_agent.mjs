@@ -857,6 +857,36 @@ section('a latch is a stretch of a chain, and can now be asked about');
         && parted.modes.every((m) => Object.keys(m.per_part).length === 2),
         JSON.stringify(parted.modes[0].per_part));
 
+  // A hinge inside one chain, through the browser tool: calmodulin's two lobes
+  // and the helix between them, named as selections on the chain as it is.
+  await campaign.writeFile('calmodulin.pdb',
+    readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8'));
+  const swing = { fixed: 'resi 1-75', moving: 'resi 82-146', pivot: 'resi 76-81' };
+  const hinged = await tools.runTool(context, 'normal_modes', {
+    file: 'calmodulin.pdb', modes: 6, iterations: 140, hinge: swing,
+  });
+  check('a hinge comes through the browser tool: lobes and pivot read on the intact chain',
+        hinged.hinge.fixed.nodes === 72 && hinged.hinge.moving.nodes === 65
+        && hinged.chains.join() === 'A' && hinged.nodes === 144 && hinged.hinge.converged,
+        JSON.stringify([hinged.hinge.fixed, hinged.hinge.moving]));
+  check('with each mode\'s moves, deforms and own axis, and the requested motion counter-rotating',
+        hinged.hinge.modes.length === 6
+        && hinged.hinge.modes.slice(0, 3).every((m) => m.fixed.deforms < 0.01 && m.turn.direction.length === 3)
+        && hinged.hinge.requested_motion.moving === 0.5 && hinged.hinge.requested_motion.fixed === -0.5,
+        hinged.hinge.modes.slice(0, 3).map((m) => m.turn && m.turn.kind).join());
+  check('and one mode is the bend: best overlap above 0.95, and that singles the axis out',
+        hinged.hinge.requested.best_mode_overlap > 0.95 && /singles this axis out/.test(hinged.hinge.reads_as),
+        hinged.hinge.reads_as.slice(0, 90));
+  let wrongHinge = null;
+  try {
+    await tools.runTool(context, 'normal_modes', {
+      file: 'calmodulin.pdb', hinge: { ...swing, moving: 'resi 70-146' },
+    });
+  } catch (error) { wrongHinge = error; }
+  check('overlapping lobes are refused through the browser tool, as a tool error with the reason',
+        wrongHinge instanceof tools.ToolError && /share \d+ residues/.test(wrongHinge.message),
+        wrongHinge && wrongHinge.message.slice(0, 90));
+
   // The competition. Same groove is the arrangement the mechanism needs; the
   // far face is the finding that no affinity tuning can rescue.
   const good = await tools.runTool(context, 'site_competition', {

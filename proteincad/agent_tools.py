@@ -4142,6 +4142,41 @@ gains `per_part`, each part's mean displacement over the mean of the whole
 network, the number `per_chain` gives for a chain. The reply's `parts` says what
 each was read as.
 
+**A hinge inside one chain.** Give `hinge` -- three selections on the chain as it
+is, none of it cut or relabelled -- to ask whether two lobes of ONE chain hinge
+about a place you name:
+
+    hinge: {fixed: "resi 1-75", moving: "resi 82-146", pivot: "resi 76-81"}
+
+The question put to the modes is the two lobes turning against each other about
+the pivot's centroid, counter-rotating by default (`share` 0.5: the moving lobe
++1/2, the fixed lobe -1/2; `share` 1 turns the moving lobe and holds the fixed
+one still). Residues in neither lobe are not moved. The reply's `hinge` block
+gives, for every mode: how much each lobe moves (`moves`, the number `per_chain`
+gives) and how much it deforms (`deforms`, the share of its own motion that is
+not a rigid motion of the lobe -- 0 is a rigid body); `overlap`, how much of the
+requested turn that mode holds; and `turn`, the screw axis of the two lobes' own
+relative motion in that mode, MEASURED rather than fitted: `direction`, `point`,
+`pivot_offset` (how far it passes from the pivot you named), `pitch` (0 is a pure
+hinge) and `kind` (a twist of the chain on itself, or a bend across it). That
+`turn` is each mode's pivot and axis: `point` and `direction` are the `origin`
+and the axis a `group_rotation` potential needs.
+
+Read `requested.best_mode_overlap`, not `requested.overlap`. Two rigid lobes turn
+against each other about almost any axis through the pivot at little cost, so the
+modes together hold most of a turn about ANY axis -- a made-up one scored 0.99 on
+calmodulin. `typical_axis` is what other axes through the same pivot score, and
+an axis is singled out only when it beats that. With no `axis` given it is
+fitted from the modes (the axis of the mode in which the lobes turn most like
+rigid bodies), so its overlap is the most the modes could say about their own
+hinge; pass the `axis` the design means to ask a question they did not write.
+The overlaps are taken with the rigid-body part of the requested motion removed
+(`rigid_share` says how much that was): a lobe turned about a point also moves
+its own centre, no mode can hold that and it costs nothing, so left in it makes
+a clean hinge read low. On a few hundred residues pass `iterations` 140 -- at the
+default, calmodulin's third-softest mode was missing outright -- and the block
+says NOT READ YET while any mode is unconverged.
+
 **Whether it is a joint.** Give `moving` -- the chains that are supposed to move
 -- and the reply gains a `joint` block. It costs a rigid slide of those chains
 along the axis and a rigid turn of them about it, and `slide_over_turn` is the
@@ -4195,6 +4230,48 @@ modes.""",
                                      "Up to 12.",
                       "items": {"anyOf": [{"type": "string"},
                                           {"type": "array", "items": {"type": "string"}}]}},
+            "hinge": {"type": "object",
+                      "description": "A hinge inside one chain: the lobe that holds still, "
+                                     "the lobe that swings and the residues it swings "
+                                     "about, each a selection on the chain as it is "
+                                     "(nothing is cut out). Adds the `hinge` block: per "
+                                     "mode, how much each lobe moves and deforms, the "
+                                     "overlap with the two lobes counter-rotating about "
+                                     "the pivot, and each mode's own axis. Not the same "
+                                     "as `moving`, which is the older one-sided question.",
+                      "properties": {
+                          "fixed": {"description": "The lobe held still: a selection like "
+                                                   "`resi 1-75`, chain ids, or residue "
+                                                   "labels.",
+                                    "anyOf": [{"type": "string"},
+                                              {"type": "array", "items": {"type": "string"}}]},
+                          "moving": {"description": "The lobe that swings, written the same "
+                                                    "way. Must not overlap `fixed`.",
+                                     "anyOf": [{"type": "string"},
+                                               {"type": "array", "items": {"type": "string"}}]},
+                          "pivot": {"description": "The residues of the joint itself. The "
+                                                   "turn is about the centroid of their "
+                                                   "alpha carbons. May sit between the "
+                                                   "lobes or inside one.",
+                                    "anyOf": [{"type": "string"},
+                                              {"type": "array", "items": {"type": "string"}}]},
+                          "axis": {"description": "The axis the lobes turn about, through "
+                                                  "the pivot: a direction [x,y,z], or an "
+                                                  "object with that as `direction` (a mode's "
+                                                  "`turn` or `hinge_axis` can be handed "
+                                                  "straight back; its `point` is not used). "
+                                                  "Default: fitted from the modes, which "
+                                                  "makes the overlap a ceiling -- name the "
+                                                  "one the design means to test it.",
+                                   "anyOf": [{"type": "array", "items": {"type": "number"}},
+                                             {"type": "object"}]},
+                          "share": {"type": "number",
+                                    "description": "How the turn is divided, 0 to 1. "
+                                                   "Default 0.5: the lobes counter-rotate "
+                                                   "equally. 1 turns the moving lobe and "
+                                                   "holds the fixed one still."},
+                      },
+                      "required": ["fixed", "moving", "pivot"]},
             "axis": {"type": "object",
                      "description": "Override the axis the slide and turn are measured "
                                     "along: {direction: [x,y,z], point: [x,y,z]}. Defaults "
@@ -4222,7 +4299,7 @@ def normal_modes(context: ToolContext, args: dict) -> dict:
             count=_as_int(args.get("modes")) or 6,
             moving=args.get("moving"), axis=args.get("axis"),
             cutoff=args.get("cutoff"), iterations=_as_int(args.get("iterations")) or None,
-            parts=args.get("parts"))
+            parts=args.get("parts"), hinge=args.get("hinge"))
     except HeadlessError as error:
         raise ToolError(str(error)) from error
 

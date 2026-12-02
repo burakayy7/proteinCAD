@@ -37,8 +37,8 @@ import {
   guessSplit, inertiaAxis, rotationalCase, singleComponent, splitComponents,
 } from '../core/landscape.js';
 import {
-  ModesError, displacementOf, elasticNetwork, lowestModes, motionCost, motionOfNodes,
-  overlapWith,
+  ModesError, counterRotation, displacementOf, elasticNetwork, lowestModes, motionCost,
+  motionOfNodes, overlapWith, relativeMotion, rigidBasis, rigidFit, withoutRigid,
 } from '../core/modes.js';
 import { MorphError, lobes, pairStructures, rigidPart, strain, tmScore } from '../core/morph.js';
 import { chainIdsFor, writePDB } from '../io/write.js';
@@ -954,8 +954,26 @@ ACTIONS.modes = (request) => {
         + 'values are only comparable with each other. The overlaps say how much of each '
         + "motion the modes above account for: near 1 means the structure's own cheapest "
         + 'motion is the one you asked about, near 0 means it is not.'
+        + (axis
+          ? ' They divide by the whole one-sided field, which includes the structure drifting '
+            + 'as the part moves -- that part costs nothing and is in no mode -- so they read '
+            + 'low even for a joint that is exactly what the modes do, and the costs, which '
+            + 'cannot see it, can look cheap beside them. For two lobes of one chain, `hinge` '
+            + 'asks the same turn with that taken out.'
+          : '')
         + (axisNote ? ` ${axisNote}` : ''),
     };
+  }
+  // The hinge half, only when asked: two lobes of the chain and the pivot
+  // between them, none of them cut out of it.
+  let hinge = null;
+  if (request.hinge !== undefined && request.hinge !== null && request.hinge !== '') {
+    try {
+      hinge = hingeOf(structure, network, solved, request.hinge);
+    } catch (error) {
+      if (error instanceof ModesError) throw new Fault(error.message);
+      throw error;
+    }
   }
   return {
     nodes: solved.nodes,
@@ -1002,6 +1020,7 @@ ACTIONS.modes = (request) => {
       })),
     } : {}),
     joint,
+    ...(hinge ? { hinge } : {}),
     unit: solved.unit,
     note: 'an anisotropic network model: one node per residue at its Cα, equal springs '
       + 'within the cutoff, nothing else. The lowest modes are the large collective '
@@ -1015,6 +1034,329 @@ ACTIONS.modes = (request) => {
       + '`per_chain` for the selections in `parts`.',
   };
 };
+
+/**
+ * A hinge inside one chain: a fixed lobe, a moving lobe and a pivot, all three
+ * selections on the chain as it is. Nothing is cut out or relabelled, because a
+ * chain cut in two is a different network -- the springs across the cut are the
+ * hinge, and they are what is being asked about.
+ *
+ * Three questions, answered per mode so the one that matters can be read:
+ *
+ *   how much each lobe moves   `moves`, the number `per_chain` gives a chain
+ *   how much each deforms      `deforms`, the share of the lobe's motion that is
+ *                              not a rigid motion of the lobe (0 = a rigid body)
+ *   whether the mode IS the    `overlap` with the requested motion, and the
+ *   hinge                      screw axis of the two lobes' own relative motion,
+ *                              with how far it passes from the pivot named
+ *
+ * The requested motion is the two lobes turning against each other about the
+ * pivot's centroid -- counter-rotating by default, `share` 0.5 -- and it is
+ * compared with the modes with its rigid-body part taken out. A turn of one
+ * lobe about a point moves that lobe's own centre of mass, and a real mode has
+ * no centre-of-mass motion at all, so most of that field's size is drift that
+ * costs nothing and no mode can hold: the cost, blind to it, says "cheap", and a
+ * cosine, which is not, says "the modes do not do this". Both were describing
+ * the same motion; they disagreed about how big it was. Counter-rotating takes
+ * some of the drift out (it cancels the net turn) and projecting takes out the
+ * rest, so cost and overlap are of the same vector.
+ *
+ * When no axis is given it is the mode's own: the screw axis of the lobes'
+ * relative motion in the mode they turn against each other most like rigid
+ * bodies. That is fitted FROM the modes, and the overlap about it is therefore a
+ * ceiling on what the modes could say -- `axis.source` says so. An axis the
+ * design intends, passed in, is the test the modes did not write.
+ */
+const HINGE_KEYS = ['fixed', 'moving', 'pivot', 'axis', 'share'];
+const HINGE_MIN_NODES = 4;
+// Rules of thumb, not calibrated: a turn within about 37 degrees of the line
+// between the lobes is a twist of the chain on itself, and one more than 60
+// degrees off it is a bend at the pivot.
+const HINGE_TWIST = 0.8;
+const HINGE_BEND = 0.5;
+// Directions tried through the same pivot to say what an axis scores when it is
+// not special. Fixed, so the same question gets the same answer twice.
+const HINGE_SWEEP = 64;
+
+function hingeOf(structure, network, solved, ask) {
+  if (typeof ask !== 'object' || ask === null || Array.isArray(ask)) {
+    throw new Fault('`hinge` is an object: {fixed, moving, pivot}, each a selection on the chain '
+      + '(`resi 1-75`, chain ids, or residue labels), and optionally `axis` and `share`.');
+  }
+  const stray = Object.keys(ask).filter((key) => !HINGE_KEYS.includes(key));
+  if (stray.length) {
+    throw new Fault(`\`hinge\` has no ${stray.map((key) => `\`${key}\``).join(', ')}. It takes `
+      + `${HINGE_KEYS.map((key) => `\`${key}\``).join(', ')}.`);
+  }
+
+  const named = {};
+  for (const key of ['fixed', 'moving', 'pivot']) {
+    if (ask[key] === undefined || ask[key] === null || ask[key] === '') {
+      throw new Fault(`\`hinge.${key}\` is missing. A hinge is three selections: the lobe that `
+        + 'holds still (`fixed`), the lobe that swings (`moving`) and the residues it swings '
+        + 'about (`pivot`).');
+    }
+    const part = partOf(structure, ask[key], `hinge.${key}`);
+    named[key] = { part, nodes: nodesOfPart(network, part, `hinge.${key}`) };
+  }
+  const { fixed, moving, pivot } = named;
+
+  const inFixed = new Set(fixed.nodes);
+  const both = moving.nodes.filter((node) => inFixed.has(node));
+  if (both.length) {
+    throw new Fault(`\`hinge.fixed\` and \`hinge.moving\` share ${both.length} residue`
+      + `${both.length > 1 ? 's' : ''}, and a residue cannot both hold still and swing. Say them `
+      + 'so they do not overlap: the residues of the joint itself belong to neither, and go in '
+      + '`pivot`.');
+  }
+  for (const key of ['fixed', 'moving']) {
+    if (named[key].nodes.length < HINGE_MIN_NODES) {
+      throw new Fault(`\`hinge.${key}\` has ${named[key].nodes.length} residue`
+        + `${named[key].nodes.length === 1 ? '' : 's'} in the network, and a lobe needs at least `
+        + `${HINGE_MIN_NODES} for its own motion to be told from a point's.`);
+    }
+  }
+
+  const share = ask.share === undefined || ask.share === null ? 0.5 : Number(ask.share);
+  if (!Number.isFinite(share) || share < 0 || share > 1) {
+    throw new Fault(`\`hinge.share\` is how the turn is divided, from 0 to 1: 0.5 has the lobes `
+      + 'counter-rotate equally, 1 turns the moving lobe and holds the fixed one still. Got '
+      + `${JSON.stringify(ask.share)}.`);
+  }
+
+  let given = null;
+  let givenNote = '';
+  if (ask.axis !== undefined && ask.axis !== null) {
+    const direction = Array.isArray(ask.axis) ? ask.axis : ask.axis.direction;
+    const numbers = Array.isArray(direction) && direction.length === 3 ? direction.map(Number) : null;
+    if (!numbers || !numbers.every(Number.isFinite) || Math.hypot(...numbers) < 1e-9) {
+      throw new Fault('`hinge.axis` is a direction [x, y, z] that is not zero, or an object with '
+        + 'that as its `direction`. The turn is about the pivot\'s centroid, so it needs no point.');
+    }
+    const size = Math.hypot(...numbers);
+    given = numbers.map((v) => v / size);
+    if (!Array.isArray(ask.axis) && ask.axis.point) {
+      givenNote = ' Its `point` was not used: the turn is about the pivot\'s centroid.';
+    }
+  }
+
+  const centroidOf = (nodes) => {
+    const c = [0, 0, 0];
+    for (const i of nodes) { c[0] += network.x[i]; c[1] += network.y[i]; c[2] += network.z[i]; }
+    return c.map((v) => v / nodes.length);
+  };
+  const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const pivotPoint = centroidOf(pivot.nodes);
+  const fixedCentre = centroidOf(fixed.nodes);
+  const movingCentre = centroidOf(moving.nodes);
+  // Which way the chain runs between the lobes. A turn about it is a twist of
+  // the chain on itself; a turn across it is a bend at the pivot. A mode can be
+  // either and both are rigid-lobe rotations, so the axis alone does not say
+  // which was found.
+  const apart = distance(fixedCentre, movingCentre);
+  const line = apart > 1e-9
+    ? movingCentre.map((v, a) => (v - fixedCentre[a]) / apart) : null;
+  const lineCosine = (direction) => (line && direction
+    ? Math.abs(direction[0] * line[0] + direction[1] * line[1] + direction[2] * line[2]) : null);
+  const kindOf = (cosine) => (cosine === null ? null
+    : cosine >= HINGE_TWIST ? 'twist' : cosine <= HINGE_BEND ? 'bend' : 'oblique turn');
+
+  const basis = rigidBasis(network);
+  const requestedAbout = (direction) => withoutRigid(
+    network,
+    counterRotation(network, fixed.nodes, moving.nodes, { direction, point: pivotPoint }, share),
+    basis);
+
+  // What every mode does to the two lobes, measured.
+  const fits = solved.modes.map((mode) => {
+    const fixedFit = rigidFit(network, fixed.nodes, mode.vector);
+    const movingFit = rigidFit(network, moving.nodes, mode.vector);
+    return { mode, fixedFit, movingFit, screw: relativeMotion(fixedFit, movingFit, pivotPoint) };
+  });
+
+  // The axis: given, or the one a mode turns the lobes about most like a hinge.
+  let chosen = null;
+  let closest = null;
+  if (given) {
+    chosen = { direction: given, source: `given: direction ${given.map((v) => round(v, 4)).join(', ')} `
+      + `through the pivot's centroid.${givenNote}` };
+  } else {
+    for (const fit of fits) {
+      if (!fit.screw.direction) continue;
+      const cosine = overlapWith([fit.mode], requestedAbout(fit.screw.direction).field).cumulative;
+      if (!closest || cosine > closest.cosine) closest = { fit, cosine };
+    }
+    if (closest && closest.cosine >= FITTED_AXIS_FLOOR) {
+      chosen = {
+        direction: closest.fit.screw.direction,
+        source: `fitted, not given: mode ${closest.fit.mode.index}'s own axis, the one these lobes `
+          + `turn about most like rigid bodies (cosine ${round(closest.cosine, 3)} with that mode, `
+          + `pitch ${round(closest.fit.screw.pitch, 3)} A/rad). Taken from the modes, so the overlap `
+          + 'about it is the most the modes could say about their own hinge; pass `hinge.axis` for '
+          + 'a test they did not write.',
+      };
+    }
+  }
+
+  let requested = null;
+  let overlaps = null;
+  if (chosen) {
+    const { field, rigidShare } = requestedAbout(chosen.direction);
+    overlaps = overlapWith(solved.modes, field);
+    const best = overlaps.overlaps.reduce((x, y) => (y.overlap > x.overlap ? y : x));
+
+    // What an axis scores when it is nothing special. Two lobes that are rigid
+    // turn against each other about ANY axis through the pivot at little cost,
+    // so the first few modes together can account for a turn about almost any
+    // axis -- a made-up one scored 0.99 on calmodulin. Said alongside, so that
+    // a high total is not read as the axis having been confirmed.
+    const totals = [];
+    const singles = [];
+    for (let k = 0; k < HINGE_SWEEP; k++) {
+      // A Fibonacci spiral: evenly spread over the sphere, and the same every time.
+      const z = 1 - (2 * k + 1) / HINGE_SWEEP;
+      const ring = Math.sqrt(1 - z * z);
+      const angle = k * Math.PI * (3 - Math.sqrt(5));
+      const tried = overlapWith(solved.modes,
+        requestedAbout([ring * Math.cos(angle), ring * Math.sin(angle), z]).field);
+      totals.push(tried.cumulative);
+      singles.push(Math.max(...tried.overlaps.map((row) => row.overlap)));
+    }
+    const median = (list) => [...list].sort((x, y) => x - y)[Math.floor(list.length / 2)];
+    requested = {
+      overlap: overlaps.cumulative,
+      best_mode: best.mode,
+      best_mode_overlap: best.overlap,
+      typical_axis: {
+        overlap: round(median(totals), 4),
+        best_mode_overlap: round(median(singles), 4),
+        tried: HINGE_SWEEP,
+      },
+      rigid_share: rigidShare === null ? null : round(rigidShare, 4),
+    };
+  }
+
+  const rows = fits.map((fit) => {
+    const [fixedMoves, movingMoves] = displacementOf(network, fit.mode.vector,
+      [fixed.nodes, moving.nodes]);
+    const screw = fit.screw;
+    const cosine = chosen && screw.direction
+      ? Math.abs(screw.direction[0] * chosen.direction[0] + screw.direction[1] * chosen.direction[1]
+        + screw.direction[2] * chosen.direction[2])
+      : null;
+    return {
+      mode: fit.mode.index,
+      overlap: overlaps ? overlaps.overlaps.find((row) => row.mode === fit.mode.index).overlap : null,
+      fixed: { moves: fixedMoves, deforms: fit.fixedFit.deforms === null ? null : round(fit.fixedFit.deforms, 4) },
+      moving: { moves: movingMoves, deforms: fit.movingFit.deforms === null ? null : round(fit.movingFit.deforms, 4) },
+      turn: screw.direction ? {
+        direction: screw.direction.map((v) => round(v, 5)),
+        point: screw.point.map((v) => round(v, 3)),
+        pivot_offset: round(screw.offset, 3),
+        pitch: round(screw.pitch, 3),
+        axis_cosine: cosine === null ? null : round(cosine, 4),
+        line_cosine: round(lineCosine(screw.direction), 4),
+        kind: kindOf(lineCosine(screw.direction)),
+      } : null,
+      converged: fit.mode.converged,
+    };
+  });
+
+  const unconverged = solved.modes.filter((mode) => !mode.converged).map((mode) => mode.index);
+  const deformsOf = (row) => [row.fixed.deforms, row.moving.deforms]
+    .map((v) => (v === null ? 'n/a' : v.toFixed(2))).join(' and ');
+  let reads;
+  if (!chosen) {
+    reads = closest
+      ? `no hinge between these lobes: the closest any mode comes to turning them against each `
+        + `other about an axis through the pivot is mode ${closest.fit.mode.index}, at a cosine of `
+        + `${round(closest.cosine, 3)}, under the ${FITTED_AXIS_FLOOR} that is chance. Name the `
+        + 'axis you intend with `hinge.axis` to ask about that one.'
+      : 'no hinge between these lobes: in none of the modes do they turn against each other at '
+        + 'all, they only move together.';
+  } else {
+    const top = rows.find((row) => row.mode === requested.best_mode);
+    const kind = kindOf(lineCosine(chosen.direction));
+    const typical = requested.typical_axis;
+    // Two rigid lobes turn against each other about every axis through the pivot
+    // at little cost, so a strong overlap is not yet evidence about THIS axis:
+    // it is, when it beats what an arbitrary axis gets from its best mode.
+    const strong = requested.best_mode_overlap >= 0.7;
+    const singled = requested.best_mode_overlap - typical.best_mode_overlap >= 0.1;
+    const softness = round(solved.modes[top.mode - 1].eigenvalue
+      / Math.max(1e-12, solved.modes[0].eigenvalue), 2);
+    const phrase = kind === 'oblique turn' ? 'an oblique turn' : `a ${kind}`;
+    const how = softness === 1 ? 'the softest mode' : `${softness} times the softest mode's stiffness`;
+    reads = (strong
+      ? `mode ${top.mode} ${singled ? 'turns' : 'comes closest to turning'} the lobes against each `
+        + `other about this axis (${phrase}, overlap ${requested.best_mode_overlap}, ${how})`
+        + (singled
+          ? `, and that singles this axis out: a typical axis through this pivot gets ${typical.best_mode_overlap} `
+            + 'from its best mode'
+          : `, but that does not single this axis out: a typical axis through this pivot gets ${typical.best_mode_overlap} `
+            + 'from its best mode, because two rigid lobes turn against each other about almost any axis')
+      : `no single mode is this turn: the best is mode ${top.mode} at ${requested.best_mode_overlap}, `
+        + `against ${typical.best_mode_overlap} for a typical axis through this pivot`)
+      + `. In mode ${top.mode} the fixed and moving lobes deform ${deformsOf(top)} (0 is a rigid body) `
+      + `and its own screw axis passes ${top.turn ? top.turn.pivot_offset : 'n/a'} A from the pivot. `
+      + `All ${solved.modes.length} modes together account for ${requested.overlap}, against `
+      + `${typical.overlap} for a typical axis: that total says whether the lobes can turn against `
+      + 'each other, not which axis they turn about.';
+  }
+  if (unconverged.length) {
+    reads = `NOT READ YET: mode${unconverged.length > 1 ? 's' : ''} ${unconverged.join(', ')} did `
+      + 'not converge, so the lowest modes may be missing or mixed and every number here is '
+      + 'provisional -- rerun with `iterations` 140. Provisionally, ' + reads;
+  }
+
+  const describe = ({ part, nodes }) => ({
+    read_as: part.how, selection: part.label, residues: part.residues.length, nodes: nodes.length,
+  });
+  return {
+    fixed: describe(fixed),
+    moving: describe(moving),
+    pivot: { ...describe(pivot), point: pivotPoint.map((v) => round(v, 3)) },
+    geometry: {
+      lobe_centroids_apart: round(apart, 2),
+      pivot_to_fixed: round(distance(pivotPoint, fixedCentre), 2),
+      pivot_to_moving: round(distance(pivotPoint, movingCentre), 2),
+    },
+    axis: chosen ? {
+      direction: chosen.direction.map((v) => round(v, 5)),
+      point: pivotPoint.map((v) => round(v, 3)),
+      line_cosine: round(lineCosine(chosen.direction), 4),
+      kind: kindOf(lineCosine(chosen.direction)),
+      source: chosen.source,
+    } : null,
+    requested_motion: {
+      moving: round(share, 4),
+      fixed: round(-(1 - share), 4),
+      read_as: share === 0.5 ? 'counter-rotating equally about the pivot'
+        : share === 1 ? 'the moving lobe turns and the fixed lobe holds still'
+          : `the moving lobe turns ${round(share, 3)} and the fixed lobe ${round(-(1 - share), 3)}`,
+    },
+    requested,
+    modes: rows,
+    converged: unconverged.length === 0,
+    reads_as: reads,
+    note: 'The requested motion is the two lobes turning against each other about the pivot\'s '
+      + 'centroid, with nothing in between moved. Its rigid-body part (drift of the whole '
+      + 'structure, which costs nothing and which no mode can contain) is removed before the '
+      + 'overlaps and the cost are taken, so they are all of the same vector: `rigid_share` is '
+      + 'how much of the raw field that was. `overlap` is cumulative over the modes returned, '
+      + 'and `typical_axis` is what the same motion about other axes through this pivot scores, '
+      + 'the median of a fixed sweep: when the two are close the total says nothing about this '
+      + 'axis, and `best_mode_overlap` is the number to read. `moves` is the number `per_chain` '
+      + "gives; `deforms` is the share of that lobe's own motion that is not a rigid motion of "
+      + 'the lobe, so read it only where `moves` is not small. `turn` is MEASURED from the '
+      + "lobes' own motion in that mode: the screw axis of the moving lobe against the fixed "
+      + 'one, `pivot_offset` angstroms from the pivot you named, `pitch` the angstroms the '
+      + 'lobes also slide along it per radian they turn (0 is a pure hinge), and `kind` a '
+      + 'twist of the chain on itself, a bend across it, or between (by `line_cosine`, its '
+      + 'angle to the line joining the lobes). Its sign is arbitrary. The thresholds behind '
+      + '`kind` and the sentence in `reads_as` are rules of thumb, not calibrated.',
+  };
+}
 
 /**
  * The axis a stretch of one chain turns about, taken from the modes.

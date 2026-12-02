@@ -143,6 +143,52 @@ cut a lobe: `attach` must be the end, and says what would have to go if it is no
 A chain that was held all the way along, beside the design, is not returned — it
 is in the scene already — and that is unchanged.
 
+### Asking whether two lobes of one chain hinge, 2 December
+
+| | state |
+|---|---|
+| `normal_modes` with `hinge: {fixed, moving, pivot}`: three selections on the chain as it is, per mode each lobe's `moves` and `deforms`, the overlap with the lobes counter-rotating about the pivot, and each mode's own screw axis (`turn`) | in the tree, both agents. **Reaches the browser agent with `tools/push-adumbra.sh`**; the Python tool is local and needs nothing deployed |
+
+**No agent has used it.** What ran is the suites and four structures, none of them
+a design:
+
+- *The mechanism of the old disagreement* (`slide_over_turn` 5.2 beside
+  `turn_overlap` 0.043), on a two-blob test structure: 87% of a one-sided turn's
+  squared size is rigid motion, which costs nothing and which no mode can hold.
+  Counter-rotating, the requested default, brings that to 76%, so on its own it
+  moves the overlap only from 0.32 to 0.45. The old `turn_overlap` equals the
+  rigid-free overlap times √(1 − `rigid_share`) to four places (0.9717 × √0.521 =
+  0.7014, against 0.7013), which `tools/check.mjs` asserts.
+- *Calmodulin 1CLL*, lobes 1–75 and 82–146, helix 76–81 as the pivot, 140
+  iterations: the three lowest modes are rigid-lobe rotations (each lobe deforms
+  under 0.01; screw axis within about 2 Å of the helix), one twist and two
+  bends. The fitted bend holds the requested turn at 0.99 in one mode.
+- *The total is not the number to read.* Over six modes a made-up axis scored
+  0.991 and the median of 64 axes 0.992, because two rigid lobes turn against each
+  other about almost any axis. The reply carries that median and says an axis is
+  singled out only when its best single mode beats it by 0.1 (the fitted bend 0.99
+  against 0.82; the made-up axis 0.73 and "does not single this axis out").
+- *Two controls that should say no, and do.* Ubiquitin cut 33/38 and an arbitrary
+  split inside calmodulin's N-lobe: best mode 0.13 and 0.28, screw axes 11–21 Å from
+  the invented pivot, "no single mode is this turn".
+- *The screw-axis maths* recovers a chosen axis, turn, pitch and pivot offset to
+  1e-5 whether one lobe carries the motion, two share it evenly or unequally, or
+  the whole structure drifts as well. Three deliberate breakages of the code (no
+  projection, no lobe centroids in the relative translation, raw field instead of
+  rigid-free) were each caught by several tests.
+
+What this does not establish: that a *design* hinges. The thresholds behind `kind`
+(twist above 0.8 against the line between the lobes, bend below 0.5) and the 0.7
+and 0.1 in `reads_as` are rules of thumb set after looking at these structures. With
+no `axis` the axis is fitted from the modes, so its overlap is a ceiling, and the
+reply says so.
+
+**A problem found on the way, not fixed:** at the default step count calmodulin's
+modes do not converge and its third-softest (eigenvalue 0.0098) is missing: asked for
+six, the list runs 0.0017, 0.0046, 0.032, 0.053. `iterations` 140 resolves it. The
+`hinge` block says NOT READ YET while any mode is unconverged; the default itself,
+and what `normal_modes` reports without `hinge`, is unchanged.
+
 ### The intra-chain ion-gated hinge, 30 November
 
 | | state |

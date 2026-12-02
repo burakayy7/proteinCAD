@@ -659,6 +659,76 @@ turns most like a rigid body, named in `joint.axis.source`), where `slide` and
 `per_chain` number for a selection, so the asymmetry between two lobes of one
 monomer can be read at all.
 
+**A hinge inside one chain.** `moving` could name a lobe, but it asked a
+one-sided question — this lobe turns, the rest holds still — and put the cost and
+the overlap of that motion side by side as if they described the same vector. A
+candidate hinge reported `slide_over_turn` 5.20 (turning is five times cheaper
+than sliding) with `turn_overlap` 0.043 (the soft modes hold none of it), and the
+two numbers looked contradictory. They were not: they disagreed about how big the
+motion was. A lobe turned about a point also moves its own centre of mass, which
+a real mode never does and which costs nothing; the elastic energy is blind to it
+and a cosine against the modes, which divides by the whole field, is not.
+`hinge: {fixed, moving, pivot}` — three selections on the chain as it is, none of
+it cut or relabelled, since the springs across a cut are the hinge — asks the
+question properly: the two lobes counter-rotate about the pivot's centroid
+(`share` 0.5; 1 is the old one-sided turn), the rigid-body part of that field is
+projected out, and cost and overlap are of the same vector.
+
+Counter-rotating is not enough on its own, and that was measured rather than
+assumed. On a two-blob test structure 87% of the one-sided turn's squared size is
+rigid motion, and counter-rotating only brings it to 76%, so the raw overlap goes
+from 0.32 to 0.45; with the rigid part projected out they read 0.87 and 0.91. The
+two are close and not equal, because the residues in neither lobe are held still
+in both and are not the same share of each field. The old
+`turn_overlap` equals the rigid-free overlap times √(1 − `rigid_share`) exactly
+(0.9717 × √0.521 = 0.7014, against the 0.7013 `moving` reports for the same
+field), which `tools/check.mjs` asserts, so the shortfall is accounted for to
+four places and is not a story fitted to the numbers.
+
+For every mode the block gives each lobe's `moves` (`per_chain`'s number) and
+`deforms` (the share of its motion that is not a rigid motion of the lobe, a least
+squares fit of a translation and a turn about its centroid), the mode's `overlap`
+with the requested turn, and `turn`: the screw axis of the two lobes' relative
+motion, which is two rigid fits and Chasles' theorem and not a fit to a pivot —
+`direction`, the `point` on it nearest the pivot you named, `pivot_offset` (how
+far it passes from that pivot, a real test of whether the mode hinges where you
+said), `pitch` (0 is a pure hinge) and `kind`. This is the "soft mode's axis" the
+brief tells the agent to compose with `group_rotation`; `hinge_axis` was a fit
+that had to guess which residues were the two sides. `tools/check.mjs` recovers a
+chosen axis, turn, pitch and offset to 1e-5 whether the motion is carried by one
+lobe, split evenly, split unequally or drifting.
+
+**What it can and cannot say.** Run on calmodulin's crystal structure (1CLL, the
+fixture the linker work uses) with lobes 1–75 and 82–146 and the helix 76–81
+between them, at 140 iterations: its three lowest modes are lobe rotations, each
+lobe deforming under 0.01 and the screw axis within about 2 Å of the helix — one twist
+about the line joining the lobes and two perpendicular bends — and the bend holds
+the requested turn at 0.99. That is also the problem. Two rigid lobes turn
+against each other about almost any axis through the pivot, so over six modes a
+made-up axis `[1, 0, 0]` scored 0.991 as well, and the typical axis 0.992. The
+total only says the lobes can turn against each other. So the reply carries
+`typical_axis` (the same question over a fixed sweep of 64 axes through the same
+pivot) and `reads_as` says an axis is "singled out" only when its best single mode
+beats that median by 0.1: the fitted bend does (0.99 against 0.82), the made-up
+axis does not (0.73). Two controls say it can say no: one compact domain
+(ubiquitin) cut at 33/38, and an arbitrary split inside calmodulin's own N-lobe,
+both come back at a best mode of 0.13–0.28 with the screw axes 11–21 Å from the
+made-up pivot.
+
+The caveats that remain. With no `axis` it is fitted from the modes, so the
+overlap about it is a ceiling and the reply says so; naming the axis the design
+means is the test the modes did not write. The thresholds behind `kind` (twist
+above a cosine of 0.8 with the line between the lobes, bend below 0.5) and the
+0.7 and 0.1 in `reads_as` are rules of thumb, calibrated against nothing but
+these two proteins and a synthetic dumbbell, and were set after looking at them.
+Nothing here has been run on a
+design; a crystal and a test structure are not evidence about one. And it found a
+problem it does not fix: at the default step count calmodulin's modes are
+unconverged and its third-softest mode (eigenvalue 0.0098) is missing outright:
+asked for six at the default the list runs 0.0017, 0.0046, 0.032, 0.053, and
+0.0098 never appears. The block says NOT READ YET until
+`iterations` is raised to 140, and the default itself is unchanged.
+
 The numerics are in `web/src/core/modes.js` and are checked rather than
 trusted: `tools/check.mjs` builds the Hessian column by column out of the same
 matrix-vector product the solver uses, diagonalises it densely with the Jacobi

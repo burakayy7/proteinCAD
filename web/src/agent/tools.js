@@ -1871,6 +1871,9 @@ geometryTool('normal_modes', (args) => {
   if (args.modes !== undefined && args.modes !== null) request.modes = Number(args.modes);
   if (args.moving !== undefined && args.moving !== null) request.moving = args.moving;
   if (args.parts !== undefined && args.parts !== null) request.parts = args.parts;
+  // Passed through untouched: the action reads and refuses its own shape, so the
+  // Python tool and this one say the same words about a hinge written wrongly.
+  if (args.hinge !== undefined && args.hinge !== null) request.hinge = args.hinge;
   if (args.axis && typeof args.axis === 'object') request.axis = args.axis;
   if (args.cutoff !== undefined && args.cutoff !== null) request.cutoff = Number(args.cutoff);
   if (args.iterations !== undefined && args.iterations !== null) {
