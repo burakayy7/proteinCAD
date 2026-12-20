@@ -1,0 +1,22 @@
+{
+  "direction": [
+    -0.4632665950628388,
+    -0.838535917490665,
+    -0.28677792275029185
+  ],
+  "point": [
+    220.9809757630164,
+    236.4750657091556,
+    206.9988389587072
+  ],
+  "source": "the rotor",
+  "measured": true,
+  "rotor_fold": 10,
+  "axle_fold": 1,
+  "agreement": null,
+  "spread": 0.672,
+  "expected_period": 36.0,
+  "rotor_atoms": 5570,
+  "axle_atoms": 2104,
+  "total": 36
+}

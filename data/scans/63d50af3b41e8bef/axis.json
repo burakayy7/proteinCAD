@@ -1,0 +1,22 @@
+{
+  "direction": [
+    0.498214966771083,
+    0.36164912804772525,
+    0.7880303008562608
+  ],
+  "point": [
+    16.6698836689038,
+    -13.645136465324395,
+    -8.990619686800889
+  ],
+  "source": "the line joining the two centres (no symmetry found)",
+  "measured": false,
+  "rotor_fold": 1,
+  "axle_fold": 1,
+  "agreement": null,
+  "spread": null,
+  "expected_period": 0.0,
+  "rotor_atoms": 368,
+  "axle_atoms": 447,
+  "total": 36
+}

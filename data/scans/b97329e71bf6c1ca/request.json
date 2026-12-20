@@ -1,0 +1,19 @@
+{
+  "name": "motor_ring_c4.pdb",
+  "rotor": [
+    "B",
+    "C",
+    "D",
+    "E"
+  ],
+  "axle": [
+    "A"
+  ],
+  "step": 10.0,
+  "rise": {
+    "min": 0.0,
+    "max": 0.0,
+    "step": 1.0
+  },
+  "backend": "geometric"
+}

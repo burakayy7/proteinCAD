@@ -1,0 +1,24 @@
+{
+  "name": "d8_axle_rotor_c4_backbone.pdb",
+  "rotor": [
+    "B",
+    "D",
+    "F",
+    "H"
+  ],
+  "axle": [
+    "A",
+    "C",
+    "E",
+    "G",
+    "I",
+    "K",
+    "M",
+    "N",
+    "O",
+    "P"
+  ],
+  "step": 5.0,
+  "rise": null,
+  "backend": "geometric"
+}

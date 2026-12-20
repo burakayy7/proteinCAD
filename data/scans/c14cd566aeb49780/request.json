@@ -1,0 +1,21 @@
+{
+  "name": "6vwk.cif",
+  "rotor": [
+    "I",
+    "J",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S"
+  ],
+  "axle": [
+    "a"
+  ],
+  "step": 10.0,
+  "rise": null,
+  "backend": "geometric"
+}
