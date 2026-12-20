@@ -1,0 +1,176 @@
+# The core image: RFdiffusion3, ProteinMPNN, Boltz-1 and RPXDock, and nothing else.
+# (LigandMPNN is in it too, and is not a fifth thing: it ships inside
+# RFdiffusion3's package and adds four 10 MB checkpoints on a mount at run time.)
+#
+# What a machine pulls at boot when the boot mode is `split`. The other
+# Dockerfile beside this one is the image as it always was, with every engine in
+# it; it is neither used nor changed by this, and `deploy/aws/boot-mode.sh
+# classic` goes back to it without building or deploying anything.
+#
+# Small for one reason: **one torch**. Five of the classic image's layers are
+# three to five gigabytes each, and almost all of each is its own copy of torch
+# and the CUDA libraries. RFdiffusion3 and Boltz-1 both run on torch 2.11, and
+# ProteinMPNN runs on any, so it is installed once into the system interpreter
+# and the two environments sit on top of it with --system-site-packages.
+#
+# They are still two environments. RFdiffusion3 wants requests >= 2.33 and
+# Boltz-1 pins 2.32.3, and that is not the only disagreement.
+#
+# Before adding a model here: it is in every boot from then on. One that needs a
+# different torch does not belong here at all -- it belongs in an image of its
+# own, pulled when a job asks. See `PACKS` in colab_worker.py.
+
+# RPXDock, in a stage of its own because it is compiled and nothing else here needs
+# a compiler. No torch and no card, 330 MB, which is why it can be in every boot.
+# The same base as the image below, so the environment's interpreter is where it
+# was when it was made.
+FROM public.ecr.aws/docker/library/python:3.12-slim-bookworm AS rpxdock
+RUN apt-get update && apt-get install -y --no-install-recommends g++ ca-certificates
+COPY proteincad/colab_worker.py /app/colab_worker.py
+RUN python3 -m venv /opt/rpxdock/env \
+    && ( python3 /app/colab_worker.py setup --only rpxdock --skip-weights \
+           --rpxdock-python /opt/rpxdock/env/bin/python \
+         ; echo "rpxdock setup finished with $?" ) \
+    ; chmod -R a+rX /opt/rpxdock
+
+# From ECR's public mirror rather than Docker Hub, which rate-limits builds.
+FROM public.ecr.aws/docker/library/python:3.12-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    RFDIFFUSION_DIR=/opt/models/RFdiffusion \
+    PROTEINMPNN_DIR=/opt/models/ProteinMPNN
+
+# git for the ProteinMPNN checkout. The rest are shared libraries that rdkit and
+# numba load and a slim image does not have.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates libgomp1 libexpat1 libxrender1 libxext6 libsm6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The one torch, and before anything of ours is copied in, so that editing the
+# model code does not rebuild three gigabytes. The same build the classic image
+# gives RFdiffusion3, and for the same reason: a cu126 wheel runs on any driver
+# from 525 up.
+RUN python3 -m pip install torch==2.11.0+cu126 numpy \
+        --index-url https://download.pytorch.org/whl/cu126 \
+        --extra-index-url https://pypi.org/simple
+
+COPY proteincad/colab_worker.py /app/colab_worker.py
+COPY deploy/aws/worker/model_runner.py /app/model_runner.py
+
+# The version written above is RFdiffusion3's, and this is what stops it
+# drifting from the one colab_worker.py would install.
+RUN python3 -c "\
+import sys; sys.path.insert(0, '/app'); import torch, colab_worker as cw; \
+assert torch.__version__ == cw.RFD3_TORCH + '+' + cw.RFD3_CUDA, torch.__version__; \
+assert torch.version.cuda, 'this torch has no CUDA in it'"
+
+# ProteinMPNN, without the weights it checks into its own repository: the mount
+# brings those, and two copies is how a machine runs weights nobody published.
+RUN python3 -c "\
+import sys; sys.path.insert(0, '/app'); \
+from pathlib import Path; import colab_worker as cw; \
+cw.clone(Path(cw.DEFAULT_PROTEINMPNN), cw.PROTEINMPNN_GIT, 'protein_mpnn_run.py')" \
+    && rm -rf "$PROTEINMPNN_DIR/vanilla_model_weights" \
+              "$PROTEINMPNN_DIR/soluble_model_weights" \
+              "$PROTEINMPNN_DIR/ca_model_weights" \
+              "$PROTEINMPNN_DIR/.git" \
+    && mkdir -p "$PROTEINMPNN_DIR/vanilla_model_weights" \
+    && test -f "$PROTEINMPNN_DIR/protein_mpnn_run.py"
+
+# Each setup reports rather than raises, like the classic image's; the assertion
+# after it is what decides. The caches and the chmod are in the same layer
+# because a later one cannot reclaim an earlier one's space.
+RUN python3 -m venv --system-site-packages /opt/rfd3 \
+    && ( python3 /app/colab_worker.py setup --only rfd3 --skip-weights \
+           --rfd3-python /opt/rfd3/bin/python ; echo "rfd3 setup finished with $?" ) \
+    ; rm -rf /root/.cache /tmp/* ; chmod -R a+rX /opt/rfd3
+
+RUN { /opt/rfd3/bin/python -c "\
+import sys, torch, atomworks, lightning, hydra; \
+import rfd3.engine, rfd3.run_inference, rfd3.cli; \
+from rfd3.inference.input_parsing import DesignInputSpecification as D; \
+assert '/opt/rfd3/' not in torch.__file__, 'a second torch at ' + torch.__file__; \
+built = D.safe_init(dialect=2, length='40', symmetry={'id': 'C3'}).build(); \
+assert len(set(built.chain_id)) == 3, 'a C3 came back as %s' % set(built.chain_id); \
+from mpnn.inference_engines.mpnn import MPNNInferenceEngine; \
+from mpnn.model.mpnn import LigandMPNN; \
+LigandMPNN(); \
+print('rfd3 venv: torch', torch.__version__, 'shared | entry point imports, a spec builds, ' \
+      'LigandMPNN imports and builds')" ; } \
+    || { echo "!! RFdiffusion3's environment is incomplete. The reason is above, in the" ; \
+         echo "!! step that printed 'rfd3 setup finished with'." ; exit 1 ; }
+
+RUN python3 -m venv --system-site-packages /opt/boltz \
+    && ( python3 /app/colab_worker.py setup --only boltz --skip-weights \
+           --boltz-python /opt/boltz/bin/python ; echo "boltz setup finished with $?" ) \
+    ; rm -rf /root/.cache /tmp/* ; chmod -R a+rX /opt/boltz
+
+# `boltz.main` is the entry point a job executes, so importing it imports what a
+# job imports; `predict` is the command inside it, and its options are asked for
+# by name because a renamed one is a job that dies on its arguments.
+RUN { /opt/boltz/bin/python -c "\
+import torch, numpy, rdkit, pytorch_lightning, numba; \
+from importlib.metadata import version; \
+from boltz.main import predict; \
+assert '/opt/boltz/' not in torch.__file__, 'a second torch at ' + torch.__file__; \
+have = {o for p in predict.params for o in p.opts}; \
+want = {'--model', '--cache', '--out_dir', '--accelerator', '--devices', '--output_format', \
+        '--write_full_pae', '--recycling_steps', '--sampling_steps', '--diffusion_samples', \
+        '--step_scale', '--seed', '--num_workers', '--preprocessing-threads', '--no_kernels', \
+        '--override', '--use_potentials'}; \
+assert want <= have, 'boltz has no option %s' % sorted(want - have); \
+print('boltz venv: boltz', version('boltz'), '| torch', torch.__version__, 'shared')" ; } \
+    || { echo "!! Boltz-1's environment is incomplete. The reason is above, in the step" ; \
+         echo "!! that printed 'boltz setup finished with'." ; exit 1 ; }
+
+# RPXDock, from the stage at the top: an environment and nothing else.
+COPY --from=rpxdock /opt/rpxdock /opt/rpxdock
+
+# Asked the way a job asks, which imports what a job imports.
+RUN python3 -c "\
+import sys; sys.path.insert(0, '/app'); import colab_worker as cw; \
+engine = cw.RpxDockGenerator(python='/opt/rpxdock/env/bin/python'); \
+assert not engine.problems(), engine.problems(); \
+print('rpxdock:', cw.RPXDOCK_COMMIT[:12], engine.found)" \
+    || { echo "!! RPXDock's environment is incomplete. The reason is above, in the step" ; \
+         echo "!! that printed 'rpxdock setup finished with'." ; exit 1 ; }
+
+# ProteinMPNN's own imports, under the interpreter a job will use.
+RUN cd "$PROTEINMPNN_DIR" && python3 -c "import torch, numpy, protein_mpnn_utils"
+
+RUN mkdir -p /models/rfdiffusion3 /models/boltz1 /work \
+             /models/rpxdock/ilv_h /models/rpxdock/ailv_h \
+    && useradd --uid 1000 --create-home --shell /usr/sbin/nologin model \
+    && chown -R model:model /work
+
+ENV HOME=/work/home \
+    TMPDIR=/work/tmp \
+    XDG_CACHE_HOME=/work/cache \
+    TORCH_HOME=/work/cache/torch \
+    MPLCONFIGDIR=/work/cache/mpl \
+    PROTEINCAD_GENERATOR=rfdiffusion3 \
+    PROTEINCAD_FOLDER=none \
+    PROTEINCAD_RFD3_PYTHON=/opt/rfd3/bin/python \
+    PROTEINCAD_RFD3_WEIGHTS=/models/rfdiffusion3 \
+    PROTEINCAD_BOLTZ_PYTHON=/opt/boltz/bin/python \
+    PROTEINCAD_BOLTZ_WEIGHTS=/models/boltz1 \
+    PROTEINCAD_RPXDOCK_PYTHON=/opt/rpxdock/env/bin/python \
+    PROTEINCAD_RPXDOCK_TABLES=/models/rpxdock \
+    HF_HUB_OFFLINE=1 \
+    CUDA_CACHE_DISABLE=1
+
+# What it says it is has to be what it is: the worker on the host asks this
+# before it accepts a job.
+RUN python3 /app/model_runner.py --report | python3 -c "\
+import json, sys; said = json.load(sys.stdin); print(said); \
+assert said['engines'] == ['rfdiffusion3'] and said['predictors'] == ['boltz1'] \
+    and 'rpxdock' in said['tools'], said"
+
+USER 1000
+WORKDIR /work
+ENTRYPOINT ["python3", "/app/model_runner.py"]
+CMD ["/work/spec.json"]

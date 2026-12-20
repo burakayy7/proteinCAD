@@ -14,8 +14,8 @@
 > - [SERVERLESS-DEPLOY.md](SERVERLESS-DEPLOY.md) — **the one to deploy.**
 >   Cognito sign-in, a job queue, per-user quotas, results through short-lived
 >   links, and a GPU machine that is created for a job and destroyed after it,
->   all described in [cdk/](cdk/) as code. About **$1/month** when nobody is
->   using it.
+>   all described in [cdk/](cdk/) as code. A few dollars a month
+>   when nobody is using it.
 > - [PUBLIC-DEPLOY.md](PUBLIC-DEPLOY.md) — **superseded.** An always-on box
 >   running `server.py` behind Caddy, with no authentication at all. Kept for
 >   its reasoning and for the teardown.
@@ -28,8 +28,8 @@
 
 ## The short version
 
-**What changed in the app.** `ec2` is a third runner beside `mock` and
-`remote`. Colab is untouched — both can be configured at once, and the `on`
+**What changed in the app.** `ec2` is a runner beside `mock`, `remote` and the
+others. Colab is untouched — both can be configured at once, and the `on`
 menu beside **Run design** picks between them. The worker on the instance is
 the same `proteincad/colab_worker.py`; only *who turns the machine on* is
 different. Everything else is identical: the spec, the polling, all six
@@ -86,9 +86,8 @@ fire while somebody is logged in over ssh.
 **What was actually verified.** The Python and the lifecycle were tested end to
 end against a stand-in EC2 API with the real worker behind it: one
 `StartInstances` when a job needed it, a real design returned, one
-`StopInstances` when the idle window expired. 342 Python + 104 node checks
-pass, 56 of them new and covering the lifecycle, the error messages and the
-idle logic. **`setup.sh` has not been run against a real instance** — it is
+`StopInstances` when the idle window expired. The lifecycle, the error messages
+and the idle logic are covered by `tools/check_server.py`. **`setup.sh` has not been run against a real instance** — it is
 written, not proven. Run it with `--skip-models` first and see what it says.
 
 ---

@@ -148,13 +148,67 @@ settings = Settings(
     # config.json pointing at the old one. Check before a first deploy:
     #   host proteincad-login.auth.us-east-1.amazoncognito.com
     domain_prefix=context("domainPrefix", "proteincad-login"),
-    instance_type=context("instanceType", "g4dn.xlarge"),
+    # Which GPUs the Start button offers, in menu order; the first is the
+    # default. Every id must be in GPUS in proteincad/colab_worker.py, which
+    # is also what the IAM policy is built from -- synth refuses a name that
+    # is not, rather than deploying a menu the policy will not honour.
+    #
+    #   -c proteincad:instanceTypes=g4dn.xlarge        only the cheap one
+    #   -c proteincad:instanceTypes=g6.xlarge,g4dn.xlarge   g6 by default
+    instance_types=[piece for piece in
+                    context("instanceTypes", "g4dn.xlarge,g6.xlarge").split(",")
+                    if piece.strip()],
+    # And the machines with no card in them, which is a second fleet rather
+    # than a bigger menu: its own queue, its own launch template, its own
+    # record. Stage three (PLACER) is the only thing that runs on one, and
+    # the point of having one is to be able to score a site when no card is
+    # free -- or while the card is busy designing. Empty means this
+    # deployment has no CPU machine at all, which is what it had before.
+    #
+    #   -c proteincad:cpuInstanceTypes=c7i.2xlarge      one, the cheap one
+    #   -c proteincad:cpuInstanceTypes=                 none; nothing is made
+    #
+    # Note that a CPU machine is NOT the cheap way to score a site: PLACER is
+    # a second or two a model on a card against about a minute on eight
+    # cores, so a card is quicker *and* cheaper for the same ensemble. See
+    # CPUS in proteincad/colab_worker.py, which says so where somebody
+    # choosing a machine will read it.
+    cpu_instance_types=[piece for piece in
+                        context("cpuInstanceTypes",
+                                "c7i.2xlarge,c7i.4xlarge").split(",")
+                        if piece.strip()],
     ami_parameter=context("amiParameter", DLAMI),
-    root_volume_gb=context("rootVolumeGb", 100, int),
+    # 100 GB was the default until 2026-11-28 and it is no longer enough for
+    # the AMI plus the image.
+    #
+    # `amiParameter` ends in `-latest`, so AWS decides how much of this volume
+    # is gone before the machine starts, and the answer has been growing: the
+    # DLAMI now arrives with about 96 GB of a 100 GB volume used, 46 in /usr
+    # and 47 in /var. On a g-series box that does not matter, because the boot
+    # puts both docker's and containerd's roots on the instance store -- but a
+    # family with no instance store has only this volume, and the four-engine
+    # image needs around 45 GB there: containerd keeps the compressed blobs in
+    # its content store *as well as* the unpacked snapshots, so 18 GB
+    # downloaded becomes 18 plus 25 on disk.
+    #
+    # Costed per boot rather than per month, which is the only way it makes
+    # sense here: a machine lives minutes, so eighty extra gigabytes of gp3 is
+    # a fraction of a cent a boot against a g4dn hour at about fifty.
+    root_volume_gb=context("rootVolumeGb", 180, int),
     max_designs=context("maxDesigns", 8, int),
     daily_jobs=context("dailyJobs", 20, int),
     concurrent_jobs=context("concurrentJobs", 2, int),
     global_daily_jobs=context("globalDailyJobs", 100, int),
+    # Two tiers of allowance, because the GPU bill is the deployment owner's
+    # and the campaigns are anybody's. `owners` is a comma-separated list of
+    # email addresses -- the pool verifies and uniquifies those, so one cannot
+    # be claimed by somebody who does not hold it. Empty means no guest tier
+    # and one allowance for everybody, which is what this was before.
+    owners=context("owners", ""),
+    guest_daily_jobs=context("guestDailyJobs", 2, int),
+    guest_global_daily_jobs=context("guestGlobalDailyJobs", 10, int),
+    account_mb=context("accountMb", 5120, int),
+    guest_account_mb=context("guestAccountMb", 250, int),
     machine_starts=context("machineStarts", 5, int),
     global_daily_launches=context("globalDailyLaunches", 20, int),
     idle_minutes=context("idleMinutes", 15, int),

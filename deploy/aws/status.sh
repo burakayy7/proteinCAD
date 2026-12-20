@@ -100,7 +100,42 @@ case "$IMAGE" in
     note "A GPU machine would boot and shut straight back down."
     note "$HERE/worker/build.sh image        (~25 min, inside AWS)" ;;
   *) yes "step 2: image pinned"
-     note "$IMAGE" ;;
+     note "$IMAGE"
+     # And whether it is still the code on this disk. The image is the only
+     # part of a deploy that `cdk deploy` does not update -- it uploads the
+     # build context and stops -- so a stack can be completely up to date
+     # while every job runs model code from weeks ago. That is not a
+     # hypothetical: a standalone oligomer was refused for a reason the
+     # worker here no longer contains, and the answer was an image a
+     # fortnight older than the fix. Compared here because this is the
+     # cheapest place to find it out; a job finds out after booting a card.
+     DIGEST=${IMAGE##*@}
+     PUSHED=$(aws ecr describe-images --region "$REGION" \
+                --repository-name "$(basename "${IMAGE%@*}")" \
+                --image-ids imageDigest="$DIGEST" \
+                --query 'imageDetails[0].imagePushedAt' --output text 2>/dev/null || echo "")
+     WORKER="$ROOT/proteincad/colab_worker.py"
+     if [ -n "$PUSHED" ] && [ "$PUSHED" != "None" ] && [ -f "$WORKER" ] \
+        && command -v python3 >/dev/null 2>&1; then
+       STALE=$(PUSHED="$PUSHED" WORKER="$WORKER" python3 - <<'EOF' 2>/dev/null || true
+import datetime, os, pathlib
+pushed = datetime.datetime.fromisoformat(os.environ["PUSHED"]).timestamp()
+changed = pathlib.Path(os.environ["WORKER"]).stat().st_mtime
+if changed > pushed + 1:
+    days = (changed - pushed) / 86400
+    print("%.1f" % days)
+EOF
+)
+       if [ -n "$STALE" ]; then
+         no "the pinned image is older than proteincad/colab_worker.py here"
+         note "the model code was edited $STALE days after this image was built,"
+         note "so a cloud job runs the OLD code and can fail for reasons this"
+         note "copy has already fixed. Jobs now report which build ran them."
+         note "$HERE/worker/build.sh image        (~25 min; cdk deploy first)"
+       else
+         note "not older than the model code here"
+       fi
+     fi ;;
 esac
 
 # --- 3. the weights --------------------------------------------------------

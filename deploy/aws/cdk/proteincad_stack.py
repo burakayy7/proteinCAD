@@ -20,6 +20,7 @@ real money, and it creates nothing until somebody asks. `builders` is how the
 image and the weights get made without leaving AWS.
 """
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from aws_cdk import (
     aws_events as events,
     aws_events_targets as targets,
     aws_iam as iam,
+    aws_kms as kms,
     aws_lambda as lambda_,
     aws_s3 as s3,
     aws_s3_assets as s3assets,
@@ -47,6 +49,20 @@ from aws_cdk import (
 from constructs import Construct
 
 REPO = Path(__file__).resolve().parents[3]
+
+# The GPU catalogue, read from the code this stack deploys rather than copied
+# here. The IAM policy below is built from these ids, and `cloud_api.want_gpu`
+# refuses anything outside the same list -- so there is exactly one place that
+# decides which machines may exist, and a type cannot appear in the panel's
+# menu while the policy quietly refuses it.
+#
+# A synth-time import of the application package, which is unusual in a CDK
+# app and is the point: a stack that cannot see the catalogue it is supposed
+# to authorise should fail here, where somebody is reading the output, rather
+# than deploy a policy that disagrees with the code.
+sys.path.insert(0, str(REPO))
+from proteincad.cloud_api import CPU_FLEET, FLEETS, GPU_FLEET   # noqa: E402
+from proteincad.colab_worker import CPUS_BY_ID, GPUS_BY_ID, MACHINES_BY_ID  # noqa: E402
 
 # The Deep Learning **Base** AMI: the NVIDIA driver, Docker and the container
 # toolkit, and none of the frameworks -- which is the whole of what this needs,
@@ -81,6 +97,33 @@ NOT_IN_THE_BUNDLE = [
 # tools/check_stack.py holds the two together so they cannot drift apart.
 DEADMAN_MINUTES = 90
 
+# Two different numbers about the same image, because conflating them is how
+# the progress line came to promise 25 GB while the disk needed about twice
+# that.
+#
+# IMAGE_DOWNLOAD_GB is what comes over the network, which is what the boot
+# tells the panel it is doing: ECR reports the four-engine image at 18 GB
+# compressed, against 9.7 for October's two-engine one. PLACER and
+# RFdiffusionAA are most of the difference -- each brings its own interpreter,
+# its own torch and its own copy of the CUDA wheels. RFdiffusion3 is a fifth
+# environment of the same kind and about three gigabytes more compressed, which
+# is an ESTIMATE: the image with it in has not been built. Read the real figure
+# off ECR after the first build and put it here.
+#
+# IMAGE_DISK_GB is what has to be free where the layers land, and it is not the
+# unpacked size either: containerd keeps the compressed blob in its content
+# store *as well as* the unpacked snapshot, so 18 GB downloaded occupied 18
+# plus about 25. Generous on purpose -- being wrong high costs a boot that says
+# so in ten seconds, being wrong low costs one that dies in twenty minutes with
+# the log on a disk that is about to stop existing.
+IMAGE_DOWNLOAD_GB = 21
+IMAGE_DISK_GB = 55
+
+# The same for the core image. An ESTIMATE until it has been built: one torch
+# with its CUDA libraries, and two environments on top of it. Read the real
+# figure off ECR after the first build and put it here.
+CORE_DOWNLOAD_GB = 5
+
 BUILD_CONTEXT = [
     ".git", ".git/**", ".github", ".github/**",
     "web", "web/**", "data", "data/**", "notebooks", "notebooks/**",
@@ -91,6 +134,25 @@ BUILD_CONTEXT = [
 ]
 
 
+# EC2 refuses a launch whose user data is over this, before encoding. The boot
+# script reached 15,853 of it with its comments in, so the next dozen lines of
+# anything would have stopped every machine from starting -- and nothing in a
+# deploy says so, because the template itself is perfectly valid.
+USER_DATA_LIMIT = 16_384
+
+
+def without_comments(script: str) -> str:
+    """The boot script as a machine needs it. The comments are for whoever reads
+    this file, they are more than half of it, and they stay here.
+
+    Whole-line comments only, and never a `#!`: one of those is the first line
+    of a script the boot writes out.
+    """
+    return "\n".join(line for line in script.splitlines()
+                     if line.strip() and (not line.lstrip().startswith("#")
+                                          or line.startswith("#!"))) + "\n"
+
+
 @dataclass
 class Settings:
     origin: str
@@ -98,13 +160,34 @@ class Settings:
     dev_origins: list
     app_path: str
     domain_prefix: str
-    instance_type: str
+    # Which GPUs this deployment may start, in menu order. The first is what
+    # Start uses when nobody picks one, so the cheapest belongs first.
+    instance_types: list
+    # And which machines with no card in them, same rules. Empty means this
+    # deployment has no CPU fleet: no second queue, no second launch template,
+    # no CPU types in the menu and nothing in the IAM policy that would let
+    # one be started. That is what every deployment before this feature is,
+    # and it stays a one-line way back to it.
+    cpu_instance_types: list
     ami_parameter: str
     root_volume_gb: int
     max_designs: int
     daily_jobs: int
     concurrent_jobs: int
     global_daily_jobs: int
+    # Who gets the allowance above, and what everybody else gets instead.
+    # The agent is why this exists: a person clicking Run submits a job every
+    # few minutes and an agent submits one whenever its loop decides to, and
+    # the GPU bill belongs to whoever deployed this rather than to whoever is
+    # driving. Empty `owners` means no guest tier and one allowance for all.
+    owners: str
+    guest_daily_jobs: int
+    guest_global_daily_jobs: int
+    # What an account may keep with it -- campaigns, and nothing else large --
+    # in megabytes. Owners and guests differ for the reason the job allowances
+    # do: the storage bill is the deployment owner's, and sign-up may be open.
+    account_mb: int
+    guest_account_mb: int
     machine_starts: int
     global_daily_launches: int
     idle_minutes: int
@@ -151,6 +234,83 @@ class Settings:
                     f"Use http://localhost:{origin.rsplit(':', 1)[-1]} instead, or https.")
             cleaned.append(origin)
         self.dev_origins = cleaned
+
+        # Every offered instance type has to be in the catalogue, because the
+        # catalogue is what tells the panel its price, its card and which
+        # engines it can run -- and because `cloud_api.want_gpu` drops
+        # anything it does not recognise, so a typo here would be a menu entry
+        # that silently never appears. Refused at synth, where the message can
+        # name the mistake.
+        cleaned = [piece.strip() for piece in self.instance_types if piece.strip()]
+        unknown = [name for name in cleaned if name not in GPUS_BY_ID]
+        if unknown:
+            raise ValueError(
+                f"instanceTypes names {', '.join(unknown)}, which "
+                f"{'is' if len(unknown) == 1 else 'are'} not in the GPU catalogue. "
+                f"This build knows {', '.join(sorted(GPUS_BY_ID))}. Add an entry to "
+                "GPUS in proteincad/colab_worker.py first -- the panel, the agent and "
+                "this policy are all built from it.")
+        if not cleaned:
+            raise ValueError(
+                "instanceTypes is empty, so this deployment could not start a GPU at "
+                f"all. Name at least one of {', '.join(sorted(GPUS_BY_ID))}.")
+        # Deduplicated, first mention winning, so the default stays the first
+        # thing written and a repeated id cannot widen the IAM condition.
+        self.instance_types = list(dict.fromkeys(cleaned))
+
+        # The same check for the cardless half of the catalogue, and the same
+        # reason: the IAM policy is built from these ids and the panel reads
+        # their price and their core count out of the catalogue. Empty is
+        # allowed here and refused above -- a deployment with no GPU could not
+        # design anything, and a deployment with no CPU machine is every
+        # deployment of this until now.
+        cleaned = [piece.strip() for piece in self.cpu_instance_types if piece.strip()]
+        unknown = [name for name in cleaned if name not in CPUS_BY_ID]
+        if unknown:
+            raise ValueError(
+                f"cpuInstanceTypes names {', '.join(unknown)}, which "
+                f"{'is' if len(unknown) == 1 else 'are'} not in the CPU catalogue. "
+                f"This build knows {', '.join(sorted(CPUS_BY_ID))}. "
+                + (f"{unknown[0]} is a GPU type -- those go in instanceTypes. "
+                   if unknown[0] in GPUS_BY_ID else "")
+                + "Add an entry to CPUS in proteincad/colab_worker.py first: the "
+                "panel, the agent and this policy are all built from it.")
+        self.cpu_instance_types = list(dict.fromkeys(cleaned))
+
+        # The container memory limit has to fit the smallest machine on offer,
+        # or every job on that one dies in the Docker daemon rather than in
+        # anything that can explain itself. Both fleets, because the limit is
+        # one number written into both templates and a job on the CPU lane is
+        # run under the same `docker run --memory`.
+        smallest = min(MACHINES_BY_ID[name]["ram_gb"]
+                       for name in self.instance_types + self.cpu_instance_types)
+        asked = self.job_memory.strip().lower()
+        if asked.endswith("g") and asked[:-1].isdigit() and int(asked[:-1]) > smallest - 2:
+            raise ValueError(
+                f"jobMemory is {self.job_memory} but the smallest instance type offered "
+                f"has {smallest} GB of RAM, and the host needs a couple of those for "
+                f"itself. Lower jobMemory, or stop offering the small machine.")
+
+    @property
+    def default_instance_type(self) -> str:
+        """What Start creates when nobody chooses."""
+        return self.instance_types[0]
+
+    @property
+    def default_cpu_instance_type(self) -> str:
+        """The same, for the fleet with no cards in it."""
+        return self.cpu_instance_types[0] if self.cpu_instance_types else ""
+
+    @property
+    def has_cpu_fleet(self) -> bool:
+        """Is there a second, cardless fleet at all?
+
+        One question asked in six places -- the queue, the template, the two
+        Lambdas' environment, the IAM policy and the outputs -- so it is a
+        property rather than a truthiness test repeated six times with six
+        chances to disagree.
+        """
+        return bool(self.cpu_instance_types)
 
     @property
     def app_url(self) -> str:
@@ -245,8 +405,15 @@ class ProteincadStack(Stack):
             # The browser fetches results through a presigned link, which is a
             # cross-origin GET to this bucket. Without this rule the link is
             # valid and the fetch still fails, which reads as an expired link.
+            #
+            # POST is for the other direction: a campaign kept with an account
+            # is uploaded by the browser itself, with a presigned POST that the
+            # api function signed. The upload carries its own size ceiling in
+            # the signed policy, so allowing the method grants nothing a
+            # signature did not.
             cors=[s3.CorsRule(
-                allowed_methods=[s3.HttpMethods.GET, s3.HttpMethods.HEAD],
+                allowed_methods=[s3.HttpMethods.GET, s3.HttpMethods.HEAD,
+                                 s3.HttpMethods.POST],
                 allowed_origins=self.settings.origins,
                 allowed_headers=["*"],
                 max_age=3000,
@@ -313,6 +480,41 @@ class ProteincadStack(Stack):
                                 "target", "hotspots", "designs", "command", "source"],
         )
 
+        # API keys that people chose to keep with their account.
+        #
+        # Its own table and its own key, rather than rows in the jobs table,
+        # for one reason: the GPU worker, the submit function and the waker all
+        # hold dynamodb grants on the jobs table, and a table they could read
+        # would be a table of other people's secrets sitting next to a machine
+        # that runs third-party model code. This one is granted to the `api`
+        # function alone.
+        #
+        # The values in it are sealed with the key below, and only `api` may
+        # use that key, so even a role that was wrongly given this table could
+        # read nothing from it. Both are asserted against the rendered template
+        # by tools/check_stack.py.
+        self.accounts = dynamodb.Table(
+            self, "Accounts",
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            # No time_to_live_attribute: a key kept for an account stays until
+            # the person forgets it, which is the whole feature.
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=True),
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        self.account_key = kms.Key(
+            self, "AccountKey",
+            alias="alias/proteincad-accounts",
+            description="seals the API keys people keep with their proteinCAD account",
+            enable_key_rotation=True,
+            # RETAIN, because deleting this key makes every sealed value
+            # unreadable for good, and a stack teardown is the wrong moment to
+            # discover that.
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+
         self.dead_letters = sqs.Queue(
             self, "DeadLetters",
             retention_period=Duration.days(14),
@@ -334,6 +536,28 @@ class ProteincadStack(Stack):
             # twice -- which is the one thing worth looking at by hand.
             dead_letter_queue=sqs.DeadLetterQueue(max_receive_count=2, queue=self.dead_letters),
         )
+
+        # The lane for work that needs no card: stage three, and nothing else.
+        #
+        # A second queue rather than a filter on the first, because a queue is
+        # the only thing that decides who may claim a message. One queue and
+        # two shapes of machine means a cardless machine claiming a design
+        # job -- boot, claim, fail, delete -- which is the most expensive way
+        # there is to discover that a c7i has no GPU. The asymmetry is in who
+        # drains what: a GPU machine drains both of these, a CPU machine only
+        # this one.
+        #
+        # Same dead-letter queue, same visibility timeout, same retention:
+        # the work is the same work, and a stage-three job that kills a worker
+        # twice is worth looking at in exactly the same place.
+        self.cpu_queue = sqs.Queue(
+            self, "CpuJobQueue",
+            visibility_timeout=Duration.seconds(900),
+            retention_period=Duration.days(1),
+            enforce_ssl=True,
+            dead_letter_queue=sqs.DeadLetterQueue(max_receive_count=2,
+                                                  queue=self.dead_letters),
+        ) if self.settings.has_cpu_fleet else None
 
         # The worker's own code, so a machine that exists for twenty minutes
         # has something to run without anybody logging into it. `cdk deploy`
@@ -359,6 +583,46 @@ class ProteincadStack(Stack):
             parameter_name="/proteincad/image",
             string_value="REPLACE-ME-WITH-A-DIGEST",
             description="the model image every GPU machine pulls at boot",
+        )
+
+        # ---- the switch between two ways of booting --------------------
+        #
+        # Parameters rather than context values, so that going back is a
+        # command and not a deploy. See deploy/aws/boot-mode.sh. `classic` is
+        # what a fresh stack says, and what a machine that cannot read this
+        # does: one image with everything in it, pulled at boot, exactly as it
+        # was before there was a second way.
+        self.boot_mode = ssm.StringParameter(
+            self, "BootMode",
+            parameter_name="/proteincad/boot-mode",
+            string_value="classic",
+            description="classic: one image at boot. split: the core image, the rest on demand",
+        )
+        # Whether a machine installs the root helper that ends it. On, because
+        # without one nothing has ever ended a machine but the dead-man switch.
+        self.power_helper = ssm.StringParameter(
+            self, "PowerHelper",
+            parameter_name="/proteincad/power-helper",
+            string_value="on",
+            description="on: a root service acts on the worker's flags. off: sudo only, as before",
+        )
+        self.core_pointer = ssm.StringParameter(
+            self, "CoreImagePointer",
+            parameter_name="/proteincad/image-core",
+            string_value="REPLACE-ME-WITH-A-DIGEST",
+            description="the small image a machine pulls at boot when the mode is split",
+        )
+        # A repository of its own, and that is the load-bearing part. The other
+        # one keeps its last three images: a few core builds pushed into it
+        # would prune the classic image, which is the thing `classic` goes back
+        # to.
+        self.core_images = ecr.Repository(
+            self, "CoreImage",
+            repository_name="proteincad-core",
+            image_scan_on_push=True,
+            removal_policy=RemovalPolicy.RETAIN,
+            lifecycle_rules=[ecr.LifecycleRule(
+                max_image_count=3, description="keep the last three builds")],
         )
 
         self.images = ecr.Repository(
@@ -504,11 +768,31 @@ class ProteincadStack(Stack):
         profile = iam.CfnInstanceProfile(
             self, "WorkerProfile", roles=[self.worker_role.role_name])
 
-        self.launch_template = ec2.CfnLaunchTemplate(
-            self, "WorkerLaunchTemplate",
-            launch_template_name=f"{self.stack_name}-gpu",
+        self.launch_template = self.worker_template(GPU_FLEET, profile)
+        # One template per fleet, and the template is what makes a machine a
+        # GPU machine or a CPU one -- not the instance type RunInstances
+        # names. The boot script inside it carries the queue the machine will
+        # drain, the record it will write and the fleet it will call itself,
+        # so the three can never be mixed up by passing the wrong string to a
+        # launch: a CPU type launched from this template would still be a GPU
+        # machine draining the GPU lane, which is why IAM pins the pair.
+        self.cpu_launch_template = (
+            self.worker_template(CPU_FLEET, profile)
+            if self.settings.has_cpu_fleet else None)
+
+    def worker_template(self, of: str, profile) -> ec2.CfnLaunchTemplate:
+        """The description of one fleet's machine."""
+        cpu = of == CPU_FLEET
+        return ec2.CfnLaunchTemplate(
+            self, "CpuWorkerLaunchTemplate" if cpu else "WorkerLaunchTemplate",
+            launch_template_name=f"{self.stack_name}-{of}",
             launch_template_data=ec2.CfnLaunchTemplate.LaunchTemplateDataProperty(
-                instance_type=self.settings.instance_type,
+                # The default, and only the default: RunInstances overrides
+                # this with whatever was chosen at the Start button. It still
+                # matters -- a launch that names no type gets this one -- so
+                # it is the cheapest rather than an arbitrary member.
+                instance_type=(self.settings.default_cpu_instance_type if cpu
+                               else self.settings.default_instance_type),
                 # Resolved when this is deployed, not when it is written: an
                 # AMI id hardcoded here would be stale within weeks and wrong
                 # in every other region.
@@ -547,18 +831,19 @@ class ProteincadStack(Stack):
                         ),
                     ),
                 ],
-                user_data=Fn.base64(self.boot_script()),
+                user_data=Fn.base64(without_comments(self.boot_script(of))),
                 tag_specifications=[
                     ec2.CfnLaunchTemplate.TagSpecificationProperty(
                         resource_type=kind,
-                        tags=[CfnTag(key="Name", value="proteincad-gpu"),
-                              CfnTag(key="proteincad:role", value="worker")])
+                        tags=[CfnTag(key="Name", value=f"proteincad-{of}"),
+                              CfnTag(key="proteincad:role", value="worker"),
+                              CfnTag(key="proteincad:fleet", value=of)])
                     for kind in ("instance", "volume")
                 ],
             ),
         )
 
-    def boot_script(self) -> str:
+    def boot_script(self, of: str = GPU_FLEET) -> str:
         """What a brand new machine does with its first ninety seconds.
 
         In order: put the instance store to work, point Docker at it, pull the
@@ -566,7 +851,46 @@ class ProteincadStack(Stack):
         weights -- those arrive when a job or a button asks for one, which is
         the difference between a machine that boots in a minute and one that
         boots in twenty.
+
+        One script, two fleets, and four things differ: which queue the worker
+        drains, which record it writes its progress into, what it calls
+        itself, and whether an instance store is expected. Everything else --
+        the dead-man switch, the image pull, the user, the sudoers line -- is
+        the same because the worker is the same.
         """
+        fleet = FLEETS[of]
+        # Where this machine's progress goes. Spelled out in bash rather than
+        # imported, so it has to agree with `cloud_api.machine_key` -- which
+        # is why it comes from the same table rather than from a literal here.
+        record = fleet["pk"]
+        # Its own lane, plus -- for a machine with a card -- the cardless
+        # fleet's, which it can also drain and will finish fifty times
+        # faster. The worker reads these by the same names the Lambda does
+        # and works out its lanes from which of them it was given.
+        lanes = {
+            "PROTEINCAD_QUEUE": (self.cpu_queue.queue_url if of == CPU_FLEET
+                                 else self.queue.queue_url),
+            "PROTEINCAD_FLEET": of,
+        }
+        if of == GPU_FLEET and self.cpu_queue is not None:
+            lanes["PROTEINCAD_CPU_QUEUE"] = self.cpu_queue.queue_url
+        lane_lines = "\n".join(f"{name}={value}" for name, value in lanes.items())
+        # Does every machine this template may become have a local disk? The
+        # g-series all do; c7i does not, and on those /mnt/fast is a directory
+        # on the root volume -- which is fine for stage three (PLACER has no
+        # weights to put anywhere) and must not be reported as a fault.
+        expects_nvme = all(
+            MACHINES_BY_ID[name]["nvme_gb"] > 0
+            for name in (self.settings.cpu_instance_types if of == CPU_FLEET
+                         else self.settings.instance_types))
+        # A cardless machine runs stage three and nothing else, and PLACER is in
+        # the classic image, so there is only one way for it to boot.
+        ways = "" if of == CPU_FLEET else f"""
+WANTED=$(read_parameter {self.boot_mode.parameter_name})
+CORE=$(read_parameter {self.core_pointer.parameter_name})
+case "$CORE" in ""|None|*REPLACE*|*:latest) CORE="" ;; esac
+[ "$WANTED" = "split" ] && [ -n "$CORE" ] && MODE=split
+"""
         return f"""#!/bin/bash
 set -uxo pipefail
 exec > >(tee /var/log/proteincad-boot.log | logger -t proteincad) 2>&1
@@ -593,12 +917,52 @@ say() {{
 {{":s":{{"S":"booting"}},":h":{{"N":"$(date +%s)"}},":g":{{"S":"$2"}},":n":{{"N":"$1"}},":t":{{"N":"$STEPS"}}}}
 JSON
   aws dynamodb update-item --region "$REGION" --table-name "$TABLE" \
-    --key '{{"pk":{{"S":"MACHINE"}},"sk":{{"S":"STATE"}}}}' \
+    --key '{{"pk":{{"S":"{record}"}},"sk":{{"S":"STATE"}}}}' \
     --update-expression 'SET #s = :s, #h = :h, #g = :g, #n = :n, #t = :t' \
     --expression-attribute-names \
       '{{"#s":"state","#h":"heartbeat","#g":"stage","#n":"step","#t":"steps"}}' \
     --expression-attribute-values file:///tmp/proteincad-say.json \
     || echo "!! could not report progress (the boot carries on)"
+}}
+
+# A boot that cannot go on, said where somebody will read it.
+#
+# The counterpart to `say`, and the thing whose absence cost an afternoon on
+# 2026-11-28: the image pull hit a full disk, the script echoed `image pull
+# failed` into a log file on a machine that was thirty seconds from not
+# existing, and the panel showed `booting -- downloading the model software`
+# until the instance vanished. Nothing anywhere said why, the job stayed in the
+# queue, and the only way to find out was to catch the machine with SSM before
+# it went. `failed` is a state the panel already knows how to show -- "the
+# launch did not work, and why is in the record" -- so this puts the why in the
+# record first and goes second.
+die() {{
+  echo "!! $1"
+  kill $BEAT 2>/dev/null || true
+  # Quotes stripped rather than escaped: this string is about to be a JSON
+  # value inside a heredoc inside a bash script inside a Python f-string, and
+  # the one thing worse than a boot that fails without saying why is a boot
+  # whose explanation is rejected as malformed JSON.
+  #
+  # Through `tr` rather than ${{1//.../}} because this is that f-string: a
+  # backslash written here to escape the quote for bash is gone by the time
+  # bash sees it, leaving `${{1//"/}}` and a script that will not parse. The
+  # same trap the progress reporter above fell into. `tools/check_stack.py`
+  # runs `bash -n` over the rendered script, which is what caught it.
+  WHY=$(printf '%s' "$1" | tr -d '"')
+  cat > /tmp/proteincad-die.json <<JSON
+{{":s":{{"S":"failed"}},":h":{{"N":"$(date +%s)"}},":e":{{"S":"$WHY"}},":g":{{"S":"the boot stopped"}}}}
+JSON
+  aws dynamodb update-item --region "$REGION" --table-name "$TABLE" \
+    --key '{{"pk":{{"S":"{record}"}},"sk":{{"S":"STATE"}}}}' \
+    --update-expression 'SET #s = :s, #h = :h, #e = :e, #g = :g' \
+    --expression-attribute-names \
+      '{{"#s":"state","#h":"heartbeat","#e":"error","#g":"stage"}}' \
+    --expression-attribute-values file:///tmp/proteincad-die.json \
+    || echo "!! could not report the failure either"
+  shutdown -c || true
+  shutdown -h now
+  exit 1
 }}
 
 # A heartbeat for the length of the boot.
@@ -618,7 +982,7 @@ beat() {{
 {{":h":{{"N":"$(date +%s)"}}}}
 JSON
     aws dynamodb update-item --region "$REGION" --table-name "$TABLE" \
-      --key '{{"pk":{{"S":"MACHINE"}},"sk":{{"S":"STATE"}}}}' \
+      --key '{{"pk":{{"S":"{record}"}},"sk":{{"S":"STATE"}}}}' \
       --update-expression 'SET #h = :h' \
       --expression-attribute-names '{{"#h":"heartbeat"}}' \
       --expression-attribute-values file:///tmp/proteincad-beat.json >/dev/null 2>&1
@@ -627,6 +991,23 @@ JSON
 }}
 beat &
 BEAT=$!
+
+# Where the time goes, in seconds since power-on. Written into the machine
+# record by the worker, because "did that make it faster" has only ever been
+# answered by guessing.
+TIMES=""
+mark() {{ TIMES="$TIMES${{TIMES:+,}}$1=$(cut -d. -f1 /proc/uptime)"; }}
+mark start
+
+# How to boot, from parameters rather than from this script, so that changing it
+# is not a deploy. A parameter that cannot be read is the old way.
+read_parameter() {{
+  aws ssm get-parameter --region "$REGION" --name "$1" \
+    --query Parameter.Value --output text 2>/dev/null
+}}
+MODE=classic
+{ways}
+echo "boot mode: $MODE"
 
 # --- the dead-man switch -----------------------------------------------
 # First, before anything that could hang. One thing ends a GPU machine: the
@@ -677,24 +1058,65 @@ fi
 if mountpoint -q /mnt/fast; then
   echo "scratch is on the instance store: $(df -h /mnt/fast | tail -1)"
 else
-  # Not fatal -- a small job may well fit -- but it is the difference between
-  # 116 GB that costs nothing and whatever is left of the root volume, and it
-  # is the first thing to look at when a run dies for no visible reason.
-  echo "!! /mnt/fast is NOT on the instance store; falling back to the root volume"
-  echo "!! $(df -h /mnt/fast | tail -1)"
+  # Not fatal -- a small job may well fit -- but on a machine that is supposed
+  # to have a local disk it is the difference between 116 GB that costs
+  # nothing and whatever is left of the root volume, and it is the first thing
+  # to look at when a run dies for no visible reason.
+  #
+  # On a fleet whose machines have no instance store at all (c7i and most
+  # other current CPU families are EBS-only) this is the expected shape of the
+  # machine rather than a fault, and saying "!!" about it would send the next
+  # person reading a boot log after a disk that was never specified.
+  echo "{'!! /mnt/fast is NOT on the instance store; falling back to the root volume' if expects_nvme else 'no instance store on this family, as expected; /mnt/fast is on the root volume'}"
+  echo "{'!! ' if expects_nvme else ''}$(df -h /mnt/fast | tail -1)"
 fi
 mkdir -p /mnt/fast/docker /mnt/fast/weights /mnt/fast/work
+mark disk
 
 # --- docker onto it ----------------------------------------------------
-# The image is around twenty-five gigabytes unpacked -- it doubled when ESM3
-# arrived. On the root volume that is more than the DLAMI leaves free, which is
-# exactly how a boot came to die mid-pull; here it is a fifth of a disk that
-# costs nothing and dies with the instance.
+# The image is around forty gigabytes unpacked -- it doubled when ESM3 arrived
+# and grew again with Proteina-Complexa, which brings a second Python and a
+# second torch. On the root volume that is far more than the DLAMI leaves free,
+# which is exactly how a boot came to die mid-pull; here it is a third of a disk
+# that costs nothing and dies with the instance. A build made with
+# --build-arg WITH_PROTEINA=0 is about fifteen gigabytes less.
 say 2 "setting up the container runtime"
 systemctl stop docker docker.socket containerd 2>/dev/null
 mkdir -p /etc/docker
 echo '{{"data-root": "/mnt/fast/docker"}}' > /etc/docker/daemon.json
+
+# And `data-root` is not enough, which is the second time this machine has been
+# caught by the same question with a different answer.
+#
+# Docker now defaults to the *containerd image store*. Under it `data-root`
+# still governs volumes and container metadata, but image layers -- all 25 GB
+# of them -- go to containerd's own root, /var/lib/containerd, on the 100 GB
+# root volume the DLAMI has already filled. `docker info` tells you which store
+# is in use, in one word that is easy to read past: `overlayfs` is the
+# containerd snapshotter, `overlay2` is the classic driver that obeys
+# data-root. On 2026-11-28, sixteen minutes into a boot that was reporting
+# healthy `Pull complete` lines:
+#
+#     Docker Root Dir: /mnt/fast/docker     <- what we asked for
+#     Storage Driver: overlayfs             <- which is why it did not matter
+#     du -sm /mnt/fast/docker  ->  0        <- nothing ever went there
+#     /dev/root  97G  96G  1.3G  99% /      <- where it went instead
+#
+# and the pull died of a full disk with `image pull failed` as its whole
+# explanation. The October image was 9.7 GB compressed and fitted in the
+# headroom; the four-engine image is 18 GB and does not.
+#
+# Bind-mounting the path rather than editing /etc/containerd/config.toml on
+# purpose. The DLAMI's config carries the nvidia runtime, so rewriting the file
+# means owning that too; and a bind is right whichever store docker picks --
+# if a future docker goes back to honouring data-root this is an empty
+# directory nothing ever writes to.
+mkdir -p /mnt/fast/containerd
+mount --bind /mnt/fast/containerd /var/lib/containerd \
+  || echo "!! could not put containerd's root on the local disk"
+systemctl start containerd 2>/dev/null
 systemctl start docker
+mark docker
 
 # --- the image ---------------------------------------------------------
 IMAGE=$(aws ssm get-parameter --region "$REGION" --name {self.image_pointer.parameter_name} \
@@ -704,10 +1126,54 @@ case "$IMAGE" in
     echo "no pinned image in SSM -- run deploy/aws/worker/build.sh image"
     shutdown -c || true; shutdown -h now; exit 1;;
 esac
-say 3 "downloading the model software, about 15 GB"
+# Where will the layers actually land, and is there room for them? Asked of
+# docker rather than assumed, because assuming is what cost the boot described
+# above. Ten seconds here against twenty minutes of pulling into a disk that
+# was never going to hold it.
+DRIVER=$(docker info 2>/dev/null | sed -n 's/^ *Storage Driver: *//p')
+ROOTDIR=$(docker info 2>/dev/null | sed -n 's/^ *Docker Root Dir: *//p')
+case "$DRIVER" in
+  overlay2|"") LANDS="${{ROOTDIR:-/var/lib/docker}}" ;;
+  *)           LANDS=/var/lib/containerd ;;
+esac
+FREE=$(df -BG --output=avail "$LANDS" 2>/dev/null | tail -1 | tr -dc '0-9')
+echo "storage driver '$DRIVER', data-root '$ROOTDIR'"
+echo "image layers land in $LANDS, which has ${{FREE:-?}} GB free"
+
+# The small image, when that is what was asked for -- and if it will not come,
+# the one that always has. A broken core image costs a slow boot, not a machine.
+if [ "$MODE" = "split" ]; then
+  say 3 "downloading the core models, about {CORE_DOWNLOAD_GB} GB"
+  aws ecr get-login-password --region "$REGION" | docker login --username AWS \
+    --password-stdin "${{CORE%%/*}}"
+  if docker pull "$CORE"; then
+    echo "the core image is here; $IMAGE is fetched if a job needs it"
+  else
+    echo "!! the core image did not download -- booting the classic way instead"
+    MODE=classic
+  fi
+fi
+
+# Everything from here to `fi` is the classic boot, unchanged.
+if [ "$MODE" = "classic" ]; then
+if [ -n "$FREE" ] && [ "$FREE" -lt {IMAGE_DISK_GB} ]; then
+  die "the model image needs about {IMAGE_DISK_GB} GB of disk -- {IMAGE_DOWNLOAD_GB} GB of \
+compressed layers which containerd keeps, plus the unpacked copy -- and the disk it would be \
+written to -- $LANDS, on $(df -h --output=source "$LANDS" | tail -1) -- has only $FREE GB free. \
+Docker is using the '$DRIVER' store, so image layers go there rather than to the data-root at \
+$ROOTDIR. This is a boot problem, not a job problem: nothing was wrong with the job."
+fi
+
+say 3 "downloading the model software, about {IMAGE_DOWNLOAD_GB} GB"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS \
   --password-stdin "${{IMAGE%%/*}}"
-docker pull "$IMAGE" || {{ echo "image pull failed"; shutdown -c || true; shutdown -h now; exit 1; }}
+docker pull "$IMAGE" || die "the model image did not finish downloading. $LANDS now has \
+$(df -BG --output=avail "$LANDS" 2>/dev/null | tail -1 | tr -dc '0-9') GB free of the \
+{IMAGE_DISK_GB} GB the image needs; a pull that stops partway through is almost \
+always that. The whole log is on this machine at /var/log/proteincad-boot.log, which stops \
+existing with it."
+fi
+mark image
 
 # --- a way in, for when a boot goes wrong ------------------------------
 # The instance role carries AmazonSSMManagedInstanceCore, so
@@ -728,9 +1194,50 @@ usermod -aG docker proteincad
 aws s3 sync --region "$REGION" "s3://$BUCKET/code/" /opt/proteincad/src
 python3 -m pip install --quiet boto3 2>/dev/null
 
+# --- the root helper ---------------------------------------------------
+# What ends this machine, and what puts off the dead-man switch. The worker
+# cannot do either itself: it runs with NoNewPrivileges, under which sudo does
+# not work, and several of the other protections on its unit imply that flag
+# whether or not it is written. So it leaves a file and this, which is root and
+# does exactly two things, acts on it. /sbin/shutdown is still all it may do.
+#
+#     deploy/aws/boot-mode.sh power off     boots without it, as before
+CONTROL=""
+if [ "$(read_parameter {self.power_helper.parameter_name})" != "off" ]; then
+  mkdir -p /mnt/fast/ctl
+  cat > /usr/local/sbin/proteincad-power <<'POWER'
+#!/bin/bash
+while sleep 2; do
+  if [ -e /mnt/fast/ctl/poweroff ]; then
+    shutdown -c
+    shutdown -h now
+    exit 0
+  fi
+  if [ -e /mnt/fast/ctl/alive ]; then
+    rm -f /mnt/fast/ctl/alive
+    shutdown -c
+    shutdown -h +{DEADMAN_MINUTES} "proteincad: no worker has reported in; ending this machine"
+  fi
+done
+POWER
+  chmod 755 /usr/local/sbin/proteincad-power
+  cat > /etc/systemd/system/proteincad-power.service <<'UNIT'
+[Unit]
+Description=proteinCAD: ends this machine when the worker asks
+[Service]
+ExecStart=/usr/local/sbin/proteincad-power
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now proteincad-power && CONTROL=/mnt/fast/ctl
+fi
+
 mkdir -p /etc/proteincad
 cat > /etc/proteincad/worker.env <<'ENV'
-PROTEINCAD_QUEUE={self.queue.queue_url}
+{lane_lines}
 PROTEINCAD_TABLE={self.table.table_name}
 PROTEINCAD_BUCKET={self.bucket.bucket_name}
 PROTEINCAD_REGION={Aws.REGION}
@@ -742,6 +1249,11 @@ PROTEINCAD_IDLE_MINUTES={self.settings.idle_minutes}
 PYTHONPATH=/opt/proteincad/src
 ENV
 echo "PROTEINCAD_IMAGE=$IMAGE" >> /etc/proteincad/worker.env
+echo "PROTEINCAD_BOOT_MODE=$MODE" >> /etc/proteincad/worker.env
+[ "$MODE" = "split" ] && echo "PROTEINCAD_IMAGE_CORE=$CORE" >> /etc/proteincad/worker.env
+[ -n "$CONTROL" ] && echo "PROTEINCAD_CONTROL=$CONTROL" >> /etc/proteincad/worker.env
+mark worker
+echo "PROTEINCAD_BOOT_TIMES=$TIMES" >> /etc/proteincad/worker.env
 # Written down rather than left to the metadata service, because the worker
 # stamps it onto every model record and a blank one would make every model
 # read as absent forever.
@@ -752,7 +1264,14 @@ SELF=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
 echo "PROTEINCAD_INSTANCE=$SELF" >> /etc/proteincad/worker.env
 chown root:proteincad /etc/proteincad/worker.env
 chmod 640 /etc/proteincad/worker.env
-chown -R proteincad:proteincad /opt/proteincad /mnt/fast
+if [ "$MODE" = "split" ]; then
+  # What the worker writes to, and not the image store beside it: under /mnt/fast
+  # that is every file of every layer, and they are root's on purpose.
+  mkdir -p /mnt/fast/ctl
+  chown -R proteincad:proteincad /opt/proteincad /mnt/fast/weights /mnt/fast/work /mnt/fast/ctl
+else
+  chown -R proteincad:proteincad /opt/proteincad /mnt/fast
+fi
 
 # The one privileged thing the worker may do, and the only way this machine
 # ever ends: no role in the account can terminate an instance.
@@ -825,9 +1344,31 @@ echo "proteinCAD boot done"
                     value=self.image_pointer.parameter_name),
                 "REPO_NAME": codebuild.BuildEnvironmentVariable(
                     value=self.images.repository_name),
+                # The Dockerfile's model switches, surfaced so `start-build`
+                # can turn one off for a single build without a redeploy.
+                # Default 1: every normal build ships all five models.
+                #
+                # This exists because of a build that could not finish. PLACER
+                # is asserted on, and DGL stopped serving a wheel for the torch
+                # PLACER's upstream pins -- so a third party's bucket ACL was
+                # enough to stop Proteina, RFdiffusion and ESM3 from shipping
+                # too. The Dockerfile had documented `--build-arg WITH_PLACER=0`
+                # as the way out of exactly that since it was written, and the
+                # buildspec did not pass build args at all, so the documented
+                # way out did not exist on the only path anybody uses.
+                "WITH_PLACER": codebuild.BuildEnvironmentVariable(value="1"),
+                "WITH_PROTEINA": codebuild.BuildEnvironmentVariable(value="1"),
+                "WITH_RFAA": codebuild.BuildEnvironmentVariable(value="1"),
+                "WITH_RFD3": codebuild.BuildEnvironmentVariable(value="1"),
+                "WITH_RPXDOCK": codebuild.BuildEnvironmentVariable(value="1"),
             },
-            # The torch and DGL install is most of it, and it is not quick.
-            timeout=Duration.minutes(90),
+            # Four dependency stacks, none of them quick: RFdiffusion's torch
+            # and DGL, ESM3's venv, Proteina-Complexa's own Python 3.12 with a
+            # second torch on CUDA 12.6, and PLACER's own 3.10 with a third
+            # torch on 12.1. Raised from ninety when the fourth arrived, on the
+            # principle the old comment already stated: a build that runs long
+            # is cheaper than one cut off at the last layer.
+            timeout=Duration.minutes(120),
             queued_timeout=Duration.hours(1),
             build_spec=codebuild.BuildSpec.from_object({
                 "version": "0.2",
@@ -849,8 +1390,21 @@ echo "proteinCAD boot done"
                         # does not depend on state carrying across phases.
                         # Nothing reads the tag anyway -- the machine is pinned
                         # to the digest.
+                        # Echoed, because a build that shipped three models
+                        # instead of four should say so at the top of its log
+                        # rather than only in which layers ran.
+                        'echo "WITH_PLACER=$WITH_PLACER'
+                        ' WITH_PROTEINA=$WITH_PROTEINA'
+                        ' WITH_RFAA=$WITH_RFAA'
+                        ' WITH_RFD3=$WITH_RFD3'
+                        ' WITH_RPXDOCK=$WITH_RPXDOCK"',
                         "docker build --platform linux/amd64"
                         " -f deploy/aws/worker/Dockerfile"
+                        ' --build-arg "WITH_PLACER=$WITH_PLACER"'
+                        ' --build-arg "WITH_PROTEINA=$WITH_PROTEINA"'
+                        ' --build-arg "WITH_RFAA=$WITH_RFAA"'
+                        ' --build-arg "WITH_RFD3=$WITH_RFD3"'
+                        ' --build-arg "WITH_RPXDOCK=$WITH_RPXDOCK"'
                         ' -t "$REPO_URI:build-$CODEBUILD_BUILD_NUMBER" .',
                     ]},
                     "post_build": {"commands": [
@@ -873,6 +1427,66 @@ echo "proteinCAD boot done"
         self.image_pointer.grant_write(self.image_build)
         self.image_build.add_to_role_policy(iam.PolicyStatement(
             actions=["ecr:DescribeImages"], resources=[self.images.repository_arn]))
+
+        # -- the core image -------------------------------------------------
+        #
+        # A project of its own rather than a switch on the one above, so that
+        # nothing about building the classic image changed to make room for it.
+        self.core_build = codebuild.Project(
+            self, "CoreBuild",
+            project_name=f"{self.stack_name}-core",
+            description="builds the small image for linux/amd64 and pins the digest",
+            source=source,
+            environment=codebuild.BuildEnvironment(
+                build_image=codebuild.LinuxBuildImage.STANDARD_7_0,
+                compute_type=codebuild.ComputeType.LARGE,
+                privileged=True,
+            ),
+            environment_variables={
+                "REPO_URI": codebuild.BuildEnvironmentVariable(
+                    value=self.core_images.repository_uri),
+                "REGISTRY": codebuild.BuildEnvironmentVariable(value=registry),
+                "IMAGE_PARAM": codebuild.BuildEnvironmentVariable(
+                    value=self.core_pointer.parameter_name),
+                "REPO_NAME": codebuild.BuildEnvironmentVariable(
+                    value=self.core_images.repository_name),
+            },
+            timeout=Duration.minutes(60),
+            queued_timeout=Duration.hours(1),
+            build_spec=codebuild.BuildSpec.from_object({
+                "version": "0.2",
+                "phases": {
+                    "pre_build": {"commands": [
+                        "aws ecr get-login-password --region $AWS_REGION"
+                        " | docker login --username AWS --password-stdin $REGISTRY",
+                    ]},
+                    "build": {"commands": [
+                        "docker build --platform linux/amd64"
+                        " -f deploy/aws/worker/Dockerfile.core"
+                        ' -t "$REPO_URI:build-$CODEBUILD_BUILD_NUMBER" .',
+                        "docker images",
+                    ]},
+                    "post_build": {"commands": [
+                        # CodeBuild runs this phase after a failed build too, and
+                        # pinning nothing over something is how a pointer goes
+                        # bad.
+                        'test "$CODEBUILD_BUILD_SUCCEEDING" = "1"',
+                        'docker push "$REPO_URI:build-$CODEBUILD_BUILD_NUMBER"',
+                        "DIGEST=$(aws ecr describe-images --region $AWS_REGION"
+                        ' --repository-name "$REPO_NAME"'
+                        ' --image-ids imageTag="build-$CODEBUILD_BUILD_NUMBER"'
+                        " --query 'imageDetails[0].imageDigest' --output text)",
+                        'aws ssm put-parameter --region $AWS_REGION --name "$IMAGE_PARAM"'
+                        ' --type String --overwrite --value "$REPO_URI@$DIGEST"',
+                        'echo "pinned $REPO_URI@$DIGEST"',
+                    ]},
+                },
+            }),
+        )
+        self.core_images.grant_pull_push(self.core_build)
+        self.core_pointer.grant_write(self.core_build)
+        self.core_build.add_to_role_policy(iam.PolicyStatement(
+            actions=["ecr:DescribeImages"], resources=[self.core_images.repository_arn]))
 
         # -- the weights ----------------------------------------------------
         self.weights_build = codebuild.Project(
@@ -1014,7 +1628,27 @@ echo "proteinCAD boot done"
         """Everything a function is configured with. One place, because the
         waker and the API have to agree about the machine down to the timeout
         they report."""
+        # The cardless fleet, where there is one. All three together or none
+        # of them: `cloud_api.fleet_ready` is one `and` over exactly these,
+        # and a half-configured fleet would be a menu entry whose launch
+        # nothing had authorised.
+        cpu = {
+            "PROTEINCAD_CPU_QUEUE": self.cpu_queue.queue_url,
+            "PROTEINCAD_CPU_LAUNCH_TEMPLATE": self.cpu_launch_template.ref,
+            "PROTEINCAD_CPU_INSTANCE_TYPES": ",".join(self.settings.cpu_instance_types),
+        } if self.settings.has_cpu_fleet else {}
+        # Only the function that serves the account routes is told where they
+        # live. The others have no grant on either, so a name they could not
+        # use would be a misleading thing to hand them.
+        account = {
+            "PROTEINCAD_ACCOUNT_TABLE": self.accounts.table_name,
+            "PROTEINCAD_ACCOUNT_KEY": self.account_key.key_arn,
+            "PROTEINCAD_ACCOUNT_MB": str(self.settings.account_mb),
+            "PROTEINCAD_GUEST_ACCOUNT_MB": str(self.settings.guest_account_mb),
+        } if which == "api" else {}
         return {
+            **cpu,
+            **account,
             # Which half of the router this copy serves. The IAM role grants
             # exactly what those routes need, so the two lists can be read
             # against each other.
@@ -1027,14 +1661,21 @@ echo "proteinCAD boot done"
             # In order, and tried in order when a zone has no capacity.
             "PROTEINCAD_SUBNETS": ",".join(
                 subnet.subnet_id for subnet in self.vpc.public_subnets),
-            "PROTEINCAD_INSTANCE_TYPE": self.settings.instance_type,
+            "PROTEINCAD_INSTANCE_TYPES": ",".join(self.settings.instance_types),
             "PROTEINCAD_MAX_DESIGNS": str(self.settings.max_designs),
             "PROTEINCAD_DAILY_JOBS": str(self.settings.daily_jobs),
             "PROTEINCAD_CONCURRENT_JOBS": str(self.settings.concurrent_jobs),
             "PROTEINCAD_GLOBAL_DAILY_JOBS": str(self.settings.global_daily_jobs),
+            "PROTEINCAD_OWNERS": self.settings.owners,
+            "PROTEINCAD_GUEST_DAILY_JOBS": str(self.settings.guest_daily_jobs),
+            "PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS": str(
+                self.settings.guest_global_daily_jobs),
             "PROTEINCAD_MACHINE_STARTS": str(self.settings.machine_starts),
             "PROTEINCAD_GLOBAL_DAILY_LAUNCHES": str(self.settings.global_daily_launches),
             "PROTEINCAD_IDLE_MINUTES": str(self.settings.idle_minutes),
+            # Read to refuse a job early, never to decide how a machine boots.
+            "PROTEINCAD_BOOT_PARAMETER": self.boot_mode.parameter_name,
+            "PROTEINCAD_CORE_PARAMETER": self.core_pointer.parameter_name,
         }
 
     # ----------------------------------------------------------------- api
@@ -1075,12 +1716,74 @@ echo "proteinCAD boot done"
         # The one open route. Without it the viewer cannot tell "there is no
         # server" from "you are not signed in", and those have different fixes.
         routes(self.read, ["/health"], authorizer=apigw.HttpNoneAuthorizer())
-        routes(self.read, ["/design/options", "/jobs", "/jobs/{job_id}",
-                           "/jobs/{job_id}/designs/{index}"])
-        routes(self.read, ["/jobs/{job_id}/cancel"], method=apigw.HttpMethod.POST)
-        routes(self.submit, ["/design", "/jobs/{job_id}/designs/{index}/fold"],
+        routes(self.read, ["/design/options",
+                           # Stage three's catalogue: the protocols PLACER has,
+                           # the sample counts it takes, and the prmsd
+                           # thresholds that decide whether a site is one. On
+                           # `read` because it describes the build and queues
+                           # nothing.
+                           "/placer/options",
+                           # What Boltz-1 can be asked for, and whether this
+                           # deployment has the image it is in.
+                           "/predict/options",
+                           # And what can be docked, into what.
+                           "/dock/options",
+                           "/jobs", "/jobs/{job_id}",
+                           "/jobs/{job_id}/designs/{index}",
+                           # The assembled complex, for the agent's
+                           # `assemble_complex`. Read-only and free: it joins
+                           # a finished design to the target it was built
+                           # against and hands the structure back.
+                           "/jobs/{job_id}/designs/{index}/complex"])
+        routes(self.read, ["/jobs/{job_id}/cancel",
+                           # A free dry run. On `read` rather than `submit`
+                           # because it queues nothing and must not count
+                           # against the daily allowance -- a check that cost
+                           # a job is a check nobody runs.
+                           "/design/validate",
+                           # The same for a dock: which ring each component was
+                           # taken for, with nothing queued.
+                           "/dock/validate"],
+               method=apigw.HttpMethod.POST)
+        routes(self.submit, ["/design", "/jobs/{job_id}/designs/{index}/fold",
+                             # Sequence design for a structure the caller
+                             # assembled rather than one this deployment
+                             # produced: the only way a de novo ring gets a
+                             # sequence. Billed and quota'd like any GPU run.
+                             "/fold",
+                             # Stage three, in the same two shapes: score the
+                             # site in a design this deployment made, or in a
+                             # structure the caller brought. On `submit`
+                             # because it runs a model on the machine and is
+                             # billed and quota'd like the rest -- PLACER would
+                             # run on a CPU, but out here the only machine
+                             # there is, is the GPU one.
+                             "/jobs/{job_id}/designs/{index}/placer",
+                             "/placer",
+                             # Predicting a complex: a design with its target,
+                             # or chains the caller brought.
+                             "/jobs/{job_id}/designs/{index}/predict",
+                             "/predict",
+                             # Docking one, two or three structures.
+                             "/dock"],
                method=apigw.HttpMethod.POST)
         routes(self.read, ["/machine"])
+        # Keys people keep with their account. On `read`, the one function that
+        # may open them; see `permissions`.
+        routes(self.read, ["/account/keys"])
+        routes(self.read, ["/account/keys/{provider}",
+                           "/account/keys/{provider}/delete"],
+               method=apigw.HttpMethod.POST)
+        # Campaigns and settings kept with an account. The bytes of a campaign
+        # never pass through here: `tickets` signs an upload and the browser
+        # sends the object to S3 itself.
+        routes(self.read, ["/account/campaigns", "/account/campaigns/{campaign_id}",
+                           "/account/prefs"])
+        routes(self.read, ["/account/campaigns/{campaign_id}/tickets",
+                           "/account/campaigns/{campaign_id}/commit",
+                           "/account/campaigns/{campaign_id}/delete",
+                           "/account/prefs/save"],
+               method=apigw.HttpMethod.POST)
         routes(self.submit, ["/machine/start", "/machine/retire",
                              "/machine/models/{name}"],
                method=apigw.HttpMethod.POST)
@@ -1111,6 +1814,10 @@ echo "proteinCAD boot done"
         template_arn = self.format_arn(
             service="ec2", resource="launch-template",
             resource_name=self.launch_template.ref)
+        cpu_template_arn = self.format_arn(
+            service="ec2", resource="launch-template",
+            resource_name=self.cpu_launch_template.ref,
+        ) if self.settings.has_cpu_fleet else ""
 
         def ec2_arn(kind, name="*", account=None):
             return self.format_arn(service="ec2", resource=kind, resource_name=name,
@@ -1133,6 +1840,13 @@ echo "proteinCAD boot done"
 
         def may_launch(who):
             """The right to create one machine, from one template, at one size.
+
+            Called once per fleet, with that fleet's template and that
+            fleet's types. Two statements rather than one with both templates
+            and every type in it, because the pairing is the point: a c7i
+            launched from the GPU template would be a cardless machine
+            draining the card lane and writing the card's record, and this is
+            what makes that unauthorised rather than merely unlikely.
 
             RunInstances is authorised separately against every resource it
             touches -- the instance, its volume, its network interface, the
@@ -1158,18 +1872,30 @@ echo "proteinCAD boot done"
             `ec2:CreateSubnet` anywhere, so they can only be the ones this
             stack made.
             """
-            # The one that binds: template and size, both evaluable here.
-            may(who, ["ec2:RunInstances"], [ec2_arn("instance")],
-                conditions={
-                    "ArnEquals": {"ec2:LaunchTemplate": template_arn},
-                    "StringEquals": {"ec2:InstanceType": self.settings.instance_type},
-                })
+            for arn, types in [(template_arn, self.settings.instance_types),
+                               (cpu_template_arn, self.settings.cpu_instance_types)]:
+                if not arn:
+                    continue
+                # The one that binds: template and size, both evaluable here.
+                may(who, ["ec2:RunInstances"], [ec2_arn("instance")],
+                    conditions={
+                        "ArnEquals": {"ec2:LaunchTemplate": arn},
+                        # A list, which StringEquals reads as "any of these".
+                        # This is the whole of what stops a g4dn deployment
+                        # being talked into a p5: the condition is evaluated
+                        # against the instance resource on every
+                        # RunInstances, and a type that is not on it cannot be
+                        # launched by anything holding these credentials,
+                        # whatever the code asks for.
+                        "StringEquals": {"ec2:InstanceType": types},
+                    })
             # What a launch touches on the way. Unconditioned because the keys
             # to condition them on are not offered for these resource types --
             # and unnecessary, because the statement above has already decided
             # whether this launch may happen at all.
             may(who, ["ec2:RunInstances"], [
-                template_arn,
+                arn for arn in (template_arn, cpu_template_arn) if arn
+            ] + [
                 ec2_arn("volume"), ec2_arn("network-interface"),
                 ec2_arn("subnet"), ec2_arn("security-group"),
                 ec2_arn("image", account=""),
@@ -1195,6 +1921,8 @@ echo "proteinCAD boot done"
         self.table.grant(self.submit, "dynamodb:PutItem", "dynamodb:UpdateItem",
                          "dynamodb:GetItem", "dynamodb:Query")
         self.queue.grant_send_messages(self.submit)
+        if self.cpu_queue is not None:
+            self.cpu_queue.grant_send_messages(self.submit)
         may_launch(self.submit)
 
         # -- api: reads, a cancel flag, and the machine record --------------
@@ -1204,14 +1932,54 @@ echo "proteinCAD boot done"
         # No EC2 of any kind. It could not create, start, stop or destroy a
         # machine if it tried; all it can do is read what one wrote down.
 
+        # The keys people keep with their account: this table, this key, and
+        # this function. Nothing else in the stack is granted either -- not the
+        # submit function, not the waker, and above all not the worker -- and
+        # tools/check_stack.py reads the rendered policy to prove it.
+        #
+        # Query is what lists an account's campaigns. It needs the partition
+        # key to be named, so it reads one account's rows and cannot enumerate
+        # the table; Scan, which could, is not granted.
+        self.accounts.grant(self.read, "dynamodb:GetItem", "dynamodb:PutItem",
+                            "dynamodb:DeleteItem", "dynamodb:Query")
+        may(self.read, ["kms:Encrypt", "kms:Decrypt"], [self.account_key.key_arn])
+        # And the campaigns themselves, under accounts/ and nowhere else. Put
+        # is here because the browser's upload runs with the signer's rights,
+        # so the function that signs it has to be able to do what it signs.
+        # ListBucket is held to the same prefix: a function that could list the
+        # whole bucket could read weights/ and code/ and every job's results.
+        may(self.read, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            [in_bucket("accounts/*")])
+        may(self.read, ["s3:ListBucket"], [self.bucket.bucket_arn],
+            conditions={"StringLike": {"s3:prefix": ["accounts/*"]}})
+
+        # How machines boot, for both of the functions that answer a person: one
+        # says whether a prediction can run and the other refuses one that
+        # cannot. Reading two parameters and nothing more.
+        for function in (self.read, self.submit):
+            may(function, ["ssm:GetParameter"],
+                [self.boot_mode.parameter_arn, self.core_pointer.parameter_arn])
+
         # -- waker: the five-minute safety net ------------------------------
         self.table.grant(self.waker, "dynamodb:GetItem", "dynamodb:UpdateItem",
                          "dynamodb:Query")
-        may(self.waker, ["sqs:GetQueueAttributes"], [self.queue.queue_arn])
+        may(self.waker, ["sqs:GetQueueAttributes"],
+            [self.queue.queue_arn] + ([self.cpu_queue.queue_arn]
+                                      if self.cpu_queue is not None else []))
         may_launch(self.waker)
 
         # -- the machine itself ---------------------------------------------
+        #
+        # One role for both fleets, and it may consume from both queues. That
+        # is wider than a CPU machine needs -- it never looks at the card lane
+        # -- and the alternative is two roles, two instance profiles and two
+        # places for a grant to be forgotten, to prevent a machine from
+        # claiming work it would then run correctly. The lane a machine
+        # actually drains is decided by its boot script, which is in the
+        # template IAM has already pinned.
         self.queue.grant_consume_messages(self.worker_role)
+        if self.cpu_queue is not None:
+            self.cpu_queue.grant_consume_messages(self.worker_role)
         may(self.worker_role, ["s3:GetObject"],
             [in_bucket("specs/*"), in_bucket("weights/*"), in_bucket("code/*")])
         may(self.worker_role, ["s3:ListBucket"], [self.bucket.bucket_arn],
@@ -1221,6 +1989,9 @@ echo "proteinCAD boot done"
                          "dynamodb:Query")
         self.images.grant_pull(self.worker_role)
         self.image_pointer.grant_read(self.worker_role)
+        self.core_images.grant_pull(self.worker_role)
+        for parameter in (self.core_pointer, self.boot_mode, self.power_helper):
+            parameter.grant_read(self.worker_role)
         # And that is the whole list. It cannot terminate itself through the
         # API -- it does not need to, because `shutdown -h now` is not an API
         # call and the launch template does the rest.
@@ -1286,12 +2057,25 @@ echo "proteinCAD boot done"
             ("Bucket", self.bucket.bucket_name,
              "specs, results and the model weights"),
             ("QueueUrl", self.queue.queue_url, "what the GPU machine drains"),
+            *([("CpuQueueUrl", self.cpu_queue.queue_url,
+                "stage-three work: the CPU machine drains this, and so does the GPU one"),
+               ("CpuLaunchTemplate", self.cpu_launch_template.ref,
+                "the cardless machine's description; nothing exists until one is needed")]
+              if self.settings.has_cpu_fleet else []),
             ("DeadLetterQueue", self.dead_letters.queue_url, "check this when a job vanishes"),
             ("Table", self.table.table_name, "the job and machine records"),
             ("LaunchTemplate", self.launch_template.ref,
              "the GPU machine's description; no instance exists until one is needed"),
             ("ImageParameter", self.image_pointer.parameter_name,
              "the image build writes the digest here; machines read it at boot"),
+            ("CoreImageParameter", self.core_pointer.parameter_name,
+             "the core image build writes its digest here"),
+            ("BootModeParameter", self.boot_mode.parameter_name,
+             "classic or split; deploy/aws/boot-mode.sh reads and writes it"),
+            ("PowerHelperParameter", self.power_helper.parameter_name,
+             "on or off; deploy/aws/boot-mode.sh power"),
+            ("CoreBuildProject", self.core_build.project_name,
+             "builds the small image; deploy/aws/worker/build.sh core"),
             ("AppUrl", self.settings.app_url,
              "where the viewer is served from; the `redirect` in web/config.json"),
             ("EcrRepository", self.images.repository_uri, "CodeBuild pushes here"),

@@ -4,7 +4,9 @@ The path that ends with `https://adumbra.burakayy.com/proteincad/` working for
 people who are not you: a signed-in API in front, a queue in the middle, and a
 GPU machine that **does not exist** unless somebody is designing something.
 
-About **one dollar a month** when nobody is using it.
+**A few dollars a month** when nobody is using it, nearly all of it stored
+container images. What has actually been run on this deployment is in
+[docs/status.md](../../docs/status.md).
 
 ---
 
@@ -21,18 +23,19 @@ browser (static page on Cloudflare Pages)
 API Gateway ── JWT authorizer ──► two Lambdas
   │                                ├ validates the job against the same
   │                                │ catalogue the local server uses
-  │                                ├ counts it against five limits
+  │                                ├ counts it against the limits
   │                                └ spec → S3, record → DynamoDB, pointer → SQS
   │
   ├── a conditional write on one DynamoDB record: the launch lock, so two
   │   people pressing Start at the same second get one machine, not two
   ▼
 RunInstances from a launch template — zone a, then b, then c if AWS is full
-  │
+  │  one template per fleet: the card's, and the cardless one's
   ▼
-g4dn.xlarge, tagged, no inbound rules, IMDSv2 hop limit 1
-  │  boot: mount the NVMe, point Docker at it, pull the pinned image, start
-  │  the worker. No weights.
+g4dn.xlarge or g6.xlarge — whichever was picked — tagged, no inbound
+rules, IMDSv2 hop limit 1
+  │  boot: mount the NVMe, point Docker at it, pull an image (the small core
+  │  one, or the whole classic one), start the worker. No weights.
   │
   ├── weights arrive on demand from s3://…/weights/, checked against a
   │   SHA-256 manifest, and shown to the user as they arrive
@@ -51,18 +54,58 @@ itself, and the launch template's `InstanceInitiatedShutdownBehavior=terminate`
 does the rest. There is no permission to misuse and no button to press by
 mistake.
 
+### Two fleets, because one stage needs no card
+
+PLACER — stage three, scoring a site — chooses cuda, mps or cpu for itself and
+its weights travel in the image. So there is a second shape of machine, set by
+`proteincad:cpuInstanceTypes` (default `c7i.2xlarge,c7i.4xlarge`; set it empty
+and the deployment is exactly the one-machine deployment it was before).
+
+A fleet is its own SQS queue, its own launch template and its own machine
+record, and the asymmetry between the two is the whole design:
+
+| | drains | runs | per hour |
+| --- | --- | --- | --- |
+| GPU machine | both lanes | everything | $0.54 (T4) or $0.82 (L4) |
+| CPU machine | the CPU lane only | stage three | $0.36 (8 vCPU) or $0.71 (16) |
+
+The queues cannot be shared. A cardless machine that could claim a design job
+would boot, claim, fail and delete the message — the most expensive possible
+way to find out it has no card. So each fleet reads its own lane, and because
+a card can run anything, it reads both.
+
+**It is not the cheap way to score a site**, and the panel says so where
+somebody is choosing. A PLACER model is one to three seconds on a card and
+about a minute on eight cores, so a fifty-model ensemble is two minutes at
+$0.54/h against fifty at $0.36/h — pennies against thirty cents. Submitting a
+score with nothing running therefore starts a *card*. The cardless machine is
+for the two cases a cheaper card cannot cover:
+
+- **no card can be started at all** — three zones out of g4dn, or the account's
+  "Running On-Demand G and VT instances" quota already spoken for. The launch
+  falls back to a cardless machine and the job runs instead of waiting.
+- **the card is busy designing** — start one from the panel, or let the agent
+  call `cpu_start`, and site scoring stops queueing behind stage one.
+
+Each fleet has its own start counters, so a day of scoring cannot use up
+somebody's right to start a card. Starting is the one machine control a
+signed-in user or an agent has; there is still no stop and no terminate
+anywhere.
+
 ## What it costs
 
 | | |
 |---|---|
-| 12.5 GB of model weights in S3 | **$0.29 / month** |
-| ECR, one ~7 GB image | $0.70 / month |
+| model weights in S3: 12.5 GB for the basics, 32.8 GB with everything this deployment has published | **$0.29 / month**, or **$0.75** |
+| ECR: the classic image is 22.1 GB and the core image 4.35 GB, compressed | **$2.65 / month** for those two; up to about $6.30 with the last three classic builds kept, less whatever layers they share |
 | S3 specs and results, DynamoDB, SQS, Lambda, Cognito, API Gateway | pennies; mostly inside the free tiers |
-| **standing total** | **about $1 / month** |
-| `g4dn.xlarge` + its root volume, while a machine exists | **$0.54 / hour** |
-| the two CodeBuilds, when you run them | about **$1 each**, twice in the life of a deployment |
+| **standing total** | **roughly $3 to $7 / month** |
+| `g4dn.xlarge` (T4) + its root volume, while a machine exists | **$0.54 / hour** |
+| `g6.xlarge` (L4) instead, if that is the card chosen | **$0.82 / hour** |
+| `c7i.2xlarge`, the machine with no card, while one exists | **$0.36 / hour** |
+| the three CodeBuilds, when you run them | about **$1 each** |
 
-Twenty designs a day at ten minutes each, with the machine idling thirty
+Twenty designs a day at ten minutes each, with the machine idling fifteen
 minutes between sittings, is roughly four hours of GPU — about **$2.20**.
 
 That is you using it. With sign-up open, the ceiling is set by
@@ -75,12 +118,210 @@ it was a boot rather than a download. That was $16 a month, every month, to
 avoid a wait of well under a minute. This is that trade made the other way
 round.
 
-**A cold start is about five minutes**: forty seconds to launch, then three
-to four to boot and pull the seven-gigabyte image, then fifteen to forty-five
-seconds for whichever weights the job needs. Measured on the real thing, not
-guessed — the image pull is most of it. A second design in the same half hour is
-immediate. That wait is why the panel has buttons — so it happens while you are
+**A cold start is about three minutes** in split mode, which is how this
+deployment boots: 173 seconds from power-on to a worker that is ready, measured
+once, then fifteen to forty-five seconds for whichever weights the job needs. The
+image pull is most of it. In classic mode the image is 22 GB and the same wait is
+about nine minutes; a job for an engine outside the core image pays for that pull
+when it arrives instead. A second design in the same sitting is immediate. That wait is why the panel has buttons — so it happens while you are
 still setting a design up, and so you can watch it rather than wonder.
+
+### What keeping people's work costs
+
+Campaigns, saved conversations and settings are kept per account in the data
+bucket under `accounts/<sub>/`, with an index row each in the `Accounts` table
+(see [docs/ai-agent.md](../../docs/ai-agent.md)). There is no GPU in this and no
+machine to leave running, so it is the cheapest part of the bill, and the part
+that grows slowly rather than the part that surprises.
+
+Prices are us-east-1 list prices as of 19 December 2026. The S3 figures were
+cross-checked against a search of current pricing pages; DynamoDB, KMS and API
+Gateway are from memory and were **not** re-read from AWS's pages, so check
+them in the calculator before relying on the second decimal.
+
+| what | price | what in this stack uses it |
+|---|---|---|
+| S3 Standard storage | $0.023 / GB-month | the bytes of every campaign |
+| S3 `POST`, and `LIST` | $0.005 / 1,000 | each object uploaded; one `LIST` per save, to record the true size |
+| S3 `GET` | $0.0004 / 1,000 | each object downloaded when a campaign is opened on a laptop that lacks it |
+| S3 data in | free | |
+| S3 data out | $0.09 / GB after 100 GB a month, shared across the whole account | opening a 5 GB account on a new laptop is inside the free 100 GB |
+| DynamoDB on demand | about $0.625 / million writes, $0.125 / million reads, $0.25 / GB-month past 25 GB | one index row per campaign; a few hundred bytes each |
+| HTTP API | $1.00 / million requests | two calls per save |
+| Lambda | first million requests a month free | the same calls, ~50 ms each |
+| KMS key | $1 / month, and up to $2 more once it has been rotated twice | the one key that seals API keys. Campaigns do not use it: the bucket's own encryption is free |
+
+Measured on this repository's own campaigns (13 of them, 63 MB, median 1.3 MB,
+largest 21.6 MB, mostly fetched structures), assuming an ordinary save sends
+two or three objects and that a long campaign saves as often as 300 times (the
+largest on disk has 276 events, and saves batch events, so that is an upper
+figure):
+
+| | per month | where it goes |
+|---|---|---|
+| one person, 10 campaigns a month | **about $1.10** | $1.00 of it is the KMS key. The rest: $0.06 of S3 requests, $0.01 of DynamoDB, under $0.01 of API Gateway, and storage that grows by about 50 MB (1 cent a year) |
+| one person, 100 campaigns a month | **about $2** | $1.00 KMS, about $0.75 of requests (S3 $0.60, the rest DynamoDB and API Gateway), and storage reaches the 5 GB cap in about ten months |
+| an owner at the 5 GB cap | $0.115 of storage | the most the owner's account can cost to *hold* |
+| one guest at the 250 MB cap | $0.006 of storage | a thousand guests all at the cap: $5.75 |
+
+Two things worth knowing about that table. **Requests, not storage, are what
+cost money here**, because every save is a handful of small uploads; and the
+KMS key is the largest single line even so, at a dollar whether or not anybody
+saves anything. For scale, one GPU hour is $0.54. And **nothing in `accounts/`
+expires**: the 30-day expiry in this document is for job results and specs, and
+`tools/check_stack.py` fails if a lifecycle rule could reach `accounts/`. If you
+want unused campaigns to go, that is a rule to add on purpose, with the
+conversation about whose data it is first.
+
+The numbers are estimates from the arithmetic above, not from a bill: this has
+not been deployed, so no real month of it has been seen.
+
+### Spending less
+
+In rough order of how much they save, and none of them needs a code change.
+The first one is worth more than all the others together: storage is a few
+dollars a month however careless you are with it, and the GPU is $0.54 an hour
+on a T4, or $0.82 on an L4.
+
+**The job caps are the ceiling on GPU spend.** They are settings, not AWS
+limits — every one is listed in
+[The limits](#the-limits-and-where-to-change-them), and `dailyJobs` is the one
+to reach for (it is the *owner's* number; guests have their own, smaller one). At
+roughly ten minutes a job, `dailyJobs: 20` is about $1.80 of
+GPU a day and `dailyJobs: 100` about $9, so it is the dial to turn down when
+you are not using it and the first thing to check if a month looks expensive.
+Raise or lower it in `cdk.json`, or for one deployment without editing
+anything:
+
+```sh
+npx aws-cdk@2 deploy -c proteincad:dailyJobs=100
+```
+
+It is a Lambda environment variable, so the deploy is quick: no image, no
+weights. Lowering it again is the same command with a smaller number.
+
+**`machineStarts` is the one that stops you next.** It defaults to 5 a day per
+person and bounds boots rather than jobs, so it is not the same budget: a
+morning and an afternoon sitting with the machine idling out between designs
+can reach it while `dailyJobs` is barely touched. Raise the pair together:
+
+```sh
+npx aws-cdk@2 deploy \
+  -c proteincad:dailyJobs=100 \
+  -c proteincad:machineStarts=20
+```
+
+Past 20 the global `globalDailyLaunches` becomes the binding one. Each start
+costs the cold start and then at least `idleMinutes` of instance
+time before it can shut down again — about $0.14 at 15 minutes — so a low
+number here is a real saving if the way you work is many short sittings.
+
+Three things that surprise people, all worth knowing before you raise either:
+
+- **A failed job still spends a slot.** The quota is taken when the job is
+  accepted and refunded only if it cannot be queued at all. A design that
+  fails on the GPU, or dies in a model loader, does not come back. A debugging
+  session can therefore burn a day's allowance without producing anything,
+  which is usually why the cap is hit.
+- **The day is a UTC day**, so west of Greenwich the reset lands mid-evening
+  rather than overnight. The message says how long is left.
+- **A start is refunded only if the launch itself fails.** A machine that
+  boots and then has nothing useful to do has still spent one.
+
+All four counters, live — jobs and starts, yours and everyone's:
+
+```sh
+TABLE=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" \
+  --query "Stacks[0].Outputs[?OutputKey=='Table'].OutputValue" --output text)
+
+aws dynamodb scan --table-name "$TABLE" --region "$REGION" \
+  --filter-expression "begins_with(sk, :q) OR begins_with(sk, :s) OR begins_with(sk, :l)" \
+  --expression-attribute-values \
+    '{":q":{"S":"QUOTA#"},":s":{"S":"STARTS#"},":l":{"S":"LAUNCHES#"}}' \
+  --query 'Items[].{key:sk.S,n:jobs.N,who:pk.S}' --output table
+```
+
+`QUOTA#` is jobs and `STARTS#` is boots, both per person per day; the `GLOBAL`
+and `MACHINE` rows are the shared ones. The two fleets are counted apart:
+`STARTS#cpu#` is a person's cardless boots, and `MACHINE#CPU` is everybody's. Raising a cap takes effect at once and
+does not clear what today already spent — 5 used against a new ceiling of 20
+simply leaves 15.
+
+And whether a machine is up right now, which decides whether a start is even
+needed:
+
+```sh
+aws ec2 describe-instances --region "$REGION" \
+  --filters Name=instance-state-name,Values=running,pending \
+  --query 'Reservations[].Instances[].{Id:InstanceId,Type:InstanceType,Up:LaunchTime}' \
+  --output table
+```
+
+**Nothing is running when nothing is running.** Past the caps, the standing
+bill is storage. If a machine is up right now it is because a job asked for
+one, and it will stop itself after `idleMinutes`. The command above says
+whether one is — and note it filters on state rather than on a tag, because
+the instances are tagged `proteincad-gpu` or `proteincad-cpu` and a filter
+guessing `proteincad` matches nothing and reports all-clear whatever is
+actually running. Two rows is not a fault: a card and a cardless machine can
+be up at once, and `Type` says which is which.
+
+**Weights you do not use.** Each model is independent and re-publishing one is
+a single command, so deleting one you have stopped using is reversible. ESMFold
+is 8.4 GB, ESM3 is 5.5 GB, and each of Proteina-Complexa's three protocols is
+about 6 GB on its own; the figures are in `weights/manifest.json`. Deleting a
+Proteina protocol you do not use is the easiest 6 GB here — the other two keep
+working, and the one you removed is refused by name rather than failing oddly.
+
+**Orphaned files under `weights/`.** The fetcher reads the manifest and nothing
+else, so anything under that prefix the manifest does not list is dead weight
+you are paying for. It happens after a publisher change moves where files land.
+To find them — read-only, deletes nothing:
+
+```sh
+BUCKET=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" \
+  --query "Stacks[0].Outputs[?OutputKey=='Bucket'].OutputValue" --output text)
+
+aws s3 cp "s3://$BUCKET/weights/manifest.json" - \
+  | python3 -c 'import json,sys; [print(f["key"]) for m in json.load(sys.stdin)["models"].values() for f in m["files"]]' \
+  | sort > /tmp/live.txt
+aws s3 ls "s3://$BUCKET/weights/" --recursive | awk '{print $4}' \
+  | grep -v '^weights/manifest\.json$' | sort > /tmp/there.txt
+
+comm -13 /tmp/live.txt /tmp/there.txt          # in the bucket, in no manifest
+```
+
+The `grep -v` is not optional: the manifest does not list itself, so without it
+the index that makes every other file findable shows up as the first thing to
+delete.
+
+Delete what that prints only once you have read it, and only after a real job
+has run against the current weights — `s3 rm` has no undo and this bucket is
+not versioned. The specific case that produced 5.5 GB of orphans was the
+October 2026 ESM3 re-publish, which moved that model from a flat directory into
+the Hugging Face cache layout its loader actually needs; the old flat copies
+were left behind. Removing them, after verifying the exclude pattern touches
+nothing live:
+
+```sh
+aws s3 rm "s3://$BUCKET/weights/esm3/" --recursive --exclude "hub/*" --dryrun
+# read the list, confirm no line contains /hub/, then run it again without --dryrun
+```
+
+**Old container images in ECR.** Each repository keeps its last three builds and
+prunes the rest itself. A classic image is 22 GB, about $2.20 a month, and only
+the two pinned in SSM are ever pulled. Keep the previous classic one if you want
+something to go back to.
+
+**A budget, which saves nothing but tells you.** Not deployed by default:
+
+```sh
+npx aws-cdk@2 deploy -c proteincad:budgetEmail=you@example.com
+```
+
+Worth more than any of the above. The GPU is the only thing here that can spend
+real money quickly, and `globalDailyJobs` is a ceiling you set rather than one
+you are told you have reached.
 
 ---
 
@@ -108,8 +349,12 @@ aws service-quotas get-service-quota \
   --query 'Quota.Value'
 ```
 
-A `g4dn.xlarge` needs 4. If it says `0.0`, request an increase in the Service
-Quotas console — it usually takes a few hours — before going further.
+A `g4dn.xlarge` needs 4, and so does a `g6.xlarge` — the same quota covers
+both, counted in vCPUs, so offering a choice of card does not need more of it.
+If it says `0.0`, request an increase in the Service Quotas console — it
+usually takes a few hours — before going further. At 4 the account runs
+exactly one machine at a time, which means a replacement cannot start until
+the one before it has finished terminating; 8 removes that wait.
 
 ---
 
@@ -141,8 +386,8 @@ That last command asserts the parts that are easy to break and hard to notice:
 no instance in the stack at all, no inbound rules on the machine, shutdown means
 terminate, no public access on the bucket, no expiry rule that can reach the
 weights, the image built for `linux/amd64`, one unauthenticated route, and
-**nothing anywhere that may stop or terminate an instance**. It should say
-`97 passed, 0 failed`.
+**nothing anywhere that may stop or terminate an instance**. It should end with
+`0 failed`.
 
 ## 2. Deploy it
 
@@ -367,9 +612,21 @@ npx aws-cdk deploy -c proteincad:openSignUp=false
 deploy/aws/worker/build.sh image
 ```
 
-About twenty-five minutes, almost all of it installing torch and DGL. It starts
-a CodeBuild, prints the phase every minute, and finishes by telling you what it
-pinned. Nothing runs on your machine but `start-build`.
+About thirty minutes, almost all of it installing torch and DGL — several times
+over, because most of the models here want a torch of their own.
+It starts a CodeBuild, prints the phase every minute, and finishes by telling
+you what it pinned. Nothing runs on your machine but `start-build`.
+
+A build argument per optional engine turns it off, for a deployment that does not
+want it. All default to on, and `WITHOUT` is the way to ask:
+
+```sh
+WITHOUT=proteina deploy/aws/worker/build.sh image   # about fifteen GB less
+WITHOUT=placer   deploy/aws/worker/build.sh image   # about four GB less
+```
+
+An image built without one fails that engine's jobs with a sentence naming the
+flag, rather than with a stack trace.
 
 It builds with `--platform linux/amd64` and pushes to ECR, then writes the
 **digest** to the SSM parameter every machine reads at boot. There is no file to
@@ -378,6 +635,36 @@ edit and nothing to restart: the next machine created picks it up.
 A digest rather than a tag, on purpose. A machine created on demand must not be
 able to pull whatever happened to be pushed since somebody chose; the worker
 refuses to start on `:latest`.
+
+### Changing the model code later
+
+**This step is not optional on day two.** `proteincad/colab_worker.py` is the
+whole model side, and it reaches a GPU only by being baked into this image.
+`cdk deploy` uploads the build context and stops there, so after editing the
+worker:
+
+```sh
+cd deploy/aws/cdk && npx aws-cdk@2 deploy   # uploads the new context
+deploy/aws/worker/build.sh image            # ~30 min: builds it, repins SSM
+deploy/aws/worker/build.sh core             # ~10 min: the same, for the core image
+```
+
+Deploying without the second command leaves a stack that is completely up to
+date running model code from whenever the image was last built. That has
+happened and it is expensive to diagnose from the outside: a standalone
+oligomer was refused because "the complex holds only the binder, so there is
+no target to design against" — a sentence the worker had already stopped
+containing — and the submitting side could not tell an old refusal from a real
+one. Two things now make it visible:
+
+- `deploy/aws/status.sh` compares the pinned image against the worker on disk
+  and says how many days apart they are. Free, read-only, instant.
+- Every job records which build of the model code ran it, and a job whose
+  build is not the one here comes back with `worker_mismatch` saying so.
+
+**A machine already running keeps the image it booted with.** The repin
+applies to the next machine created, so let a running one idle off (or
+`gpu_stop`) before trusting a result.
 
 To watch it properly, or to drive CodeBuild directly:
 
@@ -391,6 +678,22 @@ aws codebuild start-build --region "$REGION" --project-name "$IMAGE_PROJECT"
 aws ssm get-parameter --region "$REGION" --name "$IMAGE_PARAM" \
   --query Parameter.Value --output text
 ```
+
+### The core image, and the switch
+
+Optional, and off until you turn it on. **On this deployment it is on.** `core` holds RFdiffusion3, ProteinMPNN
+and Boltz-1 over one torch, so a machine boots without pulling all 22 GB; the
+image above is fetched when a job needs it.
+
+```sh
+deploy/aws/worker/build.sh core             # after cdk deploy
+deploy/aws/worker/build.sh weights boltz1   # 3.9 GB
+deploy/aws/boot-mode.sh split               # the next machine boots this way
+deploy/aws/boot-mode.sh classic             # and back, with nothing to build or deploy
+```
+
+[docs/boot-modes.md](../../docs/boot-modes.md) has the numbers and the whole
+revert; [docs/boltz.md](../../docs/boltz.md) is the model.
 
 ## 5. Fetch the weights
 
@@ -406,13 +709,75 @@ Hugging Face; hashes everything; uploads it to `weights/`; and writes
 `weights/manifest.json`. About 12.5 GB in and 12.5 GB out, over a link that is
 not yours.
 
-**ESM3 is not in that run, and a deployment is complete without it.** It is the
-second backbone engine, and its weights are 5.5 GB that a deployment using only
-RFdiffusion has no use for — so they are asked for by name:
+**PLACER has no step here at all, and that is not an omission.** Stage three's
+weights are 61 MB checked into its own repository under BSD-3-Clause — a licence
+whose notice says in so many words that it covers the weights as well as the
+code — so they arrive with the checkout in step 4 and live in the image beside
+it. There is nothing in the bucket, nothing in `manifest.json`, no mount, and
+`models_for` returns an empty list for a placer job. Building the image is the
+whole of deploying that model.
+
+**The per-engine weights are not in that run, and a deployment is complete
+without them.** ESM3 is the second backbone engine, Proteina-Complexa the third,
+RFdiffusionAA the fourth and RFdiffusion3 the fifth; with all three of Proteina's
+protocols they are 28 GB
+that a deployment
+using only RFdiffusion has no use for, so they are asked for by name:
 
 ```sh
-deploy/aws/worker/build.sh weights esm3
+deploy/aws/worker/build.sh weights esm3            # 5.5 GB
+deploy/aws/worker/build.sh weights proteina        # 7.0 GB
+deploy/aws/worker/build.sh weights rfdiffusion_aa  # 1.3 GB
+deploy/aws/worker/build.sh weights rfdiffusion3    # 2.7 GB
+deploy/aws/worker/build.sh weights boltz1          # 3.9 GB, the predictor
+deploy/aws/worker/build.sh weights rpxdock_ilv_h   # 0.4 GB, docking
+deploy/aws/worker/build.sh weights ligandmpnn      # 42 MB, the sequence designer that sees ligands
 ```
+
+**If you publish one, publish RFdiffusion3's.** One checkpoint covers protein
+binders, ligands and ions, active sites, DNA and RNA, symmetric assemblies and a
+ring around an axle. It runs on the cheaper card: three `motif` jobs on a T4 on 29
+November 2026, and the other ten protocols are still to be tried there — see
+[docs/rfdiffusion3.md](../../docs/rfdiffusion3.md). It also needs its layer in
+the image: `cdk deploy`, then `build.sh image`, and a machine started after that.
+`WITHOUT=rfd3 deploy/aws/worker/build.sh image` ships without it.
+
+RFdiffusionAA is one file and the cheapest to publish. It designs around a ligand
+or a metal ion, which RFdiffusion3 also does, and it has not yet produced a design
+here; publish RFdiffusion3's first. The checkpoint is
+BSD and the licence covers the weights as well as the code, which is why it can
+be in the bucket at all; it is size-checked on the way in and again before a
+job runs, because a truncated torch pickle loads without complaining.
+
+Proteina-Complexa's three protocols are three separate downloads, because each
+loads its own denoiser *and* its own autoencoder and only one pair is read per
+job. `proteina` is the protein-target model — the protocol the published binder
+numbers came from — and the other two are the same again:
+
+```sh
+deploy/aws/worker/build.sh weights proteina_ligand  # 5.9 GB, small molecules
+deploy/aws/worker/build.sh weights proteina_ame     # 5.9 GB, active sites
+```
+
+All six files are 19 GB, which is why they are not one download. A protocol
+whose pair is not published is refused when it is submitted, by name, with the
+command above in the message — the engine and its other protocols keep working.
+
+None of them needs an account. NVIDIA serve them anonymously from NGC, over
+the same URLs upstream's own download script uses, so there is no credential to
+configure here.
+
+**RFdiffusionAA needs no newer card, and no new credential.** It runs wherever
+RFdiffusion does. What it will not do is symmetry — the model takes one protein
+chain and one ligand — and the sequence it returns is a placeholder, so a job
+on this engine is only finished after stage two. See
+[docs/rfdiffusion-aa.md](../../docs/rfdiffusion-aa.md).
+
+**Proteina-Complexa needs a GPU newer than the default.** The model card says
+Ampere; a `g4dn` is Turing. The card is chosen at the Start button, so this is
+not a redeploy — but `g6.xlarge` is about 1.5× the hourly rate, and a Proteina
+job submitted while a `g4dn` happens to be up is refused rather than run. See
+`gpu_cannot_run` in the machine status.
 
 They are public and need no token. If the hub ever rate-limits the anonymous
 download — which it does per address, and a machine created for a job has a new
@@ -438,6 +803,7 @@ only need to replace one:
 ```sh
 deploy/aws/worker/build.sh weights esmfold
 deploy/aws/worker/build.sh weights esm3        # the second engine, 5.5 GB
+deploy/aws/worker/build.sh weights proteina    # the third, 7.0 GB
 
 # the same, directly
 aws codebuild start-build --region "$REGION" --project-name "$WEIGHTS_PROJECT" \
@@ -446,8 +812,8 @@ aws codebuild start-build --region "$REGION" --project-name "$WEIGHTS_PROJECT" \
 aws logs tail "/aws/codebuild/$WEIGHTS_PROJECT" --follow
 ```
 
-When it finishes, there should be about 12.5 GB under `weights/` and a manifest
-beside it:
+When it finishes, there should be about 12.5 GB under `weights/` (32.8 GB on this
+deployment, with the engines above) and a manifest beside it:
 
 ```sh
 aws s3 ls --region "$REGION" --recursive --human-readable --summarize \
@@ -617,22 +983,22 @@ Open a private window and go to `https://adumbra.burakayy.com/proteincad/`.
 | press **Sign in** afterwards | straight back in |
 | GPU machine | state `gone`, **Start GPU machine** offered. No stop and no terminate anywhere; once one is running, **Retire** asks it to stand down after the work in hand |
 | Run design | **disabled**, saying "Start the GPU machine, then download RFdiffusion." |
-| press Start | `launching` → `booting` (with the stage it is on) → `ready`, four or five minutes |
+| press Start | `launching` → `booting` (with the stage it is on) → `ready`, about three minutes in split mode and nine in classic |
 | press Download on RFdiffusion | a byte counter that moves, then `✓ ready` |
 | Run design | now enabled |
 | pick a site, Run | queued, then running |
 | the job finishes | Load puts the design in the scene, on target |
-| the sequence button | disabled until ProteinMPNN and ESMFold are downloaded, and says so |
+| the sequence button | never disabled. Pressed before ProteinMPNN and Boltz-1 (ESMFold in classic mode) are there, it says what is missing and starts the download; press it again once they are |
 
 Then two things that matter more than any of that.
 
-**Submitting without pressing anything.** Sign in on a second machine while the
-first is idle, pick a site and press Run straight away. The job should be
-accepted, a machine should start for it, and the job's stage should read
-`fetching the models this job needs`. The buttons are a convenience, not a
-requirement.
+**Submitting without pressing anything.** The panel holds Run until the machine
+and the weights are ready; the API does not, and the agent submits through the
+API. With no machine up, ask the agent for a design and approve it. The job should
+be accepted, a machine should start for it, and the job's stage should read
+`fetching the models this job needs`.
 
-**The machine going away.** Note the time, walk away for thirty-five minutes,
+**The machine going away.** Note the time, walk away for twenty minutes,
 and then:
 
 ```sh
@@ -643,7 +1009,7 @@ aws ec2 describe-instances --region "$REGION" \
 ```
 
 It should print nothing. **Do not leave this step until you have seen that
-once.** It is the difference between a dollar a month and four hundred.
+once.** It is the difference between a few dollars a month and four hundred.
 
 ## 8. Tear down the old app box
 
@@ -671,11 +1037,25 @@ $16 a month of nothing.
 
 | what you see | where to look |
 |---|---|
-| "AWS has no g4dn.xlarge to spare…" | real, and usually clears in minutes. Press Start again. If it never clears, check the GPU quota above. |
+| "AWS has no g4dn.xlarge to spare…" | real, and usually clears in minutes. Press Start again, or pick the other card — a different type is a different capacity pool. If it never clears, check the GPU quota above. |
+| "this deployment will not start a …" | the type is not in `proteincad:instanceTypes` or `proteincad:cpuInstanceTypes`, or not in `GPUS`/`CPUS` in `proteincad/colab_worker.py`. The message lists what it does offer. |
+| "… is a machine with no GPU in it, and this deployment has no CPU fleet" | a cardless type was asked for on a stack deployed with `cpuInstanceTypes` empty. Deploy with it set; nothing else has to change. |
+| "this job needs a GPU and it was picked up by a machine that has none" | a job needing a card reached the cardless lane. Submit it again — the lane is chosen at submission, and a machine running older code than the Lambda is the way the two can disagree. |
+| "AWS refused to start a … : UnauthorizedOperation" | the IAM policy does not allow that type yet, which means the catalogue grew since the last deploy. Deploy the stack. |
 | the machine sits on `booting` forever | the boot script failed — get a shell (below) and read `/var/log/proteincad-boot.log` |
 | a build fails | `aws logs tail "/aws/codebuild/$IMAGE_PROJECT" --since 2h`, or `$WEIGHTS_PROJECT` |
 | the machine will not start, "no pinned image in SSM" | step 4 has not run, or it failed. `deploy/aws/worker/build.sh image` |
+| the image build ends `FAILED in phase COMPLETED`, with `ModuleNotFoundError: No module named 'dgl'` at the import check | the setup step could not fetch a DGL wheel, and the line that says why is above it in the log: `aws logs tail /aws/codebuild/proteincad-image --since 2h`. It names which of the three causes it was — nothing answered, nothing built for this Python, or listed-and-refused. For the first, DGL's host has moved: see `DGL_HOSTS` in `colab_worker.py`. `data.dgl.ai` lapsed onto parking nameservers in November 2026 and now SERVFAILs everywhere, which took every build down until the bucket it was a CNAME for was named directly |
+| the image build ends `FAILED in phase COMPLETED` on the step that checks PLACER, with `placer setup finished with 1` above it and `no DGL wheel for cp310 ... that the server will serve` above that | DGL has no servable wheel for the torch PLACER's upstream pins. That pin is a preference, not a pin: `setup_placer` asks `resolve_dgl` for `PLACER_TORCH`+`PLACER_CUDA` first and moves to the newest stack whose wheels the bucket will actually part with, saying so in the log when it does. If even that finds nothing, the whole bucket is refusing and the sentence says which of the three causes it was. To ship the other three models meanwhile, build with `--build-arg WITH_PLACER=0` — PLACER is the only step whose failure is fatal to models that have nothing to do with it |
+| the image build ends `FAILED in phase COMPLETED` on the step that checks PLACER or RFdiffusionAA, with `No module named pip` repeated once per install above it and `ModuleNotFoundError: No module named 'torch'` in the gate | one cause, not six: the virtualenv has no pip. `uv venv` makes an environment without one, and every install in `colab_worker.py` goes through `python -m pip`. PLACER and RFdiffusionAA are the only two engines whose virtualenv that file builds itself -- ESM3 gets a plain `venv` and Proteina is built by upstream's `uv pip` -- so they are the only two that could show it, and only on the image, since uv is not on a Mac or a fresh Colab runtime. Fixed by `uv venv --seed` in `venv_command`, with `ensure_pip` refusing once and by name if it ever recurs. This took down every build from 25 to 27 November 2026 and is why neither engine had run |
+| the image build ends `FAILED in phase COMPLETED` on the PLACER or RFdiffusionAA gate with `ModuleNotFoundError: No module named 'openbabel'` | almost certainly not openbabel. pip installs a group or none of it, and the gate reports whichever package of the group it imports first, so the cause is the `ERROR: ` line in pip's own output well above it. `e3nn==0.5.4` did this twice: PyPI has never published it, and it took openbabel-wheel, opt_einsum, networkx, pandas and scipy with it. `python3 tools/check_pins.py` asks the index about every pin in `colab_worker.py` in three seconds, and `build.sh image` now runs it before starting. The step summary also names the refused requirement now, rather than repeating the command |
+| the panel sits on **`booting` — downloading the model software** for fifteen minutes and then the machine disappears, with the job still queued | the image pull ran out of disk. Docker defaults to the *containerd image store*, under which `data-root` governs volumes and container metadata while image layers go to containerd's own root at `/var/lib/containerd` — on the DLAMI's 100 GB root volume, which it already fills to about 96 GB. `docker info` names the store in one word: `overlayfs` is the containerd snapshotter and ignores `data-root`, `overlay2` is the classic driver and obeys it. The boot now bind-mounts `/var/lib/containerd` onto the instance store beside `/mnt/fast/docker`, checks the free gigabytes against `IMAGE_UNPACKED_GB` before pulling, and writes the reason into the machine record as `state=failed` instead of echoing `image pull failed` into a log on a machine that is about to stop existing. Worth knowing: the four-engine image is 18 GB compressed against October's 9.7, so a boot that used to fit no longer did |
+| **no machine ever starts by itself** for a queued job, and a machine that is up **never turns itself off** | both are the same typo. `ApproximateNumberOfMessagesVisible` is not an SQS attribute — the depth of a queue is `ApproximateNumberOfMessages` — and one invalid name rejects the whole `GetQueueAttributes` call. The waker treats an unreadable queue as nothing waiting, so it never launched; the worker treats one as *cannot prove it is empty*, so it never stopped. Both are silent by design, and `tools/fake_aws.py` answered to the invented name, so every check passed. The fake now refuses names SQS does not have. To see the real answer: `aws sqs get-queue-attributes --queue-url <url> --attribute-names ApproximateNumberOfMessages` |
+| a job is refused for a checkpoint belonging to a **different engine** — an RFdiffusionAA job told it needs `Base_ckpt.pt`, `Present: nothing` | the image predates the engine. `engine_of` resolves a name it does not recognise to RFdiffusion, which is right for a spec with no `engine` key and wrong for one naming an engine added after the image was built, so the job is checked and billed as the wrong engine on a mount holding exactly the weights it asked for. `cdk deploy` does not replace the image: `deploy/aws/worker/build.sh image` does and nothing else does. The panel's `stale_image` banner and the sentence under the engine picker say this before a job is submitted; `gpu_status` hands the agent the same sentence |
+| an engine is in the menu and the machine will not run it | `gpu_cannot_run` carries the reason per engine and there are two: the card is too old for it (retire the machine and start a different one) or the model image does not have it (rebuild — a different card changes nothing). An image built with `WITHOUT=rfaa` or `WITHOUT=placer` reports the engines it actually has, so the one left out is greyed rather than offered |
+| a job fails for a reason the worker on disk no longer has | the image is older than the code. `deploy/aws/status.sh` says by how long; a job that came back with `worker_mismatch` already said so. `cdk deploy` then `build.sh image`, and let any running machine idle off |
 | every launch fails immediately | the vCPU quota, or `RunInstances` being refused — check the submit Lambda's logs |
+| a PLACER job ends in `KeyError: 'N'`, or a build in `openbabel cannot load` | the image has no `libX11`, `libXext` or `libXrender`, and openbabel's plugins need all three. It imports without them and reads nothing. Images up to `build-25` are like this: `cdk deploy`, then `build.sh image`, then a new machine |
 | a model fails its checksum | the copy in the bucket is damaged; re-run `publish-weights.py`, which will skip the good ones |
 | "The proteinCAD API is not answering" | `aws logs tail /aws/lambda/proteincad-Api… --follow` |
 | every call is 401 | signed out, or the token expired. The panel says so. |
@@ -742,7 +1122,7 @@ aws dynamodb query --region "$REGION" --table-name "$TABLE" \
 
 # how deep is the queue
 aws sqs get-queue-attributes --region "$REGION" --queue-url "$QUEUE" \
-  --attribute-names ApproximateNumberOfMessagesVisible \
+  --attribute-names ApproximateNumberOfMessages \
                     ApproximateNumberOfMessagesNotVisible
 
 # anything that killed the worker twice
@@ -783,10 +1163,16 @@ The five that bound the bill:
 | `machineStarts` | 5 | machine starts per user per day |
 | `globalDailyLaunches` | 20 | launches by everyone together |
 
-Plus `idleMinutes`, which is the one that matters most. Thirty is a guess at
-"long enough that setting up a second design does not pay for a second boot and
-a second download". If people mostly send one job and walk away, fifteen is
-cheaper; if they work in long sittings, forty-five wastes less of their time.
+And two that apply to everybody who is not on `proteincad:owners`:
+
+| | now | |
+|---|---|---|
+| `guestDailyJobs` | 2 | jobs per guest per UTC day |
+| `guestGlobalDailyJobs` | 10 | jobs by all guests together |
+
+Plus `idleMinutes`, which is the one that matters most. It is 15: cheap if people
+mostly send one job and walk away. If they work in long sittings, thirty or
+forty-five wastes less of their time.
 
 ## The limits, and where to change them
 
@@ -796,13 +1182,20 @@ a bill. Every one is a context value in
 
 | context value | now | what it bounds |
 |---|---|---|
-| `proteincad:dailyJobs` | **20** | jobs one person may run per UTC day |
+| `proteincad:owners` | *your address* | who gets the owner's allowance; everybody else is a guest. Empty means there are no guests and one allowance for all |
+| `proteincad:dailyJobs` | **20** | jobs one owner may run per UTC day |
+| `proteincad:guestDailyJobs` | **2** | jobs one guest may run per UTC day |
+| `proteincad:guestGlobalDailyJobs` | **10** | jobs by all guests together, per day |
 | `proteincad:concurrentJobs` | **2** | jobs one person may have queued or running at once |
-| `proteincad:machineStarts` | **5** | times one person may start the GPU machine per day |
+| `proteincad:machineStarts` | **5** | times one person may start a machine per day, counted per fleet |
 | `proteincad:globalDailyJobs` | **100** | jobs by everyone together, per day |
-| `proteincad:globalDailyLaunches` | **20** | machine starts by everyone together, per day |
-| `proteincad:idleMinutes` | **30** | idle minutes before the machine shuts itself down |
+| `proteincad:globalDailyLaunches` | **20** | machine starts by everyone together, per day, counted per fleet |
+| `proteincad:instanceTypes` | **g4dn.xlarge,g6.xlarge** | the cards Start offers; the first is the default |
+| `proteincad:cpuInstanceTypes` | **c7i.2xlarge,c7i.4xlarge** | the machines with no card. *Empty* means there is no second fleet at all |
+| `proteincad:idleMinutes` | **15** | idle minutes before the machine shuts itself down |
 | `proteincad:maxDesigns` | **8** | designs in a single job |
+| `proteincad:accountMb` | **5120** | megabytes of campaigns and settings one owner may keep with their account |
+| `proteincad:guestAccountMb` | **250** | the same, for a guest. Each object is also capped at 25 MB and a campaign at 2000 objects, in `cloud_api.py` |
 | `proteincad:budgetUsd` | **120** | the monthly figure the alert fires against |
 | `proteincad:budgetEmail` | *empty* | **who gets told.** No email, no alert |
 
@@ -819,7 +1212,12 @@ Or edit `cdk.json` if you would rather they were written down.
 
 ### The number worth doing arithmetic on
 
-**`globalDailyJobs` is the one that binds, and at 100 it does not bind at all.**
+**With the guest tier on, strangers are bounded at ten jobs a day**, which at
+fifteen minutes each is two and a half GPU hours: about $1.35 a day, $41 a month.
+Read the rest of this section as what happens if you raise `guestGlobalDailyJobs`,
+clear `proteincad:owners`, or add many owners. Each owner has `dailyJobs`.
+
+**Without it, `globalDailyJobs` is the one that binds, and at 100 it does not bind at all.**
 
 A design job occupies the GPU for roughly fifteen minutes. A hundred of them is
 twenty-five hours of work, which is more than a day has — so at the default the
@@ -842,9 +1240,9 @@ actually cap something, pick the daily spend you are willing to see and divide:
 | 15 | 3.75 | $60 / month |
 
 Thirty is the value that matches the $120 budget alert, which is otherwise
-telling you about a month you can no longer change. The per-user caps are not
-the protection here — twenty jobs each is generous, and the whole point of open
-sign-up is that the number of users is not something you control.
+telling you about a month you can no longer change. A per-user cap alone is not
+the protection — the whole point of open sign-up is that the number of users is
+not something you control — which is why the guest pool exists.
 
 ## What has and has not been tried
 
@@ -855,15 +1253,37 @@ whole hosted path — sign in, start a machine, watch it boot, download two mode
 in parallel, submit, fetch the result, and the capacity-failure message — has
 been driven in a browser against those same stand-ins.
 
-Not tried: `cdk deploy` against a real account, either CodeBuild, and a real
-model run on a real card. The template synthesizes and
-`python3 tools/check_stack.py` asserts its security properties — including that
-the image is built for `linux/amd64` and that the machine can be reached with
-Session Manager — but nothing here has met AWS.
+Beyond the stand-ins, this is a live deployment: the stack, all three CodeBuilds,
+machine launches, on-demand weights, split boot, the on-demand classic pull and
+real model runs on a T4 have all happened. Which engines have produced something
+and which have not is kept in one place, [docs/status.md](../../docs/status.md).
+`python3 tools/check_stack.py` asserts the template's security properties —
+including that the image is built for `linux/amd64` and that the machine can be
+reached with Session Manager.
 
-The two most likely places for the first real run to stumble, so you know where
-to look: the **image build**, where `colab_worker.py setup` resolves torch and
-DGL against an index that has been unreliable before (the build fails on an
-explicit import check rather than at the first job, which is the point of that
-check), and the **first fold**, where ESMFold is loaded from a directory rather
-than a Hugging Face repo id for the first time.
+Not seen: the five-minute waker launching anything. Every `RunInstances` CloudTrail
+has kept since 1 October came from the submit Lambda, and until its SQS fix the
+waker could not read the queue at all. And no budget alarm is set.
+
+**The cardless fleet, specifically.** Its lane choice, its launch, its separate
+records and counters, the refusal of a design job on a machine with no card,
+and a card draining both lanes are all exercised in `tools/check_cloud.py`;
+`tools/check_stack.py` asserts that the second launch template boots a machine
+that writes the other record and reads only its own queue, and that IAM pins
+each template to its own fleet's instance types.
+
+What is **not** proven here is the one thing no stand-in can prove: that the
+model image's PLACER environment runs a model on a machine with no NVIDIA
+driver and no `--gpus` flag. There is real evidence short of that — the image
+build runs `import torch, dgl, se3_transformer, PLACER` inside that
+environment, in CodeBuild, on a CPU-only machine, and fails the build if it
+does not work — and PLACER selects its own device, which is upstream's design
+and how it runs on a laptop. But an import is not a run. The first cardless
+machine should be given a 10-sample `pocket` score and watched; if the
+container dies on a CUDA library it cannot find, that is a build-arg fix in
+the image, not a change to any of the above.
+
+On a fresh account the likeliest place to stumble is the **image build**, where
+`colab_worker.py setup` resolves torch and DGL against an index that has been
+unreliable before. The build fails on an explicit import check rather than at the
+first job, which is the point of that check.

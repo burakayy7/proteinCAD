@@ -20,7 +20,7 @@
 >
 > Use **[SERVERLESS-DEPLOY.md](SERVERLESS-DEPLOY.md)** instead: Cognito
 > sign-in, per-user and global limits on both jobs and machine starts, a queue,
-> results through short-lived links — and **about $1/month standing**, because
+> results through short-lived links — and **a few dollars a month standing**, because
 > nothing exists while nobody is designing. If you already built this path,
 > step 8 of that document tears it down.
 

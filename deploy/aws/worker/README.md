@@ -20,22 +20,27 @@ This file is the short version and the caveats.
 
 | | |
 |---|---|
-| `Dockerfile` | the model image: python, torch, dgl, the two checkouts. **No weights.** |
+| `Dockerfile` | the classic image: every engine, each in its own environment. **No weights**, except PLACER's, which are in its repository |
+| `Dockerfile.core` | the small image — RFdiffusion3, ProteinMPNN, Boltz-1, RPXDock — booted when `../boot-mode.sh` says `split`, which it does on the live deployment. See docs/boot-modes.md |
 | `model_runner.py` | what runs inside it. An adapter around `colab_worker.py`, not a second copy. |
 | `proteincad-sqs.service` | systemd unit, `Restart=always`, installed by user data |
-| `build.sh` | starts either CodeBuild and waits. `build.sh image` / `build.sh weights` |
+| `build.sh` | starts a CodeBuild and waits. `build.sh image` / `core` / `weights` |
 | `publish-weights.py` | what the weights build runs: fetch from source, hash, upload |
 
 ## Building it
 
 ```sh
-deploy/aws/worker/build.sh image      # ~25 min: docker build, push, pin the digest
+deploy/aws/worker/build.sh image      # ~30 min: docker build, push, pin the digest
+deploy/aws/worker/build.sh core       # ~10 min: the same for the core image
 deploy/aws/worker/build.sh weights    # ~40 min: 12.5 GB from source into the bucket
 deploy/aws/worker/build.sh weights esmfold    # just one model
-deploy/aws/worker/build.sh weights esm3       # the second engine, 5.5 GB
+deploy/aws/worker/build.sh weights esm3       # 5.5 GB; also proteina, rfdiffusion_aa,
+                                              # rfdiffusion3, boltz1,
+                                              # rpxdock_ilv_h, rpxdock_ailv_h
+deploy/aws/worker/build.sh weights ligandmpnn # 42 MB: four checkpoints, no image to build
 ```
 
-Both run in CodeBuild rather than locally, for two different reasons.
+All of them run in CodeBuild rather than locally, for two different reasons.
 
 **The image, because of the platform.** A `docker build` on an Apple Silicon
 laptop produces an `arm64` image, and a `g4dn` cannot run one at all — the
@@ -44,15 +49,15 @@ machine that terminates itself fifteen seconds later. The buildspec passes
 `--platform linux/amd64` explicitly, and `tools/check_stack.py` asserts that it
 does.
 
-**The weights, because of the size.** Twelve and a half gigabytes down and the
+**The weights, because of the size.** Twelve and a half gigabytes or more down and the
 same back up is an evening on a domestic connection and forty minutes on a build
 host beside the bucket, where the upload never leaves AWS.
 
-Both projects build the context that `cdk deploy` uploaded, so what they build
+All three projects build the context that `cdk deploy` uploaded, so what they build
 is the version you deployed. Change the Dockerfile or the publisher, and
 `cdk deploy` before rebuilding.
 
-## What a machine does with its first ninety seconds
+## What a machine does as it boots
 
 The boot script is in the CDK stack (`machine()` in
 [`../cdk/proteincad_stack.py`](../cdk/proteincad_stack.py)), because it is part
@@ -61,18 +66,23 @@ of the launch template rather than a file anybody installs. In order:
 1. Find the instance store — by `lsblk … | grep 'Instance Storage'`, not by
    guessing `/dev/nvme1n1`, because on Nitro the EBS root is NVMe too — format
    it, mount it at `/mnt/fast`.
-2. Point Docker's data root at it. The image is 7 GB unpacked; on the root
-   volume that would be most of it, and here it is 6% of a disk that costs
-   nothing and dies with the instance.
+2. Point Docker's data root at it, and bind-mount `/var/lib/containerd` onto it
+   too: under Docker's containerd image store the layers go there whatever
+   `data-root` says. It checks there is room before pulling.
 3. Make sure the SSM agent is running, so there is a way in if the next step
-   fails. Then read the pinned image digest from SSM, log in to ECR, and pull.
-4. Sync the worker from `s3://…/code/`, write `worker.env`, install the unit,
-   and a sudoers line allowing exactly `/sbin/shutdown -h now`.
+   fails. Then read the boot mode and the pinned digest from SSM, log in to ECR,
+   and pull: the core image in `split`, the classic one otherwise.
+4. Sync the worker from `s3://…/code/`, write `worker.env`, install the unit and
+   the root power helper: the worker leaves a flag file and the helper ends the
+   machine, or puts the dead-man switch off. The sudoers line from before it is
+   still there for `power off`.
 5. Start the worker.
 
-**No weights.** That is the difference between a machine that is useful in
-ninety seconds and one that is useful in twenty minutes. Weights arrive because
-somebody pressed Download, or because a job needs one and nobody did.
+Measured on the live deployment in split mode: 43 s to a working Docker, 163 s
+with the image, **173 s** to a worker that is ready. Classic is about nine minutes.
+
+**No weights.** They arrive because somebody pressed Download, or because a job
+needs one and nobody did.
 
 ## What the container may do
 
@@ -88,6 +98,13 @@ somebody pressed Download, or because a job needs one and nobody did.
 -v /mnt/fast/weights/proteinmpnn:ro                   sequence weights
 -v /mnt/fast/weights/esmfold:ro                       folding weights
 -v /mnt/fast/weights/esm3:ro                         ESM3, as a hub cache
+-v /mnt/fast/weights/<engine>:ro                     proteina, rfdiffusion_aa,
+                                                     rfdiffusion3, boltz1
+-v /mnt/fast/weights/rpxdock_<table>:ro              docking's tables, in a dock's
+                                                     container and no other
+-v /mnt/fast/weights/ligandmpnn:ro                   four 10 MB checkpoints, in the
+                                                     container of a sequence job that
+                                                     names LigandMPNN and no other
 ```
 
 It has no AWS credentials. It cannot reach the metadata service, because it has
@@ -99,6 +116,13 @@ to be told a new path: RFdiffusion reads `<repo>/models`, ProteinMPNN reads
 `<repo>/vanilla_model_weights`, and ESMFold is handed a directory instead of a
 Hugging Face repo id. That last one is why there is no HF cache anywhere in
 this design: a directory needs no cache layout, no symlinks and no lock files.
+
+PLACER is the one model with no mount in that list, and it is the only one that
+needs none. Its weights are 61 MB checked into its own repository under
+BSD-3-Clause, which covers them explicitly, so the image build clones them in
+along with the code. Nothing is published for it, nothing is downloaded for it,
+and `models_for` returns an empty list for a placer job — which also means a
+placer job runs on a machine that has fetched no weights at all.
 
 > ProteinMPNN checks its weights into its own git repository, so the image build
 > deletes them after cloning. Two copies of a weights file where only one is
@@ -112,7 +136,7 @@ host.** Anyone who can run `docker` can mount the host filesystem into a
 container. The container is locked down; the process that launches it is not.
 A deliberate trade for a prototype, and written here so it is a decision rather
 than an oversight. It matters less than it did: the host now lives for minutes
-and holds an IAM role scoped to one queue, one bucket and one table.
+and holds an IAM role scoped to two queues, one bucket and one table.
 
 **A failed job is not retried.** A container that exits non-zero or hits the
 time limit fails the job and the message is deleted. The only retry is the one
@@ -124,6 +148,16 @@ thing — a message that has killed the worker twice.
 hashes, and the file is deleted rather than kept. A truncated checkpoint loads
 without complaint and produces designs that mean nothing, which is a far worse
 failure than one that stops.
+
+**The same image runs on a machine with no GPU.** Stage three (PLACER) needs
+no card, so the hosted deployment has a second fleet of cardless machines and
+this image is what they pull too. `PROTEINCAD_FLEET=cpu` in the boot script is
+the whole difference: the container is started without `--gpus all`, which the
+nvidia runtime would otherwise refuse outright, no weights are fetched because
+PLACER's are in the image, and a job that needs a card is failed with a
+sentence saying so rather than dying inside the runtime. A machine *with* a
+card drains both lanes, so nothing is ever stranded by starting the bigger
+one. See "Two fleets" in ../SERVERLESS-DEPLOY.md.
 
 ## Getting a shell
 
@@ -145,7 +179,7 @@ aws ssm start-session --target i-…
 Once in:
 
 ```sh
-sudo cat /var/log/proteincad-boot.log     # the ninety seconds above
+sudo cat /var/log/proteincad-boot.log     # the boot above
 journalctl -u proteincad-sqs -f           # the worker
 docker ps                                  # is a job running
 ls -la /mnt/fast/weights                   # which models have arrived
