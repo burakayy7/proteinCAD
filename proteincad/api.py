@@ -898,9 +898,9 @@ def cloud_sign_in(request: Request) -> dict:
 # ever holds a credential -- see the note at the top of web/src/api.js -- so the
 # panel posts a prompt and polls an event log, and the loop runs here.
 #
-# Six routes, which is the whole interface: ask what the agent is, start a
-# campaign, say something to it, read what it has done, answer the gate it is
-# parked on, and download what it produced.
+# A handful of routes, which is the whole interface: ask what the agent is, start
+# a campaign, say something to it, read what it has done, answer the gate it is
+# parked on, download what it produced, and delete a campaign you are done with.
 
 
 @route("GET", "/api/agent")
@@ -1063,6 +1063,23 @@ def agent_cancel(request: Request) -> dict:
     afterwards starts it again."""
     campaign = _campaign(request)
     return request.context.agents.cancel(campaign).to_dict()
+
+
+@route("POST", "/api/agent/{campaign_id}/delete")
+def agent_delete(request: Request) -> dict:
+    """Delete one campaign: its transcript, notes, workspace and results.
+
+    A POST rather than a DELETE because it is one of the routes the panel
+    already reaches through every proxy and the browser's own CORS rules, and a
+    new verb is a new thing to allow in each. Refused while the campaign is
+    working -- stop it first. Answers with what went, not with the campaign,
+    which no longer exists to be described.
+    """
+    campaign = _campaign(request)
+    try:
+        return request.context.agents.delete(campaign)
+    except ToolError as error:
+        raise ApiError(str(error), 400) from error
 
 
 @route("GET", "/api/agent/{campaign_id}/artifacts/{name}")

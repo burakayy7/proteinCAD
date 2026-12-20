@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -87,6 +88,67 @@ MAX_RESULT_CHARS = 24_000
 HANDOVER_BYTES = 8_000_000
 
 SAFE_ID = re.compile(r"^[0-9a-f]{8,32}$")
+
+# ---------------------------------------------------------------- stop check
+#
+# A turn that ends in text ends the campaign: the loop cannot tell a goal met
+# from a goal given up on, because both are well-written paragraphs. Measured
+# 30 Nov over twelve campaigns, the second kind is common -- four failed
+# attempts at one method and a report; a refusal that was one wrong field and a
+# question ("May I use X instead?") with "if not, I will leave it stopped" for a
+# default. Both times the person supplied the next idea, and both times the
+# agent already held the tools for it.
+#
+# So a working exchange does not end on its first piece of prose. It gets a
+# STOP CHECK: a short note that is not the person, pointing at the section of
+# the instructions that says what to do, on a turn that thinks at full depth.
+# If the reply to that is another question asking leave, one more push, harder.
+# Then it ends: this is a second look, not a loop, and a person's own message
+# starts the count again. What it cannot do is make a person unavailable for a
+# decision that really is theirs -- the instructions say which those are, and
+# the agent can still stop on one.
+#
+# The text lives here and in web/src/agent/loop.js, word for word, because a
+# check test compares them; the reasoning lives once, in the shared
+# instructions, under STOP CHECK.
+STOP_CHECK_AFTER_CALLS = 6      # tool calls in this exchange before it applies
+MAX_PUSHES = 2                  # per exchange; a person's message resets it
+STOP_CHECK = (
+    "[proteinCAD, not the person] Stop check. You have ended your turn. Before that is "
+    "final, do the STOP CHECK in your instructions, at full depth: name what stopped "
+    "you, find the route you have not tried, and take it with a tool call. Reply in one "
+    "line only if the goal is met, or the one thing left is the person's alone to decide."
+)
+ASKED_AGAIN = (
+    "[proteinCAD, not the person] You asked for permission again. The person's veto is "
+    "the approval gate on spending, and nothing in the goal or its gates stops what you "
+    "proposed. Do it now, and say in your next message what you changed and why. If you "
+    "believe it changes the goal or a gate, name the sentence of the goal it would "
+    "change, in one line, and stop."
+)
+ASKS_LEAVE = re.compile(
+    r"\b(may i|should i|shall i|can i|could i|would you like|do you want|want me to|"
+    r"would you prefer|is that (ok|okay|acceptable)|are you (ok|happy) with|"
+    r"if (you (agree|approve|prefer|want|would like)|not, i)|"
+    r"(i'?ll|i will) (leave|hold|stop|wait|pause)|awaiting your|let me know|"
+    r"with your (approval|permission|go-ahead))\b", re.I)
+
+
+def _stop_check_for(state: dict, text: str) -> str:
+    """The note to push back with, or "" when this turn really is the end.
+
+    Counted in `state["exchange"]`: tool calls since a person last spoke, and
+    pushes made since then. Short exchanges (a question and an answer) are not
+    working campaigns and are left alone.
+    """
+    exchange = state.setdefault("exchange", {"calls": 0, "pushes": 0})
+    if int(exchange.get("pushes", 0)) >= MAX_PUSHES:
+        return ""
+    if int(exchange.get("calls", 0)) < STOP_CHECK_AFTER_CALLS:
+        return ""
+    if int(exchange.get("pushes", 0)) == 0:
+        return STOP_CHECK
+    return ASKED_AGAIN if ASKS_LEAVE.search(str(text or "")[-700:]) else ""
 
 
 def _instructions() -> str:
@@ -166,6 +228,8 @@ class Campaign:
             # Input items the model has not been shown yet: tool results, and
             # anything the person has said since its last turn.
             "unsent": [],
+            # Tool calls and stop-check pushes since a person last spoke.
+            "exchange": {"calls": 0, "pushes": 0},
             "error": "",
             "events": 0,
             "note_count": 0,
@@ -283,6 +347,23 @@ class Campaign:
         # Written beside and moved, so a reader never sees half a file.
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(self.state, indent=2, default=str))
+        temporary.replace(path)
+
+    # ---------------------------------------------------------------- thread
+
+    # The conversation as the provider was last shown it, for a provider that
+    # keeps none itself. A file of its own, not a key in the state: the state
+    # goes to the panel on every poll, and this is the largest thing there is.
+    def load_thread(self) -> dict | None:
+        try:
+            return json.loads((self.dir / "thread.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def save_thread(self, thread: dict) -> None:
+        path = self.dir / "thread.json"
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(thread))
         temporary.replace(path)
 
     # ---------------------------------------------------------------- events
@@ -563,6 +644,11 @@ class Agent:
                 return False
             return True
 
+        # A thread belongs to the model that made it. `set_model` clears the
+        # ones in memory; a campaign read off disk afterwards is caught here.
+        if state.get("thread_model") not in (None, self.model.settings.model):
+            state["response_id"] = ""
+
         items = self._input_items()
         if not items and state.get("response_id"):
             # Nothing new to say and the thread is where we left it: the turn
@@ -573,36 +659,53 @@ class Agent:
         state["status"] = THINKING
         self.campaign.save()
 
+        # A turn that follows a stop check thinks at full depth, whatever the
+        # person set for the rest: that is the turn the check exists for.
+        effort = "high" if state.pop("boost", False) else ""
+        previous = state.get("response_id", "")
+        continuing = {}
+        if previous and getattr(self.model, "client_thread", False):
+            continuing["thread"] = self.campaign.load_thread()
         try:
             reply = self.model.respond(
                 instructions=_instructions(),
                 items=items,
                 tools=agent_tools.schemas(),
-                previous_id=state.get("response_id", ""),
+                previous_id=previous,
+                effort=effort,
+                **continuing,
             )
         except llm.LlmThreadGone:
-            # The provider's thread expired. The record is the record: replay
-            # it and carry on, which is why this is not an error.
+            # The thread expired or cannot be continued. The record is the
+            # record: replay it and carry on, which is why this is not an error.
             self.campaign.append({"type": "info",
-                                  "text": "the model's stored thread expired; replaying the "
-                                          "campaign record"})
+                                  "text": "the model's thread could not be continued; "
+                                          "replaying the campaign record"})
             state["response_id"] = ""
             reply = self.model.respond(
                 instructions=_instructions(),
                 items=self._transcript(),
                 tools=agent_tools.schemas(),
+                effort=effort,
             )
 
+        if reply.get("thread"):
+            self.campaign.save_thread(reply["thread"])
         state["response_id"] = reply["id"] if reply.get("stored") else ""
+        state["thread_model"] = self.model.settings.model
         state["spent"]["turns"] = int(state["spent"].get("turns", 0)) + 1
         state["spent"]["searches"] = int(state["spent"].get("searches", 0)) + reply["searches"]
         for key, value in reply["usage"].items():
             state["usage"][key] = int(state["usage"].get(key, 0)) + int(value)
         self.campaign.save()
 
+        for note in reply.get("notices") or []:
+            self.campaign.append({"type": "info", "text": note})
         if reply["text"]:
             self.campaign.append({"type": "message", "role": "assistant",
                                   "text": reply["text"]})
+        for update in reply.get("updates") or []:
+            self.campaign.append({"type": "update", "text": update})
         if reply.get("searches"):
             self.campaign.append({"type": "search", "count": reply["searches"]})
 
@@ -612,6 +715,10 @@ class Agent:
                             + (reply.get("why_incomplete") or "the reply hit a limit")
                             + ". Continue the campaign to let it finish.")
                 return False
+            push = _stop_check_for(state, reply["text"])
+            if push:
+                self._push_back(push)
+                return True
             self._idle()
             return False
 
@@ -687,12 +794,20 @@ class Agent:
             # still counts as a tool call -- see `_answer`.
             if cost == "gpu":
                 state["spent"]["gpu_jobs"] = int(state["spent"].get("gpu_jobs", 0)) + 1
+                # An approval pays for one run. It used to stay in the list for good,
+                # so a model that issued the same submission twice in one turn was
+                # asked once and billed twice, the second time with nobody shown it.
+                # A call that failed keeps its approval: retrying what never ran is
+                # not a new charge.
+                spent = agent_tools.approval_key(name, arguments)
+                state["approved"] = [key for key in state.get("approved", []) if key != spent]
             self._remember(name, result)
             self._answer(call, result, ok=True)
 
-        # Everything answered. The outputs become the next turn's input.
+        # Everything answered. The outputs become the next turn's input, ahead
+        # of anything a person said while the tools were running.
         state["unsent"] = [llm.function_output(call["call_id"], call["output"])
-                           for call in state.get("batch", [])]
+                           for call in state.get("batch", [])] + list(state.get("unsent") or [])
         state["batch"] = []
         self.campaign.save()
         return True
@@ -738,6 +853,8 @@ class Agent:
         """
         spent = self.campaign.state.setdefault("spent", {})
         spent["tool_calls"] = int(spent.get("tool_calls", 0)) + 1
+        exchange = self.campaign.state.setdefault("exchange", {"calls": 0, "pushes": 0})
+        exchange["calls"] = int(exchange.get("calls", 0)) + 1
         call["output"] = _truncate(json.dumps(result, default=str))
         self._record_result(call, result, ok=ok)
 
@@ -798,6 +915,8 @@ class Agent:
                     "to you: " + ", ".join(event.get("files") or [])))
             elif kind == "message" and event.get("role") == "user":
                 items.append(llm.user_message(event["text"]))
+            elif kind == "nudge":
+                items.append(llm.user_message(event["prompt"]))
             elif kind == "message":
                 items.append(llm.assistant_message(event["text"]))
             elif kind == "call":
@@ -833,6 +952,23 @@ class Agent:
         return items
 
     # ----------------------------------------------------------- end states
+
+    def _push_back(self, note: str) -> None:
+        """Decline to let a working campaign end on its first paragraph.
+
+        Logged as its own event, so the person reading the campaign can see it
+        happened and why the next turn exists, and replayed from that event if
+        the provider's thread is lost -- a nudge that only lived in the queue
+        would vanish from a replay and leave the agent's next move unexplained.
+        """
+        state = self.campaign.state
+        exchange = state.setdefault("exchange", {"calls": 0, "pushes": 0})
+        exchange["pushes"] = int(exchange.get("pushes", 0)) + 1
+        self.campaign.append({"type": "nudge", "text": "stop check: asked to keep going "
+                              f"({exchange['pushes']} of {MAX_PUSHES})", "prompt": note})
+        state.setdefault("unsent", []).append(llm.user_message(note))
+        state["boost"] = True
+        self.campaign.save()
 
     def _idle(self) -> None:
         self.campaign.state["status"] = IDLE
@@ -935,7 +1071,7 @@ class AgentStore:
             "providers": [dict(entry) for entry in llm.PROVIDERS.values()],
             "model_pinned": self.model_pinned(),
             "effort_pinned": self.effort_pinned(),
-            "efforts": list(llm.EFFORTS),
+            "efforts": list(llm.efforts_for(self.model.settings.provider)),
             "structural_tools": {"available": ready, "why": why,
                                  "node": headless.version()},
             "budget": dict(BUDGET),
@@ -1064,6 +1200,8 @@ class AgentStore:
         # again is one button, and offering a stale menu is worse than none.
         if llm.provider_of(name) != llm.provider_of(previous):
             self.models = []
+            self.other_models = []
+            self.models_why = ""
             self.asked_models = False
         self._remember_setting(model=name)
 
@@ -1111,11 +1249,16 @@ class AgentStore:
             return
         name = str(saved.get("model") or "").strip()
         if name and not self.model_pinned():
-            self.model.settings.model = name
+            # Rebuilt, not renamed: the name decides the class, the address and
+            # the key. Renaming left a remembered Claude model being sent to
+            # OpenAI after a restart.
+            settings = llm.Settings.from_env(name)
+            settings.effort = self.model.settings.effort
+            self.model = llm.build_model(settings)
         # Read separately from the model, and pinned separately: a deployment
         # may well name one and leave the other to the person.
         effort = str(saved.get("effort") or "").strip().lower()
-        if effort in llm.EFFORTS and not self.effort_pinned():
+        if effort in llm.ALL_EFFORTS and not self.effort_pinned():
             self.model.settings.effort = effort
 
     def effort_pinned(self) -> bool:
@@ -1130,9 +1273,10 @@ class AgentStore:
         over the same API, asked to spend more or less.
         """
         wanted = str(effort or "").strip().lower()
-        if wanted not in llm.EFFORTS:
-            raise ToolError(f"{effort!r} is not a reasoning effort. "
-                            f"Pick one of {', '.join(llm.EFFORTS)}.")
+        allowed = llm.efforts_for(self.model.settings.provider)
+        if wanted not in allowed:
+            raise ToolError(f"{effort!r} is not a reasoning effort for "
+                            f"{self.model.settings.model}. Pick one of {', '.join(allowed)}.")
         if self.effort_pinned():
             raise ToolError(
                 "this server was started with PROTEINCAD_AGENT_EFFORT set, so the effort "
@@ -1197,6 +1341,7 @@ class AgentStore:
         if not text:
             raise ToolError("there is nothing in that message")
         campaign.append({"type": "message", "role": "user", "text": text})
+        campaign.state["exchange"] = {"calls": 0, "pushes": 0}
         # Queued as an input item as well as logged. The log is the record, but
         # a campaign whose thread the provider still holds is sent only what is
         # new -- so a message that was merely logged would never be read.
@@ -1262,6 +1407,50 @@ class AgentStore:
     def cancel(self, campaign: Campaign) -> Campaign:
         campaign.cancel()
         return campaign
+
+    def delete(self, campaign: Campaign) -> dict:
+        """Remove one campaign from disk: its record, notes, workspace and results.
+
+        What it was made of is counted first and handed back, so the panel can
+        say what went rather than that something did. It cannot be undone, and
+        it is the person's to do -- there is no tool for it, so the agent can
+        never delete a record, its own or an earlier campaign's.
+
+        Refused while the campaign is working: a thread stepping a record whose
+        folder disappears would write it straight back, half a campaign with no
+        goal. "Working" is a live thread, not the word in the state -- a server
+        that was stopped mid-turn leaves `thinking` on disk with nobody behind
+        it, and that campaign would otherwise be undeletable for ever.
+
+        The folder is checked rather than trusted: directly inside this store,
+        not a link, and holding a campaign record. The id was already matched
+        against `SAFE_ID`, but the cost of being wrong here is somebody's data.
+        """
+        campaign_id = campaign.state["id"]
+        folder = campaign.dir
+        with self.lock:
+            thread = self.threads.get(campaign_id)
+            if thread is not None and thread.is_alive():
+                raise ToolError("that campaign is still working. Stop it first, then "
+                                "delete it.")
+            inside = (folder.parent.resolve() == self.dir.resolve()
+                      and folder.name == campaign_id
+                      and not folder.is_symlink()
+                      and (folder / "campaign.json").is_file())
+            if not inside:
+                raise ToolError(f"{campaign_id} is not a campaign folder in this store, so "
+                                "it was not deleted.")
+            gone = {
+                "deleted": campaign_id,
+                "title": campaign.state.get("title") or campaign_id,
+                "results": len(campaign.state.get("artifacts", [])),
+                "files": len(campaign.list_files()),
+                "notes": int(campaign.state.get("note_count", 0)),
+            }
+            shutil.rmtree(folder)
+            self.loaded.pop(campaign_id, None)
+            self.threads.pop(campaign_id, None)
+        return gone
 
     # -------------------------------------------------------------- threads
 

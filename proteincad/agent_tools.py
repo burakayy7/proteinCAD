@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import emdb, headless, mock_design
+from . import stereo as stereo_backends
 from .analysis import analyse_structure
 from .colab_worker import (DEFAULT_STEPS, ENGINES, LOAD_SECONDS, describe_options,
                            designs_that_fit, estimate_seconds, minutes,
@@ -136,6 +137,25 @@ def tool(name: str, description: str, parameters: dict, cost: str = "none", free
         return function
 
     return decorator
+
+
+JOB_ID_NOTE = (
+    "The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the "
+    "hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- "
+    "and never a small number: `1` is not a job there. A copy running on a computer numbers its "
+    "jobs 1, 2, 3.")
+
+
+def _job_param(description: str = "") -> dict:
+    """The schema for a job id, which is a number in one deployment and a string in the other.
+
+    It said `integer` everywhere, which is true of a copy on somebody's computer and false of
+    the hosted site, where ids are 32-character strings. A model follows the schema it is
+    given: Bob, handed two jobs with long ids, called `wait_for` with `job: 1`, and the answer
+    was "no job 1".
+    """
+    return {"anyOf": [{"type": "integer"}, {"type": "string"}],
+            "description": (description + ". " if description else "") + JOB_ID_NOTE}
 
 
 def cost_of(context: ToolContext, name: str, arguments: dict) -> str:
@@ -615,48 +635,153 @@ def search_pdb(context: ToolContext, args: dict) -> dict:
 # -------------------------------------------------------------- the structures
 
 
+# --------------------------------------------------- the library's limits
+
+# What a listing shows, and the most it will. Past this the list is a wall the
+# model skims, and the narrowing arguments are the better tool.
+LIBRARY_SHOWN = 60
+LIBRARY_MAX = 200
+CAMPAIGNS_SHOWN = 25
+CAMPAIGNS_MAX = 100
+# Results before working files; anything else after both.
+LIBRARY_ORDER = {"result": 0, "working file": 1}
+# An earlier campaign's last words and notes, bounded like the current one's.
+LAST_WORDS_CHARS = 4000
+NOTE_SHOWN_CHARS = 400
+
+
 @tool(
     "open_structure",
     """Load a structure into the campaign workspace and describe what is in it:
 chains, how long each one is, its sequence, helix and sheet content, ligands.
-Give either a PDB id (fetched from the RCSB and cached), a design that a job
-produced, or the name of a file already in the workspace. Everything else that
-takes a `file` takes the name this returns.""",
+Give a PDB id (fetched from the RCSB and cached), a design that a job
+produced, or the name of a file: one already in the workspace, or one an
+earlier campaign made (`list_library` and `list_campaigns` find them).
+
+A file taken from an earlier campaign comes back with `from`: whose it was,
+what kind of file, the note its author left on it and the job that made it.
+Read that before building on it -- a result can be published as a diagnostic, an
+unsequenced backbone or a failed attempt, and the note says which. Two earlier
+campaigns can each have a file of the same name; `campaign` says whose you mean.
+Everything else that takes a `file` takes the name this returns.""",
     {
         "type": "object",
         "properties": {
             "pdb_id": {"type": "string", "description": "A PDB id, e.g. 7CGO"},
-            "file": {"type": "string", "description": "A file already in the workspace"},
-            "job": {"type": "integer", "description": "Open a result of this design job"},
+            "file": {"type": "string",
+                     "description": "A file in the workspace, or the name of one an "
+                                    "earlier campaign made"},
+            "campaign": {"type": "string",
+                         "description": "With `file`: the earlier campaign to take it "
+                                        "from -- its id (or the start of it), or a few "
+                                        "words of its title. Use it when the name alone "
+                                        "could be two files, or to be sure whose it is"},
+            "job": _job_param("Open a result of this design job"),
             "design": {"type": "integer",
                        "description": "Which design of that job, 0-based (default 0)"},
         },
     },
 )
 def open_structure(context: ToolContext, args: dict) -> dict:
-    name, text = _load(context, args)
+    name, text, origin = _load(context, args)
     path = context.campaign.write_file(name, text)
     summary = headless.summary(text, name=path.name)
-    return {"file": path.name, "bytes": len(text), **summary}
+    out = {"file": path.name, "bytes": len(text), **summary}
+    if origin:
+        out["from"] = origin
+    return out
 
 
 @tool(
     "list_library",
     """Every structure you can open by name without being handed it: what this
 campaign already has, the results and working files of earlier campaigns on
-this server, and the sample and cache directories. Read it before asking anyone
-to find a file for you -- if the person says "the ring from last time" or the
-scene names a structure, it is almost certainly in here.""",
-    {"type": "object", "properties": {}},
+this server, and the sample and cache directories. Results come first, newest
+first, each with the note its author left on it and the job that made it.
+Read it before asking anyone to find a file for you -- if the person says "the
+ring from last time" or the scene names a structure, it is almost certainly in
+here. `campaign` lists one earlier campaign's files only; `query` keeps the
+ones whose name, note or campaign matches every word.""",
+    {
+        "type": "object",
+        "properties": {
+            "campaign": {"type": "string",
+                         "description": "Only this earlier campaign's files: its id (or "
+                                        "the start of it), or a few words of its title"},
+            "query": {"type": "string",
+                      "description": "Only files whose name, note or campaign title "
+                                     "contains every one of these words"},
+            "limit": {"type": "integer",
+                      "description": f"How many to list, up to {LIBRARY_MAX} "
+                                     f"(default {LIBRARY_SHOWN})"},
+        },
+    },
 )
 def list_library(context: ToolContext, args: dict) -> dict:
     mine = sorted(entry["name"] for entry in context.campaign.list_files())
-    shelf = [{"file": entry["name"], "kind": entry["source"],
-              "from": entry["where"], "bytes": entry["bytes"]}
-             for entry in _library(context)[:60]]
-    return {"workspace": mine, "library": shelf,
-            "how": "open_structure with file set to any of these names copies it "
-                   "into this campaign's workspace; the extension is optional"}
+    only = _resolve_campaign(context, args.get("campaign"))
+    query = str(args.get("query") or "").strip()
+    limit = _limit(args.get("limit"), LIBRARY_SHOWN, LIBRARY_MAX)
+
+    entries = [] if only and only.get("self") else [
+        entry for entry in _library(context)
+        if (not only or entry["campaign"] == only["id"])
+        and _mentions(query, entry["name"], entry["note"], entry["where"])]
+    # A published result is the thing somebody stood behind, so it leads: a
+    # campaign that left sixty working files must not push another campaign's
+    # one real design off the end of the list. Stable, so newest stays first.
+    entries.sort(key=lambda entry: LIBRARY_ORDER.get(entry["source"], 2))
+    shelf = [_library_row(entry) for entry in entries[:limit]]
+    out = {"workspace": mine, "library": shelf, "total": len(entries),
+           "how": "open_structure with file set to any of these names copies it "
+                  "into this campaign's workspace; the extension is optional. Add "
+                  "campaign when the same name is in more than one"}
+    if len(entries) > len(shelf):
+        out["more"] = (f"{len(entries) - len(shelf)} more not shown; narrow it with "
+                       "campaign or query, or raise limit")
+    if only and only.get("self"):
+        out["note"] = "that is this campaign: its own files are the workspace above"
+    return out
+
+
+@tool(
+    "list_campaigns",
+    """The earlier campaigns on this server: what each was asked, how it ended,
+when, and what it left behind (its results, its jobs, how many notes it wrote).
+Newest first. Use it when the person refers to earlier work -- "the previous
+run", "what we did yesterday", "the rotor from the EMD-25575 attempt", "job 7" --
+and you need to find which campaign they mean. Then `read_record` with
+`campaign` reads what it concluded and why, `list_library` with `campaign`
+lists its files, and `open_structure` with `file` and `campaign` brings one in.
+`query` keeps the campaigns whose title, goal, notes or result names contain
+every one of its words.""",
+    {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string",
+                      "description": "Only campaigns that mention every one of these words"},
+            "limit": {"type": "integer",
+                      "description": f"How many to list, up to {CAMPAIGNS_MAX} "
+                                     f"(default {CAMPAIGNS_SHOWN})"},
+        },
+    },
+)
+def list_campaigns(context: ToolContext, args: dict) -> dict:
+    query = str(args.get("query") or "").strip()
+    limit = _limit(args.get("limit"), CAMPAIGNS_SHOWN, CAMPAIGNS_MAX)
+    rows = [_campaign_row(entry) for entry in _earlier(context)
+            if not query or _mentions(query, *_campaign_text(entry))]
+    out = {"campaigns": rows[:limit], "total": len(rows),
+           "this_campaign": context.campaign.state.get("id"),
+           "how": "read_record with campaign set to an id reads what it concluded; "
+                  "list_library with campaign lists its files; open_structure with "
+                  "file and campaign opens one"}
+    if len(rows) > limit:
+        out["more"] = f"{len(rows) - limit} more not shown; narrow it with query"
+    if not rows:
+        out["note"] = ("no earlier campaign matches that" if query
+                       else "this server has no earlier campaigns")
+    return out
 
 
 @tool(
@@ -928,6 +1053,100 @@ def crop_structure(context: ToolContext, args: dict) -> dict:
     path = context.campaign.write_file(out, _carry(context, cropped["pdb"], source))
     return {"file": path.name, "atoms": cropped["atoms"], "residues": cropped["residues"],
             "spans": cropped["spans"], "site": cropped["site"]}
+
+
+def _stripped_name(source: str, ligands: list) -> str:
+    """`calmodulin-no-ca.pdb`: what was taken out, where it can be read.
+
+    The same rule as `strippedName` in tools.js, because a name that differs
+    between the two agents is a file the other one cannot be told about.
+    """
+    said = [re.sub(r"[^A-Za-z0-9]+", "", name).lower() for name in ligands]
+    said = [name for name in said if name][:3]
+    stem = source.rsplit(".", 1)[0]
+    return f"{stem}-no-{'-'.join(said) or 'ligand'}.pdb"
+
+
+@tool(
+    "strip_ligand",
+    """Write a copy of a structure with the ligands you name taken out, and nothing else
+changed: `CA` removes every calcium, `A-149` or `A-CA-149` removes that one. This is how to
+make the ion-free half of a holo/apo pair. Every line of the polymer comes back exactly as
+it was -- alternate conformers, occupancies and B-factors included -- and the copy is read
+back and compared with its source, so a copy whose polymer differs by one atom is refused
+instead of written. The reply says what was removed and where it was, and what is still in
+the file. Polymer residues, and anything you did not name, are never touched.
+
+`crop_structure` with `include_ligands: false` is not a substitute: it rewrites the file
+from the parsed structure and drops alternate conformers (cropping all of 1CLL lost three
+polymer atoms), so a pair made that way differs by more than the ion. PDB files only.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "A PDB file in the workspace"},
+            "ligand": {"description": "What to remove: `CA`, `HEM`, `HOH` (every residue of "
+                                      "that name), or one residue as `A-149` or `A-CA-149`.",
+                       "anyOf": [{"type": "string"},
+                                 {"type": "array", "items": {"type": "string"}}]},
+            "name": {"type": "string",
+                     "description": "What to call the copy (default `<file>-no-<ligand>.pdb`)"},
+        },
+        "required": ["file", "ligand"],
+    },
+)
+def strip_ligand(context: ToolContext, args: dict) -> dict:
+    source = _name(args.get("file"))
+    ligands = _as_names(args.get("ligand"))
+    if not ligands:
+        raise ToolError("say which ligand to remove, by name -- `CA` -- or as `A-149`. "
+                        "Nothing is removed that was not named.")
+    out = _name(args.get("name") or _stripped_name(source, ligands))
+    if out == source:
+        raise ToolError(f"`{out}` is the file this copy is made from, and a copy that "
+                        "replaced its source would leave no holo to compare it with. "
+                        "Give it another name.")
+    try:
+        done = headless.call("strip", structure={"text": _text(context, source), "name": source},
+                             ligand=ligands)
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+    path = context.campaign.write_file(out, _carry(context, done.pop("pdb"), source))
+    return {"file": path.name, "from": source, **done}
+
+
+@tool(
+    "sequence_identity",
+    """How much of one structure's sequence is the same as another's, position for position:
+a design against its parent, or one design against another. Residues are paired by the number
+the files give them, so it is exact for anything made from the other by sequence design or
+partial diffusion, and it refuses -- rather than aligns -- two chains that are neither
+numbered alike nor the same length. Free, and instant. The reply carries the identity, the
+positions that differ, and what to make of it; chains are paired by id unless you name them.""",
+    {
+        "type": "object",
+        "properties": {
+            "file_a": {"type": "string", "description": "The parent, or the first design"},
+            "file_b": {"type": "string", "description": "The design, or the second"},
+            "chain_a": {"type": "string", "description": "Only this chain of the first; the "
+                                                          "second's chain is the same unless "
+                                                          "`chain_b` says otherwise"},
+            "chain_b": {"type": "string"},
+        },
+        "required": ["file_a", "file_b"],
+    },
+)
+def sequence_identity(context: ToolContext, args: dict) -> dict:
+    one = _name(args.get("file_a"))
+    two = _name(args.get("file_b"))
+    try:
+        return headless.call(
+            "identity",
+            a={"text": _text(context, one), "name": one},
+            b={"text": _text(context, two), "name": two},
+            chain_a=str(args.get("chain_a") or "").strip(),
+            chain_b=str(args.get("chain_b") or "").strip())
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
 
 
 @tool(
@@ -1571,7 +1790,7 @@ on, or scan as a rotor against an axle.""",
     {
         "type": "object",
         "properties": {
-            "job": {"type": "integer", "description": "A backbone job"},
+            "job": _job_param("A backbone job"),
             "design": {"type": "integer", "description": "0-based index (default 0)"},
             "name": {"type": "string", "description": "What to call the file"},
         },
@@ -1759,7 +1978,7 @@ GPU.""",
     {
         "type": "object",
         "properties": {
-            "job": {"type": "integer"},
+            "job": _job_param(),
             "design": {"type": "integer", "description": "0-based index (default 0)"},
             "file": {"type": "string",
                      "description": "A workspace file, instead of a job: what to sequence"},
@@ -1884,7 +2103,14 @@ GPU.""",
                               "description": "Models per design (default 20). It is "
                                              "multiplied by the number of designs, so the "
                                              "hosted API lowers it to hold the total down."},
-            "runner": {"type": "string"},
+            "runner": {"type": "string",
+                       "description": "Which runner, on a copy of proteinCAD that someone "
+                                      "runs themselves: `design_catalogue` lists them. "
+                                      "Leave it out on the hosted site, which has one "
+                                      "(`cloud`) and refuses any other name. LigandMPNN is "
+                                      "chosen with `sequencer`, not here; the `ligandmpnn` "
+                                      "runner is a local one that picks sequences and does "
+                                      "not fold them."},
         },
     },
     cost="gpu",
@@ -2261,9 +2487,8 @@ Costs GPU otherwise.""",
             "file": {"type": "string",
                      "description": "A workspace file to score: a design, a structure "
                                     "you opened, an assembly you built"},
-            "job": {"type": "integer",
-                    "description": "Instead of `file`: a job whose design to score. A "
-                                   "`fold` job, normally -- its output has a sequence"},
+            "job": _job_param("Instead of `file`: a job whose design to score. A `fold` job, "
+                              "normally -- its output has a sequence"),
             "design": {"type": "integer", "description": "0-based index (default 0)"},
             "residue": {"type": "string",
                         "description": "The crop centre for the `pocket` protocol, as "
@@ -2523,7 +2748,7 @@ GPU.""",
     {
         "type": "object",
         "properties": {
-            "job": {"type": "integer", "description": "A job whose design to predict"},
+            "job": _job_param("A job whose design to predict"),
             "design": {"type": "integer", "description": "0-based index (default 0)"},
             "with_target": {"type": "boolean",
                             "description": "With `job`: predict it with its target (default "
@@ -2774,7 +2999,7 @@ Free and local where RPXDock is installed. No GPU.""",
                 "description": "One, two or three parts, in the architecture's order",
                 "items": {"type": "object", "properties": {
                     "file": {"type": "string", "description": "A workspace structure"},
-                    "job": {"type": "integer", "description": "Or a job ..."},
+                    "job": _job_param("Or a job ..."),
                     "design": {"type": "integer", "description": "... and which of its designs "
                                                                  "(default 0)"},
                     "chains": {"type": "string",
@@ -2877,7 +3102,7 @@ def dock_structures(context: ToolContext, args: dict) -> dict:
     """Where a design job has got to: its status, how many designs are done, the
 command the runner built, and the metrics on each result. Call it once; use
 wait_for rather than calling it in a loop.""",
-    {"type": "object", "properties": {"job": {"type": "integer"}}, "required": ["job"]},
+    {"type": "object", "properties": {"job": _job_param()}, "required": ["job"]},
 )
 def job_status(context: ToolContext, args: dict) -> dict:
     return _job(context, args.get("job")).to_dict()
@@ -2897,7 +3122,7 @@ def list_jobs(context: ToolContext, args: dict) -> dict:
     "cancel_job",
     """Stop a running or queued design job. Does not delete what it already
 produced.""",
-    {"type": "object", "properties": {"job": {"type": "integer"}}, "required": ["job"]},
+    {"type": "object", "properties": {"job": _job_param()}, "required": ["job"]},
 )
 def cancel_job(context: ToolContext, args: dict) -> dict:
     job = _job(context, args.get("job"))
@@ -2967,7 +3192,7 @@ the campaign interrupts it.""",
     {
         "type": "object",
         "properties": {
-            "job": {"type": "integer"},
+            "job": _job_param(),
             "scan": {"type": "string"},
             "seconds": {"type": "integer",
                         "description": "How long to wait, up to 900 (default 300)"},
@@ -3027,7 +3252,7 @@ in the answer.""",
             "file": {"type": "string",
                      "description": "A workspace file to publish, e.g. a ring from "
                                     "make_ring"},
-            "job": {"type": "integer", "description": "Or a design job to take a result from"},
+            "job": _job_param("Or a design job to take a result from"),
             "design": {"type": "integer", "description": "0-based index (default 0)"},
             "name": {"type": "string", "description": "File name for the download, .pdb"},
             "note": {"type": "string", "description": "One line on what this is and why"},
@@ -3874,6 +4099,315 @@ def switch_evidence(context: ToolContext, args: dict) -> dict:
             states, rows("predictions", "prediction"),
             decoys=rows("decoys", "decoy") if args.get("decoys") else None,
             hold_still=args.get("hold_still"))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
+    "stereochemistry",
+    """Is the backbone strained, do atoms sit on top of each other, and is
+anything buried with nothing to bond to? The check a reviewer makes first, and
+the one this build had no answer for. Free of GPU, no approval.
+
+READ THIS BEFORE QUOTING ANYTHING FROM IT. There is no MolProbity and no Phenix
+in this build, so there is **no clashscore, no Ramachandran outlier percentage
+and no rotamer outlier percentage** in the reply, and those words are not used.
+A clashscore is defined over explicit hydrogens that `reduce` adds and radii
+that come with `probe`; an outlier is defined against reference distributions
+over thousands of deposited structures. Neither is here. What IS here is the
+geometry those definitions are computed from:
+
+    torsions     phi, psi, omega and chi1-chi4, measured. Flagged only where a
+                 flag needs no reference data: a cis or twisted peptide bond, a
+                 positive phi at a non-glycine, a chi1 off every staggered
+                 position. Every threshold is echoed and every one is a
+                 convention, not a measurement.
+    overlaps     non-bonded heavy atoms whose van der Waals spheres overlap by
+                 more than `min_overlap`, as a count and per 1000 atoms. Ions
+                 are excluded (a metal sits closer than any van der Waals sum to
+                 what coordinates it -- that is `metal_site`'s question), and
+                 polar pairs at hydrogen-bonding distance are listed apart
+                 rather than counted, because a hydrogen bond overlaps those
+                 spheres by construction.
+    buried       nitrogens and oxygens that are buried and have no partner of
+    unsats       the opposite kind nearby. The backbone half reads the same
+                 Kabsch & Sander hydrogen bonds the secondary-structure
+                 assignment computes, not a second criterion.
+
+`interface: {between, and}` is the question a hinge poses: two selections, as
+`measure_interface` takes them, and the buried polars split into the ones buried
+wherever they are and the ones buried BY THE CLOSURE -- exposed when the other
+lobe is taken away. Those are the ones the closed state pays for, and the ones
+a reviewer asks about first.
+
+`backends` says what the canonical numbers would need and reports each absent
+with the one command that would get it: `probe` or `phenix.molprobity` for a
+clashscore, PyRosetta for interface dG and its own buried unsats. **Nothing is
+substituted while a backend is absent.** Neither has ever run in this project.
+
+THE TRAP, and it is the reason to read `side_chains` first: a backbone with no
+side chains cannot fail a side-chain test. Every design engine here returns
+poly-glycine, so a design before `fold_design` has no chi angles, no side-chain
+polars and almost nothing to overlap -- and a reply full of zeros reads as a
+pass. The reply says NOTHING TO CHECK instead, and the verdict leads with it.
+Run this after sequence design, and on the predicted structure rather than on
+the backbone, if you want it to mean anything.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "The workspace file to measure"},
+            "interface": {
+                "type": "object",
+                "description": "Two halves, to ask which polars are buried by the closure.",
+                "properties": {
+                    "between": {"type": "string",
+                                "description": "One half, as a selection (`resi 1-75`)"},
+                    "and": {"type": "string", "description": "The other half"},
+                },
+                "required": ["between", "and"],
+            },
+            "min_overlap": {"type": "number",
+                            "description": "How far two van der Waals spheres may overlap "
+                                           "before the pair is listed, in angstroms. "
+                                           "Default 0.4, a convention."},
+            "bond_separation": {"type": "number",
+                                "description": "Atoms this many bonds apart or fewer are a "
+                                               "molecule, not a clash. Default 3."},
+            "buried_atom_sasa": {"type": "number",
+                                 "description": "Solvent-accessible area below which an atom "
+                                                "is buried, square angstroms. Default 1.0."},
+            "hbond_distance": {"type": "number",
+                               "description": "Heavy-atom distance inside which a polar pair "
+                                              "counts as bonded, angstroms. Default 3.2."},
+            "cis_limit": {"type": "number",
+                          "description": "How far omega may sit from zero and still be cis, "
+                                         "degrees. Default 30."},
+            "twist_limit": {"type": "number",
+                            "description": "How far omega may sit from planar before the "
+                                           "bond is called twisted. Default 30."},
+            "eclipsed_limit": {"type": "number",
+                               "description": "How far chi1 may sit from a staggered "
+                                              "position before it is called eclipsed. "
+                                              "Default 30."},
+            "limit": {"type": "number",
+                      "description": "Rows per list. Default 40; counts are over all of it."},
+        },
+        "required": ["file"],
+    },
+    cost="cpu",
+)
+def stereochemistry(context: ToolContext, args: dict) -> dict:
+    name = _name(args.get("file"))
+    text = _text(context, name)
+    thresholds = {key: args.get(key) for key in
+                  ("min_overlap", "bond_separation", "buried_atom_sasa", "hbond_distance",
+                   "cis_limit", "twist_limit", "eclipsed_limit", "limit")}
+
+    # The canonical backends are asked HERE, because the core runs in node and
+    # can reach neither a Python library nor a binary. Each row says whether it
+    # could be asked; an available one is run and its numbers go into the row.
+    rows = stereo_backends.backends()
+    for row in rows:
+        if not row["available"]:
+            continue
+        if row["id"] == "probe":
+            row.update(stereo_backends.clashscore(text))
+        elif row["id"] == "rosetta":
+            row.update(stereo_backends.rosetta_report(text))
+
+    try:
+        return headless.stereochemistry(text, name=name, interface=args.get("interface"),
+                                        backends=rows, **thresholds)
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
+    "coupling_plan",
+    """How this design would be TESTED, with binding and motion measured as one
+event rather than observed separately. For an ion-gated hinge, after
+`metal_site` and `switch_evidence`: those two passing is exactly the result that
+reads as coupling and is not -- a protein that binds zinc and a protein that
+hinges are two findings. Free of GPU, no approval.
+
+It returns two kinds of thing and never lets them be read as one kind:
+
+COMPUTED, from the predictions already in the workspace. Which residue pairs
+across the hinge would report the motion as a distance change a dye pair could
+see, and which would not, with the reason. Per condition it gives the RANGE of
+r over the samples and the range of transfer efficiency 1/(1 + (r/r0)^6) -- a
+range, never a single value, because a single value is what a population
+measurement is not. `separable` is true only when the two conditions' widened
+efficiency intervals do not touch, and when they touch the overlap is reported
+instead: the pessimistic reading, the same discipline as `switch_evidence`
+returning the worse state's number. It also picks a CONTROL pair inside
+`hold_still` that must NOT separate, and lists the donor-disrupting mutant's
+sequence and the two predictions it needs.
+
+NOT COMPUTED: `controls`, the measurements a bench scientist has to make, every
+row marked `required_not_run` -- binding by a method that is not this readout,
+the same protein apo and with metal, the mutant, chelator reversal and
+re-addition, unfolding, aggregation, and whether the metal acts on the dyes.
+`decision_rule` says coupling may be claimed only when all of those hold
+together, including that the titration's apparent constant agrees with the
+independent binding constant within `kd_tolerance_fold`.
+
+THREE NUMBERS ARE REQUIRED AND HAVE NO DEFAULT, because each moves every result
+that depends on it: `r0`, the Forster distance of the dye pair you mean to use,
+in angstroms; `reach`, how far the dye can sit from the residue it is attached
+to, which is the whole allowance for the C-beta proxy; and
+`kd_tolerance_fold`, the agreement you will accept between the two binding
+constants -- set before the titration, not after. A dye pair BY NAME is refused
+rather than looked up: this build ships no dye table and nothing has read one
+into it, the same refusal `metal_site` makes for an ion it has no parameters
+for.
+
+`across` and `hold_still` are required too. A pair that does not span `across`
+is two residues on one lobe, which move together; the control pair comes out of
+`hold_still` and is the one control this tool can place for you.
+
+What it cannot do is the point. There are no populations in it -- the real
+measurement is a distance distribution over many molecules and what this has is
+a handful of predicted structures, so `separable` means those widened ranges do
+not touch and nothing more. No affinity, no free energy, nothing about whether
+the metal binds, and no claim whatever that the mutant loses the site: that is
+the PRE-REGISTERED PREDICTION of the experiment. The reply is a checklist for a
+bench scientist to review, not a validated protocol, and it says so in
+`not_computed` every time.""",
+    {
+        "type": "object",
+        "properties": {
+            "states": {
+                "type": "array",
+                "description": "The two designed endpoints, as `switch_evidence` takes "
+                               "them. One must hold the ion and the other must not.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string",
+                                 "description": "What this state is called, e.g. `closed`"},
+                        "file": {"type": "string",
+                                 "description": "A workspace file holding it"},
+                    },
+                    "required": ["name", "file"],
+                },
+            },
+            "predictions": {
+                "type": "array",
+                "description": "Structures predicted FROM THE DESIGNED SEQUENCE, several "
+                               "per condition. Every distance here is measured in these, "
+                               "never in the two designed backbones. Exactly two "
+                               "conditions, one expecting each state.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "condition": {"type": "string",
+                                      "description": "What this was predicted under, e.g. "
+                                                     "`zinc` or `apo`"},
+                        "expect": {"type": "string",
+                                   "description": "The name of the state this condition is "
+                                                  "meant to produce"},
+                        "file": {"type": "string", "description": "A workspace file"},
+                        "name": {"type": "string",
+                                 "description": "A label for this sample. Optional."},
+                    },
+                    "required": ["condition", "expect", "file"],
+                },
+            },
+            "ion": {"type": "string",
+                    "description": "The metal, as `metal_site` takes it: `ZN`, or one of "
+                                   "several as chain-name-number (`A-ZN-301`). It is what "
+                                   "says which state is the bound one."},
+            "across": {"type": "string",
+                       "description": "One side of the hinge, as a selection (`resi 1-75`) "
+                                      "-- the same argument `metal_site` takes. A reporter "
+                                      "pair is a pair that spans it. Required."},
+            "hold_still": {"type": "string",
+                           "description": "The lobe that does not move, as a selection. The "
+                                          "control pair that must NOT separate comes out of "
+                                          "it. Required."},
+            "r0": {"type": "number",
+                   "description": "Forster distance of your dye pair, in angstroms. "
+                                  "REQUIRED, no default; a pair named instead of measured "
+                                  "is refused."},
+            "reach": {"type": "number",
+                      "description": "How far the dye can sit from its residue, in "
+                                     "angstroms: linker plus accessible volume. REQUIRED, "
+                                     "no default. Each condition's range is widened by it "
+                                     "before anything is called separable."},
+            "kd_tolerance_fold": {"type": "number",
+                                  "description": "Agreement required between the FRET "
+                                                 "titration's apparent constant and the "
+                                                 "independent binding constant, as a fold "
+                                                 "difference. REQUIRED, no default."},
+            "label_sites": {"type": "array",
+                            "description": "A pair you have already chosen, as two residue "
+                                           "labels (`[\"A42\", \"A118\"]`). Checked "
+                                           "against the same rejections and refused with "
+                                           "the reason if it is a donor, inside the shell, "
+                                           "buried, or on one lobe.",
+                            "items": {"type": "string"}},
+            "cutoff": {"type": "number",
+                       "description": "Furthest a donor may be from the ion, in angstroms. "
+                                      "Default 3.0, as `metal_site`."},
+            "shell_clearance": {"type": "number",
+                                "description": "How far from the ion a label must sit, in "
+                                               "angstroms. Default 8, an assumption."},
+            "buried_sasa": {"type": "number",
+                            "description": "Side-chain surface below which a residue is too "
+                                           "buried to label, square angstroms. Default 20, "
+                                           "an assumption."},
+            "min_samples": {"type": "number",
+                            "description": "Samples per condition below which no range is "
+                                           "read as a range. Default 3."},
+            "limit": {"type": "number",
+                      "description": "How many reporter pairs to list. Default 12; the "
+                                     "ranking is over every candidate either way."},
+        },
+        "required": ["states", "predictions", "ion", "across", "hold_still", "r0", "reach",
+                     "kd_tolerance_fold"],
+    },
+    cost="cpu",
+)
+def coupling_plan(context: ToolContext, args: dict) -> dict:
+    def rows(key: str, what: str) -> list:
+        given = args.get(key) or []
+        if not isinstance(given, list):
+            raise ToolError(f"`{key}` is a list of {what}")
+        out = []
+        for index, entry in enumerate(given):
+            if not isinstance(entry, dict):
+                raise ToolError(f"every {what} is an object with a `file`")
+            name = _name(entry.get("file"))
+            row = {key: value for key, value in entry.items() if key != "file"}
+            row["structure"] = {"text": _text(context, name), "name": name}
+            row.setdefault("name", f"{entry.get('condition') or what}-{index + 1}")
+            out.append(row)
+        return out
+
+    states = []
+    for index, entry in enumerate(args.get("states") or []):
+        if not isinstance(entry, dict):
+            raise ToolError("every state is an object with a `name` and a `file`")
+        name = _name(entry.get("file"))
+        states.append({
+            "name": str(entry.get("name") or f"state {index + 1}"),
+            "structure": {"text": _text(context, name), "name": name},
+        })
+    try:
+        # Nothing is defaulted on the way through: `r0`, `reach`,
+        # `kd_tolerance_fold`, `across` and `hold_still` are refused by the core,
+        # in the core's words, so the two agents refuse the same request the
+        # same way.
+        return headless.coupling_plan(
+            states, rows("predictions", "prediction"),
+            ion=str(args.get("ion") or ""), across=args.get("across"),
+            hold_still=args.get("hold_still"), r0=args.get("r0"),
+            reach=args.get("reach"), kd_tolerance_fold=args.get("kd_tolerance_fold"),
+            label_sites=args.get("label_sites"), cutoff=args.get("cutoff"),
+            shell_clearance=args.get("shell_clearance"),
+            buried_sasa=args.get("buried_sasa"), min_samples=args.get("min_samples"),
+            limit=args.get("limit"))
     except HeadlessError as error:
         raise ToolError(str(error)) from error
 
@@ -4912,25 +5446,48 @@ def record_note(context: ToolContext, args: dict) -> dict:
     "read_record",
     """Read the campaign record back: the goal, what has been spent, every note
 written so far, the jobs run and the artifacts saved. Read it when you are not
-sure what has already been tried -- that is cheaper than trying it again.""",
-    {"type": "object", "properties": {}},
+sure what has already been tried -- that is cheaper than trying it again.
+
+With `campaign` it reads an EARLIER campaign's record instead: what it was
+asked, how it ended and its own last words, every note it wrote (its findings,
+decisions and dead ends are why it did what it did), its jobs, and each result
+with the note its author left on it. Read that before building on its files or
+repeating its work. It is read-only, and nothing of it is copied into this
+campaign until you `open_structure` a file from it.""",
+    {
+        "type": "object",
+        "properties": {
+            "campaign": {"type": "string",
+                         "description": "An earlier campaign: its id (or the start of "
+                                        "it), or a few words of its title. "
+                                        "`list_campaigns` finds it. Leave out for this "
+                                        "campaign's own record"},
+        },
+    },
 )
 def read_record(context: ToolContext, args: dict) -> dict:
-    return context.campaign.digest()
+    earlier = _resolve_campaign(context, args.get("campaign"))
+    if earlier is None or earlier.get("self"):
+        return context.campaign.digest()
+    return _recall(earlier)
 
 
 # --------------------------------------------------------------------- helpers
 
 
-def _load(context: ToolContext, args: dict) -> tuple[str, str]:
-    """(filename, text) for whichever way a structure was asked for."""
+def _load(context: ToolContext, args: dict) -> tuple[str, str, dict | None]:
+    """(filename, text, where it came from) for whichever way a structure was asked for.
+
+    The third is None unless the file was taken from outside this campaign's own
+    workspace, and then it says whose it was and what its author wrote on it.
+    """
     if args.get("job") is not None:
         job = _job(context, args.get("job"))
         index = int(args.get("design") or 0)
         path = job.design_path(index)
         if path is None or not path.is_file():
             raise ToolError(f"job {job.id} has no design {index}")
-        return f"job{job.id}-{job.designs[index]['name']}.pdb", path.read_text()
+        return f"job{job.id}-{job.designs[index]['name']}.pdb", path.read_text(), None
 
     pdb_id = str(args.get("pdb_id") or "").strip()
     if pdb_id:
@@ -4939,27 +5496,61 @@ def _load(context: ToolContext, args: dict) -> tuple[str, str]:
                                    *context.config.structure_dirs)
         except FetchError as error:
             raise ToolError(str(error)) from error
-        return filename, text
+        return filename, text, None
 
     name = str(args.get("file") or "").strip()
     if name:
         safe = _name(name)
-        if context.campaign.file_path(safe).is_file():
-            return safe, context.campaign.read_file(safe)
-        found = _from_library(context, safe)
+        only = _resolve_campaign(context, args.get("campaign"))
+        if only is not None and not only.get("self"):
+            # Asked for by campaign: that campaign's file, even when the
+            # workspace has one of the same name. A name two campaigns share is
+            # two files, and the person who said whose they meant is owed that
+            # one rather than whichever happens to be here.
+            found = _borrow(context, safe, only)
+            if found is None:
+                raise ToolError(_nothing_in(context, only, safe))
+            return _settle(context, found)
+        mine = _workspace_name(context, safe)
+        if mine is not None:
+            return mine, context.campaign.read_file(mine), None
+        found = _borrow(context, safe)
         if found is not None:
-            return found
+            return _settle(context, found)
         raise ToolError(_nothing_named(context, safe))
     raise ToolError("give a pdb_id, a file, or a job and design to open")
+
+
+def _settle(context: ToolContext, found: dict) -> tuple[str, str, dict]:
+    """A borrowed file's name here: its own, unless that would overwrite another.
+
+    A workspace may already hold a different file called the same. Replacing it
+    would silently change what every later call on that name measures, so the
+    borrowed one gets the campaign's id on it and the origin says so.
+    """
+    name, text, origin = found["name"], found["text"], found["origin"]
+    path = context.campaign.file_path(name)
+    if path.is_file() and path.read_text(errors="replace") != text:
+        stem, dot, suffix = name.rpartition(".")
+        tag = str(found["entry"]["campaign"] or "earlier")[:6]
+        name = f"{stem}-{tag}{dot}{suffix}" if dot else f"{name}-{tag}"
+        origin = {**origin, "renamed": f"the workspace already has a different {found['name']}"}
+    return name, text, origin
 
 
 # A campaign is not an island. The ring the person is looking at was built by
 # the run before this one, and a new campaign that cannot reach it has to be
 # told everything twice -- which is what happened: the model read the right
 # name off the scene and the workspace said no such file.
+#
+# It took two more turns to learn the second half of that: a file with no story
+# is not much to build on. A result is published with a note on what it is --
+# "diagnostic only, no sequence, not a motor" -- and the job that made it, and
+# the campaign that made it wrote down why in its own record. All of that stays
+# where it is, so it is handed over with the file instead of being lost to a
+# name.
 
 STRUCTURE_SUFFIXES = (".pdb", ".cif", ".ent", ".mmcif", ".pdb1")
-
 
 def _text(context: ToolContext, name: str) -> str:
     """A structure's text, by workspace name or by library name.
@@ -4969,14 +5560,141 @@ def _text(context: ToolContext, name: str) -> str:
     with the list of names that would have worked.
     """
     safe = _name(name)
-    if context.campaign.file_path(safe).is_file():
-        return context.campaign.read_file(safe)
-    found = _from_library(context, safe)
+    mine = _workspace_name(context, safe)
+    if mine is not None:
+        return context.campaign.read_file(mine)
+    found = _borrow(context, safe)
     if found is None:
         raise ToolError(_nothing_named(context, safe))
-    copied, text = found
-    context.campaign.write_file(copied, text)
-    return text
+    context.campaign.write_file(found["name"], found["text"])
+    return found["text"]
+
+
+def _workspace_name(context: ToolContext, safe: str) -> str | None:
+    """This campaign's own file for a name: exact, or by stem when it has no extension.
+
+    The viewer names a structure without its extension, and a handed-over file is
+    stored with one. Without this the scene's own `motor_ring` missed the
+    workspace's `motor_ring.pdb`, went to the library and found an earlier
+    campaign's file of the same name -- which then replaced the one on screen.
+    What is in front of the person is theirs before anyone's earlier work is.
+    """
+    if context.campaign.file_path(safe).is_file():
+        return safe
+    if Path(safe).suffix.lower() in STRUCTURE_SUFFIXES:
+        return None
+    wanted = safe.lower()
+    hits = [entry["name"] for entry in context.campaign.list_files()
+            if Path(entry["name"]).suffix.lower() in STRUCTURE_SUFFIXES
+            and entry["name"].lower().rsplit(".", 1)[0] == wanted]
+    hits.sort(key=lambda name: STRUCTURE_SUFFIXES.index(Path(name).suffix.lower()))
+    return hits[0] if hits else None
+
+
+def _limit(value, default: int, ceiling: int) -> int:
+    try:
+        wanted = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(wanted, ceiling))
+
+
+def _mentions(query: str, *texts) -> bool:
+    """Every word of the query is somewhere in the texts, in any case."""
+    words = str(query or "").lower().split()
+    if not words:
+        return True
+    haystack = " ".join(str(text or "") for text in texts).lower()
+    return all(word in haystack for word in words)
+
+
+def _when(stamp) -> str:
+    try:
+        if float(stamp) <= 0:
+            return ""
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(stamp)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _earlier(context: ToolContext) -> list[dict]:
+    """The other campaigns on this server, newest first, each with its own state.
+
+    A folder with no readable record still counts -- it may hold files -- and is
+    known by its id alone.
+    """
+    here = context.campaign.dir.resolve()
+    root = here.parent
+    found = []
+    if not root.is_dir():
+        return found
+    for directory in root.iterdir():
+        if not directory.is_dir() or directory.resolve() == here:
+            continue
+        state: dict = {}
+        record = directory / "campaign.json"
+        try:
+            loaded = json.loads(record.read_text())
+            state = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            pass
+        try:
+            at = (record if record.is_file() else directory).stat().st_mtime
+        except OSError:
+            at = 0.0
+        title = str(state.get("title") or "").strip()
+        found.append({"id": directory.name, "dir": directory, "state": state,
+                      "title": title, "at": at,
+                      "label": f"{directory.name} ({title[:48]})" if title
+                      else directory.name})
+    found.sort(key=lambda entry: entry["at"], reverse=True)
+    return found
+
+
+def _resolve_campaign(context: ToolContext, ref) -> dict | None:
+    """The earlier campaign a person's words name; None if none was named.
+
+    An id, the front of one, or a few words of the title. Never a path: the
+    answer is always one of the folders `_earlier` found, so nothing a model
+    types can reach outside the campaigns directory. More than one match is an
+    error that names them, because picking one quietly is how the wrong
+    campaign's ring gets built on.
+    """
+    asked = str(ref or "").strip()
+    if not asked:
+        return None
+    mine = str(context.campaign.state.get("id") or "")
+    if asked == mine:
+        return {"id": mine, "self": True}
+    wanted = asked.lower()
+    others = _earlier(context)
+    exact = [entry for entry in others if entry["id"].lower() == wanted]
+    if exact:
+        return exact[0]
+    by_id = [entry for entry in others
+             if len(wanted) >= 4 and entry["id"].lower().startswith(wanted)]
+    hits = by_id or [entry for entry in others
+                     if _mentions(wanted, entry["title"], entry["state"].get("goal"))]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise ToolError(f"no earlier campaign matches {asked!r}. list_campaigns shows "
+                        "what there is" + _some(others))
+    raise ToolError(f"{asked!r} matches {len(hits)} earlier campaigns, so which one is not "
+                    "clear: " + "; ".join(entry["label"] for entry in hits[:8])
+                    + ". Say its id.")
+
+
+def _some(others: list[dict]) -> str:
+    if not others:
+        return "; this server has no earlier campaigns."
+    return ". Latest: " + "; ".join(entry["label"] for entry in others[:6]) + "."
+
+
+def _results_of(entry: dict) -> dict[str, dict]:
+    """An earlier campaign's published results, by file name."""
+    records = entry["state"].get("artifacts") or []
+    return {str(a.get("name")): a for a in records if isinstance(a, dict) and a.get("name")}
 
 
 def _library(context: ToolContext) -> list[dict]:
@@ -4989,30 +5707,33 @@ def _library(context: ToolContext) -> list[dict]:
     out: list[dict] = []
     seen: set[Path] = set()
 
-    def offer(path: Path, source: str, where: str = "") -> None:
+    def offer(path: Path, source: str, where: str = "", campaign: dict | None = None,
+              result: dict | None = None) -> None:
         if not path.is_file() or path.suffix.lower() not in STRUCTURE_SUFFIXES:
             return
         resolved = path.resolve()
         if resolved in seen:
             return
         seen.add(resolved)
+        record = result or {}
         out.append({"name": path.name, "source": source, "where": where,
                     "path": resolved, "bytes": path.stat().st_size,
-                    "at": path.stat().st_mtime})
+                    "at": path.stat().st_mtime,
+                    "campaign": campaign["id"] if campaign else "",
+                    "title": campaign["title"] if campaign else "",
+                    "note": str(record.get("note") or ""),
+                    "job": record.get("job"), "design": record.get("design"),
+                    "made_from": record.get("source"), "atoms": record.get("atoms")})
 
-    here = context.campaign.dir.resolve()
-    root = here.parent
-    others = []
-    if root.is_dir():
-        others = [d for d in root.iterdir() if d.is_dir() and d.resolve() != here]
-    for directory in sorted(others, key=lambda d: d.stat().st_mtime, reverse=True):
-        label = _campaign_label(directory)
+    for campaign in _earlier(context):
+        results = _results_of(campaign)
         for folder, kind in (("artifacts", "result"), ("files", "working file")):
-            sub = directory / folder
+            sub = campaign["dir"] / folder
             if not sub.is_dir():
                 continue
             for path in sorted(sub.glob("*")):
-                offer(path, f"{kind} of an earlier campaign", label)
+                offer(path, kind, campaign["label"], campaign,
+                      results.get(path.name) if kind == "result" else None)
 
     for directory in context.config.structure_dirs:
         directory = Path(directory)
@@ -5022,33 +5743,178 @@ def _library(context: ToolContext) -> list[dict]:
     return out
 
 
-def _campaign_label(directory: Path) -> str:
-    """`id (title)`, so a listing reads like the history panel."""
-    try:
-        state = json.loads((directory / "campaign.json").read_text())
-    except (OSError, ValueError):
-        return directory.name
-    title = str(state.get("title") or "").strip()
-    return f"{directory.name} ({title[:48]})" if title else directory.name
+def _library_row(entry: dict) -> dict:
+    """One line of `list_library`: the name, whose it is, and what it was said to be."""
+    row = {"file": entry["name"], "kind": entry["source"], "from": entry["where"],
+           "bytes": entry["bytes"], "when": _when(entry["at"])}
+    if entry["campaign"]:
+        row["campaign"] = entry["campaign"]
+    if entry["note"]:
+        row["note"] = entry["note"][:NOTE_SHOWN_CHARS]
+    for key, label in (("job", "job"), ("design", "design"),
+                       ("made_from", "made_from"), ("atoms", "atoms")):
+        if entry.get(key) not in (None, ""):
+            row[label] = entry[key]
+    return row
 
 
-def _from_library(context: ToolContext, name: str) -> tuple[str, str] | None:
-    """Copy a library structure into the workspace, by name or by stem.
+def _borrow(context: ToolContext, name: str, only: dict | None = None) -> dict | None:
+    """A library file by name or by stem, with its text and where it came from.
 
     Names come off the scene without an extension -- the viewer calls the ring
     `de_novo_C3_motor_ring`, the file is `de_novo_C3_motor_ring.pdb` -- so a
-    stem match is the common case, not a convenience.
+    stem match is the common case, not a convenience. Newest campaign first.
+    With `only`, that campaign's files and no others.
     """
     wanted = name.lower()
     stem = wanted.rsplit(".", 1)[0]
-    library = _library(context)
-    hit = next((e for e in library if e["name"].lower() == wanted), None) \
-        or next((e for e in library
-                 if e["name"].lower().rsplit(".", 1)[0] == stem), None)
-    if hit is None:
+    library = [entry for entry in _library(context)
+               if only is None or entry["campaign"] == only["id"]]
+    hits = [entry for entry in library if entry["name"].lower() == wanted] \
+        or [entry for entry in library if entry["name"].lower().rsplit(".", 1)[0] == stem]
+    if not hits:
         return None
+    # A published result is the one somebody stood behind, so it beats a working
+    # file of the same name even in an older campaign. Stable: newest stays first.
+    hits.sort(key=lambda entry: LIBRARY_ORDER.get(entry["source"], 2))
+    hit = hits[0]
     text = Path(hit["path"]).read_text(errors="replace")
-    return _name(hit["name"]), text
+
+    # The same name in another campaign is only a hazard when it is a different
+    # file: a result saved from a working file is one structure twice.
+    also: list[str] = []
+    for other in hits[1:]:
+        if other["campaign"] in (hit["campaign"], "") or other["campaign"] in also:
+            continue
+        if Path(other["path"]).read_text(errors="replace") != text:
+            also.append(other["campaign"])
+
+    origin: dict = {"kind": hit["source"]}
+    if hit["campaign"]:
+        origin["campaign"] = hit["campaign"]
+        if hit["title"]:
+            origin["title"] = hit["title"]
+    else:
+        origin["from"] = hit["where"]
+    if hit["note"]:
+        origin["note"] = hit["note"]
+    for key, label in (("job", "job"), ("design", "design"), ("made_from", "made_from")):
+        if hit.get(key) not in (None, ""):
+            origin[label] = hit[key]
+    if also:
+        origin["also_in"] = also
+        origin["warning"] = ("other campaigns have a different file of this name; this is "
+                             "the newest. Pass `campaign` to say whose you mean")
+    return {"name": _name(hit["name"]), "text": text, "origin": origin, "entry": hit}
+
+
+def _from_library(context: ToolContext, name: str) -> tuple[str, str] | None:
+    """Copy a library structure into the workspace, by name or by stem."""
+    found = _borrow(context, name)
+    return None if found is None else (found["name"], found["text"])
+
+
+def _campaign_text(entry: dict) -> list:
+    """What a campaign says about itself, for a `query` to look through."""
+    state = entry["state"]
+    texts: list = [entry["id"], entry["title"], state.get("goal")]
+    for name, record in _results_of(entry).items():
+        texts += [name, record.get("note")]
+    try:
+        texts.append((entry["dir"] / "notes.md").read_text())
+    except OSError:
+        pass
+    return texts
+
+
+def _campaign_row(entry: dict) -> dict:
+    """A campaign as the overview shows it: enough to tell which one is meant."""
+    state = entry["state"]
+    results = list(_results_of(entry))
+    files = entry["dir"] / "files"
+    row = {"campaign": entry["id"], "title": entry["title"],
+           "goal": str(state.get("goal") or "")[:240],
+           "status": state.get("status") or "", "when": _when(state.get("updated") or entry["at"]),
+           "results": results[:8], "result_count": len(results),
+           "files": sum(1 for p in files.glob("*") if p.is_file()) if files.is_dir() else 0,
+           "jobs": list(state.get("jobs") or [])[:12],
+           "notes": int(state.get("note_count") or 0)}
+    if len(results) > 8:
+        row["results_not_shown"] = len(results) - 8
+    if state.get("error"):
+        row["error"] = str(state["error"])[:200]
+    return row
+
+
+def _last_words(directory: Path) -> str:
+    """How a campaign ended, in its own words: its last message to the person.
+
+    The record's notes say what it learned; this says what it told them, which
+    is where "it did not work, because" usually is.
+    """
+    last = ""
+    try:
+        with (directory / "events.ndjson").open() as handle:
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "message" and event.get("role") == "assistant":
+                    last = str(event.get("text") or "")
+    except OSError:
+        return ""
+    if len(last) > LAST_WORDS_CHARS:
+        return last[:LAST_WORDS_CHARS] + " …"
+    return last
+
+
+def _recall(entry: dict) -> dict:
+    """An earlier campaign, read back: what it was asked, what it knew, what it left."""
+    state = entry["state"]
+    directory = entry["dir"]
+    try:
+        notes = (directory / "notes.md").read_text()
+    except OSError:
+        notes = ""
+    # The newest notes decide the most, so it is the start that goes.
+    cap = 12_000
+    if len(notes) > cap:
+        notes = "…earlier notes cut…\n\n" + notes[-cap:]
+    results = []
+    for name, record in _results_of(entry).items():
+        results.append({"file": name}
+                       | {key: value for key, value in record.items()
+                          if key not in ("name", "download", "at", "bytes")
+                          and value not in (None, "", {})})
+    files = directory / "files"
+    return {
+        "campaign": entry["id"], "title": entry["title"], "read_only": True,
+        "goal": str(state.get("goal") or "")[:1500],
+        "status": state.get("status") or "", "when": _when(state.get("updated") or entry["at"]),
+        "error": str(state.get("error") or "")[:300],
+        "spent": state.get("spent") or {},
+        "last_words": _last_words(directory),
+        "notes": notes,
+        "jobs": state.get("jobs") or [],
+        "scans": state.get("scans") or [],
+        "results": results,
+        "files": sorted(p.name for p in files.glob("*") if p.is_file()) if files.is_dir() else [],
+        "how": "its files open with open_structure (file, campaign); its jobs with "
+               "open_structure (job, design) or job_status; nothing here has been copied "
+               "into this campaign",
+    }
+
+
+def _nothing_in(context: ToolContext, only: dict, name: str) -> str:
+    """The campaign exists, the file is not in it: say what is."""
+    have = [e["name"] for e in _library(context) if e["campaign"] == only["id"]]
+    message = f"campaign {only['id']} has no structure called {name!r}."
+    if have:
+        message += " It has: " + ", ".join(have[:15]) + "."
+    else:
+        message += " It left no structure files; read_record with campaign shows its jobs."
+    return message
 
 
 def _nothing_named(context: ToolContext, name: str) -> str:
@@ -5065,9 +5931,11 @@ def _nothing_named(context: ToolContext, name: str) -> str:
     else:
         message += " This campaign's workspace is empty."
     if library:
-        names = ", ".join(f"{e['name']} ({e['source']})" for e in library[:12])
+        results = [e for e in library if e["source"] == "result"]
+        names = ", ".join(f"{e['name']} ({e['source']})" for e in (results + library)[:12])
         message += (f" You can also open any of these by name, and list_library "
-                    f"shows them all: {names}")
+                    f"shows them all: {names}. list_campaigns finds an earlier "
+                    "campaign by what it was about.")
     else:
         message += (" Nothing is in the library either, so open a pdb_id or run a "
                     "design first.")

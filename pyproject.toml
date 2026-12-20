@@ -28,6 +28,7 @@ rosetta = ["pyrosetta-installer"]
 
 [project.scripts]
 proteincad = "proteincad.__main__:main"
+campaign = "proteincad.notebook:main"
 
 [tool.setuptools]
 packages = ["proteincad"]

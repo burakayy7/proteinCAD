@@ -923,6 +923,16 @@ class GeometricScorer(Scorer):
 # difference. That is the user's call to make knowingly, which is why `setup`
 # prints it rather than burying it.
 ROSETTA_INSTALLER = "pyrosetta-installer"
+
+# What to say when the library is simply absent and the caller brought no
+# message of its own. The landscape's own wording is longer and is about scans.
+ROSETTA_ABSENT = (
+    "PyRosetta is not installed, so there is no energy function and no Rosetta geometry "
+    "here. It is a free download for academic and non-profit use (about 1.5 GB) and needs "
+    "no credentials: `python3 -m proteincad.landscape setup-rosetta`. That is an install "
+    "on somebody's machine and an acceptance of a non-commercial licence, so it is a thing "
+    "to ask the person for rather than to work around."
+)
 ROSETTA_LICENCE = "https://www.pyrosetta.org/home/licensing-pyrosetta"
 
 # Rosetta's own convention for the unbound state, and the decision that governs
@@ -978,6 +988,29 @@ def _pdb_from_components(rotor: Component, axle: Component) -> tuple[str, int]:
                 serial += 1
             lines.append("TER")
     return "\n".join(lines) + "\nEND\n", rotor_residues
+
+
+def pyrosetta_ready(not_installed: str = "") -> tuple[bool, str]:
+    """Is PyRosetta importable AND complete enough to use, and if not, why not?
+
+    Lifted out of `RosettaScorer.available` so that the strain check in
+    `proteincad/stereo.py` asks it rather than writing a second import test.
+    `not_installed` is the message for the commonest answer -- the library is
+    simply not here -- because what to tell the person differs between a
+    landscape and a structure check even though the test does not.
+    """
+    try:
+        import pyrosetta  # noqa: F401
+    except ImportError:
+        return False, not_installed or ROSETTA_ABSENT
+    except Exception as error:                            # a broken or partial wheel
+        return False, f"PyRosetta is installed but will not import: {error}"
+    try:
+        from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover  # noqa: F401
+    except Exception as error:
+        return False, (f"PyRosetta is installed but InterfaceAnalyzerMover is missing "
+                       f"({error}) -- this looks like a partial or very old build")
+    return True, ""
 
 
 class RosettaScorer(Scorer):
@@ -1043,20 +1076,12 @@ class RosettaScorer(Scorer):
         is the right answer -- the warning in docs/rosetta-backend.md was about
         the era when the import stood in for code that did not exist. Both are
         checked: a wheel for the wrong Python imports and then fails at `init`,
-        which would otherwise surface mid-scan.
+        which would otherwise surface mid-scan. The check itself is
+        `pyrosetta_ready`, because `stereochemistry` asks the same question and
+        two answers to "is PyRosetta usable here" would disagree the first time
+        either was fixed.
         """
-        try:
-            import pyrosetta  # noqa: F401
-        except ImportError:
-            return False, self.NOT_INSTALLED
-        except Exception as error:                        # a broken or partial wheel
-            return False, f"PyRosetta is installed but will not import: {error}"
-        try:
-            from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover  # noqa: F401
-        except Exception as error:
-            return False, (f"PyRosetta is installed but InterfaceAnalyzerMover is missing "
-                           f"({error}) -- this looks like a partial or very old build")
-        return True, ""
+        return pyrosetta_ready(self.NOT_INSTALLED)
 
     # ------------------------------------------------------------------- setup
 

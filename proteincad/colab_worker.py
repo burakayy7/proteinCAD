@@ -4034,6 +4034,20 @@ def site_absences(pdb_text: str, site: dict) -> list:
                              + (have or "no HETATM records at all, so there is no pose "
                                         "to score -- the `pocket` protocol scores the "
                                         "side chains and needs none"))
+        if not found:
+            # Present, but not something PLACER can judge. Here rather than only
+            # in `placer_prepare` because this is the function the standalone
+            # stage, the fold-time score and the worker all call, and the fold
+            # job's inline score never reaches the other.
+            residues = placer_residues(pdb_text)
+            lone: list = []
+            for name in asked:
+                for entry in ligand_matches(everything, name):
+                    key = (entry["chain"], entry["seq"], entry["name"])
+                    if key in residues and len(residues[key]["atoms"]) == 1 and key not in lone:
+                        lone.append(key)
+            if lone:
+                found.append(placer_lone_atom(residues, lone))
     return found
 
 
@@ -6286,6 +6300,11 @@ class _Rfd3Input:
     def __init__(self, pdb_text: str, chain_map: dict, wanted, mode: dict,
                  custom: bool = False, ligand_map: dict | None = None):
         self.problems: list = []
+        self.mode = mode
+        # {where it was written: [keys]} for protein residues named in a protocol
+        # that keeps none of the protein. Collected, not appended, so a six-donor
+        # site is one sentence rather than six of the same one.
+        self.unkept: dict = {}
         self.residues = rfd3_residues(pdb_text or "")
         self.chain_map = {str(k): str(v) for k, v in (chain_map or {}).items() if v}
         self.ligand_map = {str(k): str(v) for k, v in (ligand_map or {}).items() if v}
@@ -6405,6 +6424,19 @@ class _Rfd3Input:
                     f"{where}: '{key}' is neither a residue (A56, A56-60) nor a ligand of this "
                     f"job ({names or 'it has none'})")
             return []
+        if self.mode.get("id") == "ligand":
+            # The protocol sends the molecule and nothing else, so a residue
+            # here is not "missing from the file": it was never going to be in
+            # it. Said as that, because "it has none" reads as a fault in the
+            # structure and sends a person to fix a file that is fine.
+            other = [r for r in self.present if r["label"] == wanted]
+            if other:
+                self.problems.append(
+                    f"{where}: {key} is in the file but this job is not about it; name it "
+                    f"as the ligand first")
+            else:
+                self.unkept.setdefault(where, []).append(key)
+            return []
         chain = found.group(1) if raw else self.chain_of(found.group(1))
         first = int(found.group(2))
         last = int(found.group(3)) if found.group(3) else first
@@ -6476,6 +6508,27 @@ class _Rfd3Input:
                 atoms = self.atoms(row, text, where)
                 if atoms is not None:
                     out[row.get("model_label") or row["label"]] = atoms
+        return out
+
+    def unkept_problems(self) -> list:
+        """One sentence per setting that named protein in a protocol with none.
+
+        The way out is named, because it is the same job: an ion held in place
+        with the atoms that coordinate it is `enzyme` or `motif` with the ion as
+        the ligand, and both take the pose and the conditions written here
+        unchanged. `ligand` is for when nothing of the protein is to be kept.
+        """
+        out = []
+        for where, keys in self.unkept.items():
+            keys = list(dict.fromkeys(keys))
+            shown = ", ".join(keys[:6]) + (f" and {len(keys) - 6} more" if len(keys) > 6 else "")
+            out.append(
+                f"{where}: {shown} {'is a protein residue' if len(keys) == 1 else 'are protein residues'}"
+                ", and the ligand protocol keeps none of the protein, so a condition here "
+                "can only name the ligand. To hold atoms of residues beside a molecule or "
+                "ion -- the donors that coordinate it, say -- use `enzyme` (where they fall "
+                "in the sequence is left to the model) or `motif` (in the order a contig "
+                "gives), with the same ligand and `ligandPose`")
         return out
 
     def residues_of(self, value, where: str, raw: bool = False) -> list:
@@ -6715,7 +6768,13 @@ def rfd3_plan(spec: dict) -> dict:
             for chain, rows in view.chains.items())
     elif typed and not re.match(r"^\d+(-\d+)?$", typed):
         problems.append(f"{mode['label'].lower()} takes a length and no contig; '{typed}' would "
-                        "be ignored")
+                        "be ignored"
+                        + ("; `motif` is the protocol that threads residues of the file with "
+                           "a contig" if name == "ligand" else "")
+                        + ("; here their order and spacing are `unindex`, where a number is "
+                           "a gap: `A1-66,12,B1-66` keeps two domains whole with twelve "
+                           "residues built between them. `motif` takes a contig"
+                           if name == "enzyme" else ""))
     kept: list = []
     free_segments: list = []
     if contig:
@@ -7049,7 +7108,7 @@ def rfd3_plan(spec: dict) -> dict:
         else:
             fixed[label] = [a for a in atoms.split(",") if a]
 
-    problems = list(dict.fromkeys(view.problems + problems))
+    problems = list(dict.fromkeys(view.problems + view.unkept_problems() + problems))
     return {
         "mode": name, "problems": problems, "notes": notes,
         "document": document, "overrides": overrides,
@@ -13989,6 +14048,96 @@ PLACER_WHOLE = 6000
 PLACER_NEAR = 12.0
 
 
+def placer_residues(pdb_text: str) -> dict:
+    """{(chain, number, name): {"atoms": {atom name: line}, "het": bool}}, waters left out.
+
+    One copy of each atom -- the first model of an ensemble, the first altloc --
+    which is the structure PLACER is shown, and so the one a question about "how
+    many atoms is this ligand" has to be asked of. Counting lines instead calls
+    a lone ion with two conformers a two-atom ligand.
+    """
+    residues: dict = {}
+    for line in atom_lines(pdb_text):
+        name = line[17:20].strip().upper()
+        if not name or name in PLACER_WATER:
+            continue
+        chain, seq = residue_key(line)
+        entry = residues.setdefault((chain, seq, name), {"atoms": {}, "het": True})
+        entry["het"] = entry["het"] and line.startswith("HETATM")
+        entry["atoms"].setdefault(line[12:16].strip(), line.ljust(80))
+    return residues
+
+
+# How near a nitrogen, oxygen or sulfur has to be to count as holding a metal.
+# The reach `metal_site` uses for a first shell, so the residues named here are
+# the ones that tool would count.
+PLACER_COORDINATION = 3.2
+
+
+def placer_lone_atom(residues: dict, lone: list) -> str:
+    """Why a single atom cannot be the thing PLACER predicts, and what to ask instead.
+
+    Upstream nudge a one-atom ligand rather than taking it out and putting it
+    back, so the answer is a prmsd of about 0.2 wherever the atom happens to
+    be. The reading downstream already says "not judged" -- but a job that has
+    cost a machine and a pull of a 22 GB image to produce a number nobody may
+    use is the wrong place to say it, so it is refused where the spec is made.
+
+    It also names the residues to ask about, because "score a coordinating
+    residue" is a sentence a model cannot act on without first working out which
+    ones those are: the polymer residues with a nitrogen, oxygen or sulfur
+    within reach of the atom, nearest first, six at most -- a first shell.
+    """
+    first = lone[0]
+
+    def label_of(key) -> str:
+        return f"{key[0]}-{key[2]}-{key[1]}"
+
+    shown = ", ".join(label_of(key) for key in lone[:4])
+    point = coordinates(next(iter(residues[first]["atoms"].values())))
+
+    found = []
+    for (chain, seq, name), entry in residues.items():
+        if (chain, seq, name) == first or not seq.isdigit() or not (
+                not entry["het"] or name in PLACER_AMINO or name in PLACER_SYNONYMS):
+            continue
+        for atom, line in entry["atoms"].items():
+            element = (line[76:78].strip() or atom.strip()[:1]).upper()
+            if element not in ("N", "O", "S"):
+                continue
+            x, y, z = coordinates(line)
+            far = math.sqrt((x - point[0]) ** 2 + (y - point[1]) ** 2 + (z - point[2]) ** 2)
+            if far <= PLACER_COORDINATION:
+                found.append((far, f"{chain}-{seq}-{name}", atom))
+    # One entry per residue, at its nearest donor.
+    nearest: dict = {}
+    for far, label, atom in sorted(found):
+        nearest.setdefault(label, (far, atom))
+    ask = [f"`{label}` ({atom}, {far:.1f} A)"
+           for label, (far, atom) in sorted(nearest.items(), key=lambda item: item[1])[:6]]
+
+    holds = f"holds {label_of(first)}" if len(lone) > 1 else "holds it"
+    # `pocket` leaves ligands out of what it reads, so it cannot judge the atom
+    # either -- what it says is whether the residues around the site are
+    # predicted to sit as the design has them with no metal there to hold them.
+    # That is a real question (is the site preorganised) and not the one asked,
+    # so the refusal says which one it answers.
+    instead = (f"Ask about a residue that {holds} instead: protocol `pocket`, `residue` "
+               f"one of {', '.join(ask)}. That leaves the ligand out and asks whether the "
+               "residues around the site are predicted to sit as designed with nothing "
+               "there to hold them -- preorganisation, which is evidence about the site "
+               "and not about the atom."
+               if ask else
+               f"No nitrogen, oxygen or sulfur of the polymer is within {PLACER_COORDINATION} A "
+               f"of {label_of(first)}, which is itself worth knowing before a design is built "
+               "around it. A residue near it can still be asked about with protocol `pocket`.")
+    return (f"{shown}{' and others' if len(lone) > 4 else ''} "
+            f"{'is' if len(lone) == 1 else 'are'} a single atom. PLACER moves a lone "
+            "atom a little rather than taking it out and putting it back, so it reports a "
+            "prmsd of about 0.2 wherever the atom is: a confident number about nothing. "
+            + instead)
+
+
 def placer_prepare(pdb_text: str, site: dict) -> tuple:
     """The file and site as PLACER's reader wants them.
 
@@ -14000,16 +14149,7 @@ def placer_prepare(pdb_text: str, site: dict) -> tuple:
     site = dict(site or {})
     notes: list = []
 
-    # One copy of each atom: the first model of an ensemble, the first altloc.
-    residues: dict = {}
-    for line in atom_lines(pdb_text):
-        name = line[17:20].strip().upper()
-        if not name or name in PLACER_WATER:
-            continue
-        chain, seq = residue_key(line)
-        entry = residues.setdefault((chain, seq, name), {"atoms": {}, "het": True})
-        entry["het"] = entry["het"] and line.startswith("HETATM")
-        entry["atoms"].setdefault(line[12:16].strip(), line.ljust(80))
+    residues = placer_residues(pdb_text)
 
     def near(one, other, reach):
         limit = reach * reach
@@ -14033,6 +14173,9 @@ def placer_prepare(pdb_text: str, site: dict) -> tuple:
         return out
 
     predict = named(site.get("predictLigand"))
+    lone = [key for key in predict if len(residues[key]["atoms"]) == 1]
+    if lone:
+        raise ValueError(placer_lone_atom(residues, lone))
     if len(predict) > 1 and not site.get("predictMulti"):
         raise ValueError(
             f"{', '.join(site['predictLigand'])} names {len(predict)} ligands here and "

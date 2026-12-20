@@ -169,6 +169,8 @@ DEADMAN_EVERY = 600
 PROGRESS_EVERY = 1.0
 
 MANIFEST = "weights/manifest.json"
+# How soon a model the manifest does not list is looked for again.
+MANIFEST_RECHECK = 30.0
 
 
 def say(message: str) -> None:
@@ -470,6 +472,18 @@ class Worker:
         self._clock = clock
 
         self._manifest = None
+        # When it was read, so a model it does not list can be asked about again
+        # without asking every time. See `manifest_entry`.
+        self._manifest_at = 0.0
+        # Why the last attempt to say what the bucket holds failed, and when, so a
+        # manifest that is not there is asked about once in a while and not on
+        # every beat of an idle loop. See `published_names`.
+        self._published_error = ""
+        self._published_error_at = 0.0
+        # Why each model that was asked for and not fetched was not, in the
+        # words the fetch failed with. The job's error is built from this, so
+        # the person who asked reads the reason where the job is.
+        self._fetch_failed: dict = {}
         # What the image said it has besides engines. Empty is "has not said".
         self.tools: list = []
         self._model_locks: dict = {}
@@ -731,6 +745,7 @@ class Worker:
 
     def announce(self, state: str, **fields) -> None:
         """Say what this machine is doing. The panel reads only this."""
+        fields = {**self.published_field(state), **fields}
         try:
             client("dynamodb").update_item(
                 TableName=self.table, Key=machine_key(of=self.fleet),
@@ -754,7 +769,7 @@ class Worker:
         the machine being made: beating over either would put back a machine
         that is not there.
         """
-        fields = set_fields(heartbeat=self._clock())
+        fields = set_fields(heartbeat=self._clock(), **self.published_field(READY))
         fields["ExpressionAttributeNames"].update({"#s": "state", "#i": "instance_id"})
         fields["ExpressionAttributeValues"].update(
             {":ready": {"S": READY}, ":me": {"S": self.instance}})
@@ -815,15 +830,33 @@ class Worker:
 
     # -- weights ----------------------------------------------------------
 
-    def manifest(self) -> dict:
+    def manifest(self, again: bool = False) -> dict:
         """What is in the bucket, how big, and what it should hash to.
 
         Read once. It is the only thing standing between a half-downloaded
         checkpoint and a design that looks plausible and means nothing.
         """
-        if self._manifest is None:
+        if self._manifest is None or again:
             self._manifest = json.loads(self.read(MANIFEST).decode("utf-8"))
+            self._manifest_at = self._clock()
         return self._manifest
+
+    def manifest_entry(self, name: str):
+        """One model's entry, or None if the bucket does not list it.
+
+        The manifest is read once because a checkpoint is only trusted by what
+        it says. But "once" is once per machine, and a machine lives for hours:
+        publishing a model while one is up left it answering "the manifest has
+        no <model>" from the copy it read at boot, which looks exactly like the
+        publish having failed. So a model the copy does not list is asked about
+        again -- at most every half minute, so a model that really is absent
+        costs one small read, not one per job. A model the copy does list is
+        never re-read: nothing here distrusts an entry it already has.
+        """
+        models = self.manifest().get("models") or {}
+        if name not in models and self._clock() - self._manifest_at >= MANIFEST_RECHECK:
+            models = self.manifest(again=True).get("models") or {}
+        return models.get(name)
 
     def model_dir(self, name: str) -> Path:
         return self.weights / name
@@ -883,19 +916,24 @@ class Worker:
                 self.model_state(name, READY)
                 return True
             try:
-                return self._fetch(name)
+                fetched = self._fetch(name)
+                self._fetch_failed.pop(name, None)
+                return fetched
             except Exception as error:
                 message = f"{type(error).__name__}: {error}"
                 say(f"{name} failed: {message}")
+                self._fetch_failed[name] = message
                 self.model_state(name, FAILED, error=message)
                 return False
 
     def _fetch(self, name: str) -> bool:
-        entry = (self.manifest().get("models") or {}).get(name)
+        entry = self.manifest_entry(name)
         if not entry:
             raise RuntimeError(
-                f"the weights manifest has no {name!r}. Run "
-                "deploy/aws/worker/publish-weights.py against this bucket.")
+                f"the weights manifest has no {name!r}: those weights have not been published "
+                f"to this bucket. Run `deploy/aws/worker/build.sh weights {name}`. Nothing "
+                "else needs rebuilding, and a machine that is already up sees it within half "
+                "a minute -- it does not have to be replaced.")
 
         files = entry.get("files") or []
         total = int(entry.get("bytes") or sum(int(f.get("bytes") or 0) for f in files))
@@ -1127,7 +1165,7 @@ class Worker:
         # never says why; this says why, and submitting it again puts it on
         # the right lane.
         if needs_gpu(spec) and not self.cards:
-            return self.finish(job_id, FAILED, designs=[], error=(
+            return self.finish(job_id, FAILED, designs=[], worker=self.refused_by(), error=(
                 "this job needs a GPU and it was picked up by a machine that has "
                 "none -- it was queued on the CPU lane, which only stage three "
                 "belongs on. Submit it again and it will go to a card. If it keeps "
@@ -1153,16 +1191,15 @@ class Worker:
                 spec.setdefault("run", {})["sequencer"] = "ligandmpnn"
         why = self.ensure_image(job_id, spec, work, message)
         if why:
-            return self.finish(job_id, *why)
+            return self.finish(job_id, *why, worker=self.refused_by())
 
         # Whatever this job needs, here before the container starts. Nobody had
         # to press a button; pressing one only moves the wait earlier.
         self.stage(job_id, "fetching the models this job needs")
         missing = self.ensure_models(spec)
         if missing:
-            return self.finish(job_id, FAILED, designs=[], error=(
-                "could not fetch " + ", ".join(missing) + " from the weights bucket. "
-                "The machine record says why."))
+            return self.finish(job_id, FAILED, designs=[], worker=self.refused_by(),
+                               error=self.fetch_error(missing))
 
         work.mkdir(parents=True, exist_ok=True)
         for name in WORK_DIRS:
@@ -1210,6 +1247,28 @@ class Worker:
                         worker=result.get("worker", ""),
                         error=result["error"] or "the model produced no designs")
 
+    def refused_by(self) -> str:
+        """Which copy of the model code turned a job away before a container ran.
+
+        A container reports its own build, and that is what `worker` is for. A job
+        refused here never had one, and left blank it read, to the other side, as
+        "an image too old to say which build it was" -- so a job that failed for
+        want of a weights file was told to rebuild the image, which would not have
+        touched it. The copy that decided is this machine's, which came out of the
+        same deploy as the Lambda unless it is stale, and then saying so is right.
+        """
+        return colab_worker.code_version()
+
+    def fetch_error(self, missing: list) -> str:
+        """What a job that could not get its models says, so nobody has to go and
+        read the machine record to find out which model, or why."""
+        reasons = " ".join(
+            f"{MODELS_BY_ID.get(name, {}).get('label', name)}: "
+            f"{self._fetch_failed.get(name) or 'the download did not complete.'}"
+            for name in missing)
+        return ("could not fetch " + ", ".join(missing) + " from the weights bucket. "
+                + reasons)
+
     def reported_worker(self, work: Path) -> str:
         """Which build of the model code the container said it was.
 
@@ -1253,10 +1312,53 @@ class Worker:
     def image_of(self, pack: str) -> str:
         return self.core_image if pack == "core" else self.image
 
+    def published_field(self, state: str) -> dict:
+        """`{"published": ...}` for the machine record, or nothing.
+
+        Only from a ready machine that has weights to fetch, and only when the
+        bucket could be read -- a machine that cannot say what is in it says
+        nothing, which the API reads as "not known" rather than "nothing".
+        """
+        if state != READY or not self.cards:
+            return {}
+        listed = self.published_names()
+        return {} if listed is None else {"published": listed}
+
+    def published_names(self):
+        """Which models the weights manifest lists, comma-joined, or None.
+
+        Said on the machine's own record because only the machine can: the API's
+        role is not allowed to read `weights/`, and widening it to answer this
+        would hand a public endpoint a reason to read the bucket's contents. The
+        alternative was `absent`, which is what a model reads as both when
+        nobody has published it and when nobody has asked for it yet -- two
+        states that need two opposite answers, one of which is a command to run
+        and the other is nothing to do at all.
+
+        "none" is the empty list, so that a bucket with no models in it and a
+        machine that could not read the bucket stay different things.
+        """
+        now = self._clock()
+        if self._published_error and now - self._published_error_at < MANIFEST_RECHECK:
+            return None
+        try:
+            listed = set(self.manifest().get("models") or {})
+            if (set(MODELS_BY_ID) - listed) and now - self._manifest_at >= MANIFEST_RECHECK:
+                # Something is missing, and it may just have been published.
+                listed = set(self.manifest(again=True).get("models") or {})
+        except Exception as error:
+            said = f"{type(error).__name__}: {error}"
+            if said != self._published_error:
+                say(f"could not read the weights manifest to say what is published: {said}")
+            self._published_error, self._published_error_at = said, now
+            return None
+        self._published_error = ""
+        return ",".join(sorted(set(MODELS_BY_ID) & listed)) or "none"
+
     def published(self, name: str) -> bool:
         """Are these weights in the bucket at all?"""
         try:
-            return name in (self.manifest().get("models") or {})
+            return self.manifest_entry(name) is not None
         except Exception as error:
             say(f"could not read the weights manifest: {error}")
             return False

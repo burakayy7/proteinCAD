@@ -259,6 +259,51 @@ def switch_evidence(states: list, predictions: list, *, decoys=None,
     return call("switch_evidence", **request)
 
 
+def stereochemistry(text: str, *, interface=None, backends=None, name: str = "structure.pdb",
+                   **thresholds) -> dict:
+    """Strain, van der Waals overlaps and buried unsatisfied polars.
+
+    `backends` is filled in on the Python side -- whether `probe` and PyRosetta
+    can be asked, and what they answered -- and passed through because the core
+    cannot run either of them and must not guess at their state. With nothing
+    passed, the core says the backends were not asked here, which is the honest
+    answer in the browser.
+    """
+    request: dict = {}
+    if interface not in (None, ""):
+        request["interface"] = interface
+    if backends:
+        request["backends"] = backends
+    for key, value in thresholds.items():
+        if value not in (None, ""):
+            request[key] = value
+    return call("stereochemistry", structure={"text": text, "name": name}, **request)
+
+
+def coupling_plan(states: list, predictions: list, *, ion: str, across=None,
+                  hold_still=None, r0=None, reach=None, kd_tolerance_fold=None,
+                  label_sites=None, cutoff=None, shell_clearance=None, buried_sasa=None,
+                  min_samples=None, limit=None) -> dict:
+    """How a designed ion-gated hinge would be tested with binding and motion coupled.
+
+    `states` and `predictions` carry their coordinates already, as
+    `switch_evidence` takes them. Nothing here is defaulted or checked: `r0`,
+    `reach` and `kd_tolerance_fold` are required with no default and `across`
+    and `hold_still` are required too, and the core is what refuses each of
+    them by name. Validating any of it here would give the Python agent a
+    refusal the browser agent does not make, over the same request.
+    """
+    request = {"states": states, "predictions": predictions, "ion": ion}
+    for key, value in (("across", across), ("hold_still", hold_still), ("r0", r0),
+                       ("reach", reach), ("kd_tolerance_fold", kd_tolerance_fold),
+                       ("label_sites", label_sites), ("cutoff", cutoff),
+                       ("shell_clearance", shell_clearance), ("buried_sasa", buried_sasa),
+                       ("min_samples", min_samples), ("limit", limit)):
+        if value not in (None, ""):
+            request[key] = value
+    return call("coupling_plan", **request)
+
+
 def competition(closed_text: str, *, core, latch, closed_name: str = "closed.pdb",
                 open_text: str = "", open_name: str = "open.pdb", key=None,
                 cutoff=None, skip_adjacent=None, modes: int = 4) -> dict:

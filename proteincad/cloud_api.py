@@ -130,6 +130,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 from pathlib import Path
 import uuid
@@ -1329,11 +1330,54 @@ def ligandmpnn_missing() -> str:
     tools = [name for name in str(state.get("image_tools") or "").split(",") if name]
     if "ligandmpnn" in tools:
         return ""
-    return ("the machine that is running was started from a model image that cannot run "
-            "LigandMPNN: it was built before that model was added. "
-            "`deploy/aws/worker/build.sh core` (or `image`, on the classic boot) builds one that "
-            "can, and the next machine uses it: a running one keeps the image it booted with. "
-            "Leave `sequencer` out to have ProteinMPNN choose the sequence meanwhile.")
+    return LIGANDMPNN_IMAGE_WHY
+
+
+LIGANDMPNN_IMAGE_WHY = (
+    "the machine that is running was started from a model image that cannot run "
+    "LigandMPNN: it was built before that model was added. "
+    "`deploy/aws/worker/build.sh core` (or `image`, on the classic boot) builds one that "
+    "can, and the next machine uses it: a running one keeps the image it booted with. "
+    "Leave `sequencer` out to have ProteinMPNN choose the sequence meanwhile.")
+
+
+def ligandmpnn_status(models: list, state: dict, here: bool) -> dict:
+    """Can this machine choose a sequence with LigandMPNN, and if not, which of the reasons.
+
+    There are four separate ways to be unable, with different remedies, and one
+    word -- `absent`, on the model -- covered two of them. This is the one place
+    that puts the image and the weights together:
+
+      ready          the weights are on this machine's disk and the image has the code
+      not_yet_used   in the bucket, image has the code, nothing has fetched them yet.
+                     A job that names LigandMPNN fetches them; nothing to do.
+      not_published  the weights are not in the bucket. `build.sh weights ligandmpnn`.
+      image_cannot   the image predates LigandMPNN. A rebuild, and a new machine.
+      fetching       a download is under way
+      failed         the last download failed, and `why` says how
+      unknown        no machine is up, or this one has not said what it holds
+
+    The image is asked first: weights on a disk that has no code to read them
+    are not a LigandMPNN.
+    """
+    weights = next((m for m in models if m["id"] == "ligandmpnn"), {})
+    availability = weights.get("availability", "unknown")
+    ready = here and state.get("state") == READY
+    tools = [name for name in str(state.get("image_tools") or "").split(",") if name]
+    if ready and state.get("image_build") and "ligandmpnn" not in tools:
+        return {"state": "image_cannot", "why": LIGANDMPNN_IMAGE_WHY}
+    if availability == READY:
+        return {"state": "ready", "why": ""}
+    if availability in (WANTED, DOWNLOADING):
+        return {"state": "fetching", "why": "the weights are being fetched onto this machine."}
+    if availability == FAILED:
+        return {"state": "failed", "why": weights.get("error")
+                or "the last download of the weights failed."}
+    if availability == "not_published":
+        return {"state": "not_published", "why": weights.get("note", "")}
+    if availability == "published":
+        return {"state": "not_yet_used", "why": weights.get("note", "")}
+    return {"state": "unknown", "why": weights.get("note", "")}
 
 
 # How a machine boots, as two parameters rather than a deploy. Asked here only
@@ -1898,6 +1942,52 @@ def retiring(state: dict) -> bool:
     return bool(asked) and asked == state.get("instance_id", "")
 
 
+def published_by(state: dict, here: bool):
+    """The model ids the machine says its weights bucket lists, or None.
+
+    None is "has not said": no machine up, or one that booted before it was
+    asked to. It is not the empty set, which is a bucket with nothing in it --
+    the worker writes `none` for that -- and the two get different advice.
+    """
+    said = state.get("published") if here else None
+    if said in (None, ""):
+        return None
+    return set() if said == "none" else {name for name in str(said).split(",") if name}
+
+
+def weights_availability(model: str, shown: str, listed, here: bool) -> tuple:
+    """(availability, note): the one word `absent` was standing in for, and what to do.
+
+    `absent` is what a model reads as when nobody has published its weights and
+    also when nobody has asked for them yet. The first is a command to run and a
+    job that will fail until it is; the second is nothing at all -- the weights
+    are fetched the first time a job names them -- and an agent reading the one
+    word could not tell which it was looking at. It spent a campaign on that.
+
+    The Lambda cannot read the bucket (its role stops at `specs/` and
+    `results/`, on purpose), so `listed` is what the machine says, from its own
+    read of the manifest. Anything a record already says -- wanted, arriving,
+    here, failed -- is passed through unchanged: those were never ambiguous.
+    """
+    if shown in (WANTED, DOWNLOADING, READY, FAILED):
+        return shown, ""
+    if listed is None:
+        return "unknown", (
+            "no machine is up to ask, so nothing can say whether these weights have been "
+            "published." if not here else
+            "this machine has not said what the weights bucket holds (it booted before it "
+            "was asked to), so absent cannot be told apart here. A job that names this "
+            "model will say.")
+    if model in listed:
+        return "published", (
+            "in the weights bucket and not on this machine yet. They are fetched onto it "
+            "the first time a job names this model, so absent is not a fault.")
+    return "not_published", (
+        f"not in the weights bucket, so a job that needs it will fail until it is. "
+        f"`deploy/aws/worker/build.sh weights {model}` publishes it; a machine that is "
+        "already up sees it within half a minute and does not have to be replaced.")
+
+
 def resolve_models(found: dict) -> list:
     """What each model is, on the machine that is running now.
 
@@ -1921,6 +2011,7 @@ def resolve_models(found: dict) -> list:
     state = found["state"]
     here = live(state)
     on_this_machine = state.get("instance_id", "") if here else ""
+    listed = published_by(state, bool(here))
 
     models = []
     for entry in MODELS:
@@ -1938,11 +2029,17 @@ def resolve_models(found: dict) -> list:
         # worker performs anyway, since it decides from the disk, not from here.
         same = here and ((not on_this_machine or not stamped)
                          or stamped == on_this_machine)
+        shown = record.get("state", ABSENT) if same else ABSENT
+        availability, note = weights_availability(entry["id"], shown, listed, bool(here))
         models.append({
             "id": entry["id"],
             "label": entry["label"],
             "help": entry["help"],
-            "state": record.get("state", ABSENT) if same else ABSENT,
+            "state": shown,
+            # `state` is what the panel has always drawn and is left alone.
+            # `availability` is the same thing with `absent` split in two.
+            "availability": availability,
+            **({"note": note} if note else {}),
             "bytes": int(record.get("bytes") or 0) if same else 0,
             "total": int(record.get("total") or entry["bytes"]),
             "error": record.get("error", "") if same else "",
@@ -2141,6 +2238,10 @@ def machine_view(user_id: str = "", of: str = GPU_FLEET) -> dict:
         # sentence is why a job that names it would be refused on this machine.
         "sequencer_needs": {name: [name] for name in SEQUENCERS},
         "ligandmpnn_why": ligandmpnn_missing(),
+        # The same question with the weights in it. `ligandmpnn_why` is the
+        # image alone and is left as it was for the panel; this is the answer
+        # to "can it run, and if not, what is the one thing to do".
+        "ligandmpnn_status": ligandmpnn_status(models, state, bool(here)),
         "known": sorted(MODELS_BY_ID),
     })
 
@@ -2936,6 +3037,460 @@ def machine_retire(request: Request) -> dict:
 def machine_model(request: Request) -> dict:
     caller(request)
     return want_model(request.params["name"])
+
+
+# ------------------------------------------------- keys kept for an account
+#
+# The agent runs in the visitor's page and calls OpenAI or Anthropic itself, so
+# it needs the visitor's own API key there. Until now that key lived in the
+# browser alone, and this API had no route that would take one. That was the
+# right default and the wrong place to stop: a key typed into one laptop was
+# gone on the next, and gone from this one when the tab closed.
+#
+# These three routes are the one exception, and they are narrow on purpose.
+#
+#   * A key is stored for one Cognito subject and can be read back by that
+#     subject only. The id comes from the verified token, never from the body,
+#     so there is no field a caller could change to ask for somebody else's.
+#   * It is sealed with KMS before it touches the table, bound to its owner and
+#     provider through the encryption context. A sealed value copied into
+#     another user's row, or another provider's, will not open.
+#   * Only the `api` function can open it. The GPU worker, the `submit`
+#     function and the waker can all read this table's neighbours; none of them
+#     holds kms:Decrypt on the key, and the stack check asserts that.
+#   * It never goes into a job, a spec, a log line or an error message. The
+#     handlers below do not format the key into anything, and
+#     tools/check_cloud.py looks for it in every place it could leak.
+#
+# The key still goes to the provider from the browser, as a header, exactly as
+# before. What changed is that proteinCAD now holds a copy, encrypted, so the
+# next laptop can ask for it.
+
+ACCOUNT_PROVIDERS = ("openai", "anthropic")
+MAX_KEY_LENGTH = 400
+
+
+def account_store() -> tuple:
+    """The table and the KMS key, or a clear refusal.
+
+    A deployment made before this existed has neither. The refusal is a 501 and
+    the browser reads it as "keep it on this device, as before", so a viewer
+    that is newer than the stack degrades instead of breaking.
+    """
+    table, key = setting("ACCOUNT_TABLE"), setting("ACCOUNT_KEY")
+    if not (table and key):
+        raise ApiError("this deployment does not keep API keys for accounts", 501)
+    return table, key
+
+
+def json_body(request: Request) -> dict:
+    """The request body, which has to be an object. A list or a number is a 400, not a crash."""
+    found = request.json
+    if not isinstance(found, dict):
+        raise ApiError("the body must be a JSON object", 400)
+    return found
+
+
+def key_problem(provider: str, key) -> str:
+    """Why a key cannot be kept, in words that do not repeat it. '' when it can.
+
+    The same typo checks as `looksRight` in web/src/agent/key.js, and for the
+    same reason it was added there: both providers' keys start `sk-`, and an
+    Anthropic key stored as an OpenAI one is sent to OpenAI.
+    """
+    if provider not in ACCOUNT_PROVIDERS:
+        return f"provider must be one of {', '.join(ACCOUNT_PROVIDERS)}"
+    if not isinstance(key, str) or not key.strip():
+        return "there is no key to keep"
+    if len(key) > MAX_KEY_LENGTH:
+        return f"a key is not longer than {MAX_KEY_LENGTH} characters"
+    # Printable ASCII with no spaces. Every provider's keys are, and a control
+    # character or a space is a paste that picked up something it should not.
+    if not re.fullmatch(r"[\x21-\x7e]+", key):
+        return "that has a space or an unprintable character in it - keys do not"
+    if provider == "anthropic" and not key.startswith("sk-ant-"):
+        return "an Anthropic key starts with sk-ant-"
+    if provider == "openai" and key.startswith("sk-ant-"):
+        return "that is an Anthropic key, not an OpenAI one"
+    if provider == "openai" and not key.startswith("sk-"):
+        return "an OpenAI key starts with sk-"
+    return ""
+
+
+def account_key_id(user_id: str, provider: str) -> dict:
+    return {"pk": {"S": "ACCOUNT#" + user_id}, "sk": {"S": "KEY#" + provider}}
+
+
+def seal_key(user_id: str, provider: str, key: str) -> str:
+    _, key_id = account_store()
+    sealed = client("kms").encrypt(
+        KeyId=key_id, Plaintext=key.encode("utf-8"),
+        EncryptionContext={"owner": user_id, "provider": provider})
+    return base64.b64encode(sealed["CiphertextBlob"]).decode("ascii")
+
+
+def open_key(user_id: str, provider: str, sealed: str) -> str:
+    _, key_id = account_store()
+    opened = client("kms").decrypt(
+        CiphertextBlob=base64.b64decode(sealed), KeyId=key_id,
+        EncryptionContext={"owner": user_id, "provider": provider})
+    return opened["Plaintext"].decode("utf-8")
+
+
+@API.route("GET", "/account/keys")
+def account_keys(request: Request) -> dict:
+    """The caller's own keys, so a new laptop can carry on.
+
+    Returns the keys themselves, because the agent calls the provider from the
+    browser and has nothing to call it with otherwise. `reply` marks every
+    response no-store, so none of this is cached on the way.
+    """
+    user_id = caller(request)
+    table, _ = account_store()
+    keys, problems = {}, {}
+    for provider in ACCOUNT_PROVIDERS:
+        found = client("dynamodb").get_item(
+            TableName=table, Key=account_key_id(user_id, provider)).get("Item")
+        if not found:
+            continue
+        item = item_to_dict(found)
+        try:
+            keys[provider] = {"key": open_key(user_id, provider, item["sealed"]),
+                              "saved": item.get("saved", 0)}
+        except Exception as error:
+            # One that will not open must not hide the other. The class of
+            # error is enough to act on; the message is not repeated, because
+            # nothing about a key's failure needs the key near it.
+            problems[provider] = type(error).__name__
+    out = {"keys": keys, "providers": list(ACCOUNT_PROVIDERS)}
+    if problems:
+        out["problems"] = problems
+    return out
+
+
+@API.route("POST", "/account/keys/{provider}")
+def account_key_save(request: Request) -> dict:
+    """Keep one key for the caller, replacing any they had for that provider.
+
+    The provider is in the path and the key alone is in the body, so there is
+    no field in which a caller could name an owner.
+    """
+    user_id = caller(request)
+    table, _ = account_store()
+    provider = request.params["provider"]
+    key = json_body(request).get("key")
+    wrong = key_problem(provider, key)
+    if wrong:
+        raise ApiError(wrong, 400)
+    saved = now()
+    client("dynamodb").put_item(TableName=table, Item={
+        **account_key_id(user_id, provider),
+        **dict_to_item({"sealed": seal_key(user_id, provider, key), "saved": saved}),
+    })
+    return {"provider": provider, "saved": saved}
+
+
+@API.route("POST", "/account/keys/{provider}/delete")
+def account_key_delete(request: Request) -> dict:
+    """Forget one key. Idempotent: forgetting what is not there is not an error."""
+    user_id = caller(request)
+    table, _ = account_store()
+    provider = request.params["provider"]
+    if provider not in ACCOUNT_PROVIDERS:
+        raise ApiError(f"provider must be one of {', '.join(ACCOUNT_PROVIDERS)}", 400)
+    client("dynamodb").delete_item(
+        TableName=table, Key=account_key_id(user_id, provider))
+    return {"provider": provider, "removed": True}
+
+
+# ---------------------------------------- campaigns and settings, for an account
+#
+# The browser agent keeps its campaigns in IndexedDB, which is per browser: a
+# campaign started on one laptop did not exist on the next, and clearing site
+# data erased it. These routes are the other half of the `mirror` that
+# web/src/agent/store.js was always written to accept. The browser stays the
+# working copy -- it is fast and works offline -- and the account holds the
+# copy that survives it.
+#
+# SHAPE
+#
+#   S3        accounts/<sub>/campaigns/<id>/<name>   the bytes
+#   DynamoDB  ACCOUNT#<sub> / CAMPAIGN#<id>          one small index row each
+#             ACCOUNT#<sub> / PREFS                  a few settings
+#
+# Bytes never pass through a function. A function hands out a presigned POST
+# per object and the browser sends the object to S3 itself, which is what lets
+# a structure file be larger than Lambda's 6 MB request limit, and keeps this
+# function from being billed for moving megabytes.
+#
+# WHAT THE SERVER REFUSES TO TRUST
+#
+#   * The owner. It comes from the verified token and is part of every key and
+#     every index row. No body, path or query field names one.
+#   * Names. Only the shapes in CAMPAIGN_OBJECT can be asked for, so a name
+#     cannot climb out of its campaign, and nothing else can be written under
+#     accounts/.
+#   * Sizes. Each ticket carries a content-length-range of the size declared
+#     for it, and the quota is checked against what was declared. An upload
+#     cannot be larger than what the quota was told.
+#   * The index. `commit` lists what is actually in S3 and records that, so the
+#     usage a person is held to is not a number they supplied.
+#
+# WHAT IT DOES NOT DO
+#
+# It does not merge. A campaign is written by one device at a time and the
+# browser refuses to drive one that another device was running a moment ago.
+# Two devices that both edit the same campaign offline get the later commit.
+
+CAMPAIGN_ID = re.compile(r"[0-9a-f]{16}")
+SUBJECT = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+CAMPAIGN_OBJECT = re.compile(
+    r"state\.json|thread\.json|events/\d{9}-\d{9}\.json"
+    r"|(?:files|artifacts)/(?!\.)[A-Za-z0-9._-]{1,120}")
+MAX_OBJECT_BYTES = 25 * 1024 * 1024
+TICKET_OBJECTS = 100
+CAMPAIGN_OBJECTS = 2000
+CAMPAIGNS_PER_ACCOUNT = 500
+PREF_VALUE_LENGTH = 200
+PREF_COUNT = 40
+# The only settings that may be kept. Exact names and one prefix, and nothing
+# that has `key` in it: a key goes through its own route, sealed.
+PREF_NAMES = ("proteincad.theme", "proteincad.bob.open",
+              "proteincad.agent.model", "proteincad.agent.effort")
+PREF_PREFIXES = ("proteincad.agent.lastModel.",)
+
+
+def account_owner(request: Request) -> str:
+    user_id = caller(request)
+    if not SUBJECT.fullmatch(user_id):
+        raise ApiError("this account's id cannot be used to keep anything", 400)
+    return user_id
+
+
+def account_limit(request: Request) -> int:
+    """How many bytes this account may keep. Owners and guests differ, as for jobs."""
+    megabytes = (number("ACCOUNT_MB", 5120) if tier_of(request) == OWNER
+                 else number("GUEST_ACCOUNT_MB", 250))
+    return megabytes * 1024 * 1024
+
+
+def campaign_of(request: Request) -> str:
+    found = request.params["campaign_id"]
+    if not CAMPAIGN_ID.fullmatch(found):
+        raise ApiError("that is not a campaign id", 400)
+    return found
+
+
+def campaign_prefix(user_id: str, campaign_id: str) -> str:
+    return f"accounts/{user_id}/campaigns/{campaign_id}/"
+
+
+def campaign_rows(user_id: str) -> list:
+    """The index rows for one account, from its own partition and nowhere else."""
+    table, _ = account_store()
+    found = client("dynamodb").query(
+        TableName=table, KeyConditionExpression="pk = :pk",
+        ExpressionAttributeValues={":pk": {"S": "ACCOUNT#" + user_id}}, Limit=1000)
+    rows = [item_to_dict(item) for item in found.get("Items", [])]
+    return [row for row in rows if str(row.get("sk", "")).startswith("CAMPAIGN#")]
+
+
+def usage_of(rows: list, limit: int) -> dict:
+    return {"bytes": int(sum(int(row.get("bytes") or 0) for row in rows)), "limit": limit}
+
+
+def listed(prefix: str) -> list:
+    """Everything under a prefix, across pages, refusing an absurd count."""
+    out, token = [], None
+    while True:
+        args = {"Bucket": setting("BUCKET"), "Prefix": prefix}
+        if token:
+            args["ContinuationToken"] = token
+        page = client("s3").list_objects_v2(**args)
+        out.extend(page.get("Contents") or [])
+        if len(out) > CAMPAIGN_OBJECTS:
+            raise ApiError(f"a campaign may hold at most {CAMPAIGN_OBJECTS} objects", 413)
+        if not page.get("IsTruncated"):
+            return out
+        token = page.get("NextContinuationToken")
+
+
+@API.route("GET", "/account/campaigns")
+def account_campaigns(request: Request) -> dict:
+    """The campaigns this account keeps, newest first, and how much room is left."""
+    user_id = account_owner(request)
+    rows = campaign_rows(user_id)
+    rows.sort(key=lambda row: float(row.get("updated") or 0), reverse=True)
+    keep = ("title", "goal", "status", "created", "updated", "rev", "bytes", "writer",
+            "committed")
+    return {
+        "campaigns": [{"id": str(row["sk"])[len("CAMPAIGN#"):],
+                       **{name: row.get(name, "") for name in keep}} for row in rows],
+        "usage": usage_of(rows, account_limit(request)),
+        # The server's clock, so "was it saved a moment ago" is judged against
+        # the clock that wrote `committed`, not a laptop's.
+        "now": now(),
+    }
+
+
+@API.route("POST", "/account/campaigns/{campaign_id}/tickets")
+def account_tickets(request: Request) -> dict:
+    """Permission to upload named objects, each no larger than it was said to be."""
+    user_id = account_owner(request)
+    campaign_id = campaign_of(request)
+    account_store()
+    asked = json_body(request).get("objects")
+    if not isinstance(asked, list) or not asked:
+        raise ApiError("objects must be a list of {name, bytes}", 400)
+    if len(asked) > TICKET_OBJECTS:
+        raise ApiError(f"at most {TICKET_OBJECTS} objects at a time", 400)
+
+    wanted, total = [], 0
+    for entry in asked:
+        name = str((entry or {}).get("name", ""))
+        size = (entry or {}).get("bytes")
+        if not CAMPAIGN_OBJECT.fullmatch(name):
+            raise ApiError(f"{name[:60]!r} is not a name a campaign may keep", 400)
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ApiError("bytes must be a whole number", 400)
+        if size > MAX_OBJECT_BYTES:
+            raise ApiError(f"{name} is {size // 1024 // 1024} MB; one object may be at "
+                           f"most {MAX_OBJECT_BYTES // 1024 // 1024} MB", 413)
+        wanted.append((name, size))
+        total += size
+
+    rows = campaign_rows(user_id)
+    limit = account_limit(request)
+    used = usage_of(rows, limit)
+    known = {row["sk"] for row in rows}
+    if "CAMPAIGN#" + campaign_id not in known and len(rows) >= CAMPAIGNS_PER_ACCOUNT:
+        raise ApiError(f"an account may keep {CAMPAIGNS_PER_ACCOUNT} campaigns. Delete "
+                       "some you no longer need.", 413)
+    if used["bytes"] + total > limit:
+        raise ApiError(
+            f"this would take the account to {(used['bytes'] + total) // 1024 // 1024} MB "
+            f"of its {limit // 1024 // 1024} MB. Delete campaigns you no longer need; "
+            "nothing was saved by this request.", 413)
+
+    prefix = campaign_prefix(user_id, campaign_id)
+    posts = []
+    for name, size in wanted:
+        # No Content-Type condition, so the browser must not send the field;
+        # S3 refuses an input field its policy does not mention.
+        made = client("s3").generate_presigned_post(
+            Bucket=setting("BUCKET"), Key=prefix + name,
+            Conditions=[["content-length-range", 0, size]],
+            ExpiresIn=number("LINK_SECONDS", 300))
+        posts.append({"name": name, "url": made["url"], "fields": made["fields"]})
+    return {"posts": posts, "usage": used}
+
+
+@API.route("POST", "/account/campaigns/{campaign_id}/commit")
+def account_commit(request: Request) -> dict:
+    """Record that a campaign's objects are all there, and how big they truly are."""
+    user_id = account_owner(request)
+    campaign_id = campaign_of(request)
+    table, _ = account_store()
+    prefix = campaign_prefix(user_id, campaign_id)
+    objects = listed(prefix)
+    names = {item["Key"][len(prefix):] for item in objects}
+    if "state.json" not in names:
+        raise ApiError("state.json has to be uploaded before a campaign is committed", 400)
+    size = int(sum(int(item.get("Size") or 0) for item in objects))
+
+    said = json_body(request)
+
+    def text(name, limit):
+        return str(said.get(name) or "")[:limit]
+
+    def number_of(name):
+        try:
+            return float(said.get(name) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    row = {
+        "title": text("title", 120), "goal": text("goal", 300), "status": text("status", 24),
+        "writer": text("writer", 40), "created": number_of("created"),
+        "updated": number_of("updated"), "rev": int(number_of("rev")),
+        "bytes": size, "committed": now(),
+    }
+    client("dynamodb").put_item(TableName=table, Item={
+        "pk": {"S": "ACCOUNT#" + user_id}, "sk": {"S": "CAMPAIGN#" + campaign_id},
+        **dict_to_item(row)})
+    return {"id": campaign_id, "bytes": size, "committed": row["committed"],
+            "usage": usage_of(campaign_rows(user_id), account_limit(request))}
+
+
+@API.route("GET", "/account/campaigns/{campaign_id}")
+def account_campaign(request: Request) -> dict:
+    """Every object a campaign has, each with a short-lived link to read it."""
+    user_id = account_owner(request)
+    campaign_id = campaign_of(request)
+    account_store()
+    prefix = campaign_prefix(user_id, campaign_id)
+    objects = listed(prefix)
+    if not objects:
+        raise ApiError("this account has no such campaign", 404)
+    return {"id": campaign_id, "objects": [
+        {"name": item["Key"][len(prefix):], "bytes": int(item.get("Size") or 0),
+         "url": presign(item["Key"])} for item in objects]}
+
+
+@API.route("POST", "/account/campaigns/{campaign_id}/delete")
+def account_campaign_delete(request: Request) -> dict:
+    """Remove a campaign from the account: every object, then its index row."""
+    user_id = account_owner(request)
+    campaign_id = campaign_of(request)
+    table, _ = account_store()
+    prefix = campaign_prefix(user_id, campaign_id)
+    objects = listed(prefix)
+    for start in range(0, len(objects), 1000):
+        client("s3").delete_objects(Bucket=setting("BUCKET"), Delete={
+            "Objects": [{"Key": item["Key"]} for item in objects[start:start + 1000]]})
+    client("dynamodb").delete_item(TableName=table, Key={
+        "pk": {"S": "ACCOUNT#" + user_id}, "sk": {"S": "CAMPAIGN#" + campaign_id}})
+    return {"deleted": campaign_id, "objects": len(objects)}
+
+
+def pref_problem(values) -> str:
+    if not isinstance(values, dict):
+        return "values must be an object"
+    if len(values) > PREF_COUNT:
+        return f"at most {PREF_COUNT} settings"
+    for name, value in values.items():
+        if not (name in PREF_NAMES or name.startswith(PREF_PREFIXES)):
+            return f"{str(name)[:60]!r} is not a setting that is kept"
+        if not isinstance(value, str) or len(value) > PREF_VALUE_LENGTH:
+            return "each setting must be text of at most %d characters" % PREF_VALUE_LENGTH
+    return ""
+
+
+@API.route("GET", "/account/prefs")
+def account_prefs(request: Request) -> dict:
+    user_id = account_owner(request)
+    table, _ = account_store()
+    found = client("dynamodb").get_item(
+        TableName=table, Key={"pk": {"S": "ACCOUNT#" + user_id}, "sk": {"S": "PREFS"}}
+    ).get("Item")
+    item = item_to_dict(found) if found else {}
+    return {"values": item.get("values") or {}, "updated": item.get("updated") or 0}
+
+
+@API.route("POST", "/account/prefs/save")
+def account_prefs_save(request: Request) -> dict:
+    """Replace the kept settings. The whole object, so removing one is saving without it."""
+    user_id = account_owner(request)
+    table, _ = account_store()
+    values = json_body(request).get("values")
+    wrong = pref_problem(values)
+    if wrong:
+        raise ApiError(wrong, 400)
+    stamp = now()
+    client("dynamodb").put_item(TableName=table, Item={
+        "pk": {"S": "ACCOUNT#" + user_id}, "sk": {"S": "PREFS"},
+        **dict_to_item({"values": values, "updated": stamp})})
+    return {"updated": stamp}
 
 
 class StoredJob:

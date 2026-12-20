@@ -26,14 +26,17 @@ Not the key, not the model, not even the endpoint:
     PROTEINCAD_OPENAI_KEY_FILE  a file holding it, one line, instead
     PROTEINCAD_ANTHROPIC_KEY    the Anthropic key. Also ANTHROPIC_API_KEY.
     PROTEINCAD_ANTHROPIC_KEY_FILE   a file holding it, instead
-    PROTEINCAD_AGENT_MODEL      model id                  (gpt-5.1)
+    PROTEINCAD_AGENT_MODEL      model id                  (gpt-5.1, or
+                                claude-opus-5-5 with only an Anthropic key)
     PROTEINCAD_AGENT_BASE_URL   API root   (each provider's own)
-    PROTEINCAD_AGENT_EFFORT     reasoning effort: minimal | low | medium |
-                                high | none                  (medium)
+    PROTEINCAD_AGENT_EFFORT     reasoning effort                     (high)
+                                OpenAI: none | minimal | low | medium | high
+                                Claude: low | medium | high | xhigh | max
     PROTEINCAD_AGENT_WEB_SEARCH let the model search the web    (on)
-    PROTEINCAD_AGENT_STORE      use the provider's thread       (on)
+    PROTEINCAD_AGENT_STORE      keep a thread between turns     (on)
     PROTEINCAD_AGENT_TIMEOUT    seconds per request             (300)
-    PROTEINCAD_AGENT_MAX_TOKENS reply cap, Messages API only  (32000)
+    PROTEINCAD_AGENT_MAX_TOKENS reply cap, Claude only          (32000;
+                                at least 64000 at xhigh or max)
 
 A base URL that is not the provider's is deliberately allowed: any server
 speaking one of these APIs answers, and the one thing this file must never do
@@ -50,32 +53,94 @@ there are two: OpenAI over the Responses API and Anthropic over the Messages
 API, and the model *name* picks between them -- `claude-...` is Anthropic's,
 anything else is OpenAI's. Nothing above this file knows there are two.
 
-Both keys may be set at once; the one that gets used follows the name. What
-differs between the two is handled in `AnthropicModel`, not papered over: the
-Messages API has no server-side thread, so `stored` comes back False and
-`agent.py` replays the campaign log -- the path it already had for anyone with
-storage turned off.
+Both keys may be set at once; the one that gets used follows the name. With
+only an Anthropic key and no model named, the model is Claude. What differs
+between the two is handled in `AnthropicModel`, not papered over: the Messages
+API keeps no conversation, so that class hands the exact one back for the
+caller to store (`reply["thread"]`), and `agent.py` replays the campaign log
+only when it is gone.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import random
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-5.1"
-DEFAULT_EFFORT = "medium"
+# `high`, not `medium`: measured 30 Nov over twelve campaigns, a model asked for
+# `medium` spent 15 to 180 reasoning tokens per turn -- about 30 on the long
+# ones, 1,372 across a 45-turn campaign -- and wrote about 200 tokens a turn in
+# all. That is a model carrying out instructions rather than working a problem.
+# Reasoning is billed at output rates and the input side is 96k a turn, so the
+# dial is cheap where the thinking is the product.
+DEFAULT_EFFORT = "high"
+# OpenAI's dial, and Claude's. Different ends: Claude has no way to say "do not
+# reason" that current models accept, and goes further up than OpenAI does.
 EFFORTS = ("none", "minimal", "low", "medium", "high")
+ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+ALL_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def efforts_for(provider: str) -> tuple:
+    return ANTHROPIC_EFFORTS if provider == "anthropic" else EFFORTS
+
+
+def clamp_effort(effort: str, provider: str) -> str:
+    """The nearest setting this provider has. A choice made for one model
+    survives switching to the other and back, so it is narrowed where it is
+    used rather than where it is kept."""
+    allowed = efforts_for(provider)
+    if effort in allowed:
+        return effort
+    if effort not in ALL_EFFORTS:
+        return DEFAULT_EFFORT
+    below = ALL_EFFORTS.index(effort) < ALL_EFFORTS.index(allowed[0])
+    return allowed[0] if below else allowed[-1]
+
+
+def at_least(effort: str, floor: str) -> str:
+    """The higher of two efforts, so a turn that must think can be made to
+    without lowering what a person chose for the rest."""
+    order = {name: rank for rank, name in enumerate(ALL_EFFORTS)}
+    if floor not in order:
+        return effort
+    return floor if order.get(effort, -1) < order[floor] else effort
 
 ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
+
+# Which models take what, by prefix. Anything else is simply not asked, and a
+# model that says no anyway is handled by the degradation path.
+_FALLBACK_MODELS = ("claude-fable-5", "claude-opus-5", "claude-sonnet-5-5")
+_UPDATE_MODELS = ("claude-fable-5", "claude-mythos-5", "claude-opus-5-5",
+                  "claude-sonnet-5-5")
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+UPDATES_BETA = "thinking-display-updates-2026-08-18"
+# A paused turn is resumed this many times before it is called stuck.
+MAX_CONTINUATIONS = 5
+# A conversation past this many input tokens is not carried into the next turn.
+THREAD_TOKENS = 500_000
+_CUT_SHORT = {
+    "max_tokens": "the reply hit max_tokens",
+    "model_context_window_exceeded": "the conversation filled the model's context window",
+    "pause_turn": "a web search was still running after several continuations",
+}
+# A 400 that is about the conversation sent, not about a parameter.
+_THREAD_REFUSED = re.compile(
+    r"bound to a different|cannot be modified|without a corresponding|"
+    r"tool_result.{0,40}after|ids were found without|invalid .{0,12}signature|"
+    r"prompt is too long", re.IGNORECASE)
 
 # A fallback menu for before the endpoint has been asked anything. Deliberately
 # short and deliberately not authoritative: new models appear constantly, and a
@@ -84,8 +149,8 @@ ANTHROPIC_VERSION = "2023-06-01"
 # a model released after this file was written can ever be offered.
 SUGGESTED = {
     "openai": ("gpt-5.1", "gpt-5", "gpt-4.1"),
-    "anthropic": ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1",
-                  "claude-haiku-4-5-20251001"),
+    "anthropic": ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2",
+                  "claude-haiku-5-5"),
 }
 
 # What a model has to not be, to be worth offering *first* as the thing that
@@ -178,16 +243,20 @@ def model_rank(name: str) -> tuple:
     return (-version, 1 if _DATED.search(low) else 0, low)
 
 PROVIDERS = {
-    "openai": {"id": "openai", "label": "OpenAI", "base_url": DEFAULT_BASE_URL,
+    "openai": {"id": "openai", "label": "OpenAI", "choice": "OpenAI",
+               "base_url": DEFAULT_BASE_URL, "default_model": DEFAULT_MODEL,
                "key_env": "PROTEINCAD_OPENAI_KEY",
-               "note": "Speaks the Responses API, which brings a hosted web search and a "
-                       "server-side thread -- so a long campaign does not re-upload its "
-                       "own history every turn."},
-    "anthropic": {"id": "anthropic", "label": "Anthropic", "base_url": ANTHROPIC_BASE_URL,
+               "keys": "platform.openai.com/api-keys",
+               "note": "GPT over the Responses API, with a hosted web search. OpenAI "
+                       "holds the conversation between turns. Billed to your OpenAI "
+                       "API account."},
+    "anthropic": {"id": "anthropic", "label": "Anthropic", "choice": "Claude (Anthropic)",
+                  "base_url": ANTHROPIC_BASE_URL, "default_model": ANTHROPIC_DEFAULT_MODEL,
                   "key_env": "PROTEINCAD_ANTHROPIC_KEY",
-                  "note": "Speaks the Messages API. No server-side thread, so every turn "
-                          "sends the transcript -- which the campaign log makes cheap to "
-                          "do and prompt caching makes cheap to pay for."},
+                  "keys": "platform.claude.com/settings/keys",
+                  "note": "Claude over the Messages API, with a hosted web search. "
+                          "proteinCAD holds the conversation and prompt caching makes "
+                          "resending it cheap. Billed to your Anthropic API credits."},
 }
 
 
@@ -211,10 +280,12 @@ class LlmError(RuntimeError):
     message is meant to be shown; `retryable` says whether trying the same
     thing later could work."""
 
-    def __init__(self, message: str, status: int = 0, retryable: bool = False):
+    def __init__(self, message: str, status: int = 0, retryable: bool = False,
+                 retry_after: float = 0.0):
         super().__init__(message)
         self.status = status
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 class LlmThreadGone(LlmError):
@@ -271,6 +342,20 @@ def read_key(provider: str = "openai") -> str:
             or os.environ.get("OPENAI_API_KEY", "")).strip()
 
 
+def default_model() -> str:
+    """The model when nobody has named one: whichever provider has a key, and
+    OpenAI's when both do or neither does."""
+    def has(provider: str) -> bool:
+        try:
+            return bool(read_key(provider))
+        except LlmError:
+            return False            # reported where the key is actually used
+
+    if has("anthropic") and not has("openai"):
+        return ANTHROPIC_DEFAULT_MODEL
+    return DEFAULT_MODEL
+
+
 @dataclass
 class Settings:
     """How to reach the model. Built from the environment; never from source."""
@@ -294,7 +379,7 @@ class Settings:
     @classmethod
     def from_env(cls, model: str = "") -> "Settings":
         effort = _env("AGENT_EFFORT", DEFAULT_EFFORT).strip().lower()
-        name = (model or _env("AGENT_MODEL", DEFAULT_MODEL)).strip()
+        name = (model or _env("AGENT_MODEL", "") or default_model()).strip()
         provider = provider_of(name)
         # A base URL said in the environment is meant, whichever provider is
         # being driven -- that is how a proxy or a compatible endpoint gets
@@ -303,7 +388,7 @@ class Settings:
         return cls(
             model=name,
             base_url=asked_url or PROVIDERS[provider]["base_url"],
-            effort=effort if effort in EFFORTS else DEFAULT_EFFORT,
+            effort=effort if effort in ALL_EFFORTS else DEFAULT_EFFORT,
             web_search=_flag("AGENT_WEB_SEARCH", True),
             store=_flag("AGENT_STORE", True),
             timeout=int(_env("AGENT_TIMEOUT", "300")),
@@ -321,7 +406,7 @@ class Settings:
             "model": self.model,
             "provider": self.provider,
             "provider_label": PROVIDERS[self.provider]["label"],
-            "effort": self.effort,
+            "effort": clamp_effort(self.effort, self.provider),
             "web_search": self.web_search and "web_search" not in self.dropped,
             "stored_thread": self.store and self.provider == "openai",
             # The provider's own address is not worth saying; anything else is,
@@ -333,6 +418,10 @@ class Settings:
 
 class Model:
     """One configured model, and the turns taken with it."""
+
+    # Whether the caller keeps the conversation and passes it back. OpenAI does
+    # its own keeping.
+    client_thread = False
 
     def __init__(self, settings: Settings | None = None, key: str = ""):
         self.settings = settings or Settings.from_env()
@@ -418,8 +507,11 @@ class Model:
     # ------------------------------------------------------------------ turn
 
     def respond(self, *, instructions: str, items: list, tools: list,
-                previous_id: str = "") -> dict:
+                previous_id: str = "", effort: str = "") -> dict:
         """One model turn.
+
+        `effort` is a floor for this turn only: the higher of it and the
+        setting is used, and the setting itself is not touched.
 
         `items` is what is new since the last turn when `previous_id` is given,
         and the whole transcript when it is not. Returns
@@ -447,8 +539,9 @@ class Model:
             # read two jobs -- and the loop runs them in order, so let the model
             # ask for them together rather than spending a turn on each.
             body["parallel_tool_calls"] = True
-        if self.settings.effort != "none" and "reasoning" not in self.settings.dropped:
-            body["reasoning"] = {"effort": self.settings.effort}
+        use = clamp_effort(at_least(self.settings.effort, effort), "openai")
+        if use != "none" and "reasoning" not in self.settings.dropped:
+            body["reasoning"] = {"effort": use}
         if previous_id and self.settings.store:
             body["previous_response_id"] = previous_id
 
@@ -477,7 +570,7 @@ class Model:
         removed and the turn is retried once. The removal is remembered and
         reported; it is not hidden.
         """
-        for _ in range(3):
+        for _ in range(8):
             try:
                 return self._post(path, body)
             except LlmError as error:
@@ -567,12 +660,15 @@ class Model:
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self._key}", "User-Agent": "proteinCAD"}
 
+    def _receive(self, response) -> dict:
+        return json.loads(response.read().decode("utf-8"))
+
     def _send(self, request: urllib.request.Request) -> dict:
         last: LlmError | None = None
         for attempt in range(RETRIES):
             try:
                 with urllib.request.urlopen(request, timeout=self.settings.timeout) as response:
-                    return json.loads(response.read().decode("utf-8"))
+                    return self._receive(response)
             except urllib.error.HTTPError as error:
                 last = self._explain(error)
                 if not last.retryable:
@@ -583,11 +679,23 @@ class Model:
                                 retryable=True)
             except json.JSONDecodeError as error:
                 raise LlmError("the endpoint returned something that is not JSON") from error
+            except LlmError as error:       # a stream that failed part way
+                if not error.retryable:
+                    raise
+                last = error
+            except (OSError, http.client.HTTPException) as error:
+                # A timeout is not retried: the request may well have been
+                # served, and asking again would pay for it twice.
+                last = LlmError(f"lost the connection to {self.settings.base_url}: {error}",
+                                retryable=not isinstance(error, TimeoutError))
+                if not last.retryable:
+                    raise last from error
 
             if attempt < RETRIES - 1:
                 # Jittered, because a campaign that hits a rate limit will hit
                 # it again in lockstep otherwise.
-                time.sleep(min(30.0, (2 ** attempt) + random.random()))
+                pause = min(30.0, (2 ** attempt) + random.random())
+                time.sleep(max(pause, min(60.0, last.retry_after)))
         raise last or LlmError("the request failed")
 
     def _explain(self, error: urllib.error.HTTPError) -> LlmError:
@@ -604,6 +712,15 @@ class Model:
 
         status = error.code
         retry = status in RETRY_STATUS
+        try:
+            after = float(error.headers.get("retry-after") or 0)
+        except (AttributeError, TypeError, ValueError):
+            after = 0.0
+        if code == "billing_error" or "credit balance is too low" in detail.lower():
+            return LlmError("Anthropic says this account has no API credit left. Add credit "
+                            "or claim your plan's credits, then check Billing at "
+                            "platform.claude.com/settings/billing. A claude.ai subscription "
+                            "on its own does not pay for API calls.", status)
         if status == 401:
             return LlmError("the API key was rejected. Check it, and that it is for this "
                             f"endpoint.{' ' + detail if detail else ''}", status)
@@ -617,39 +734,42 @@ class Model:
                             "platform.openai.com/settings/organization/billing.", status)
         if status == 429:
             return LlmError(f"rate limited by the endpoint{': ' + detail if detail else ''}",
-                            status, retryable=True)
-        return LlmError(detail or f"the endpoint returned {status}", status, retryable=retry)
+                            status, retryable=True, retry_after=after)
+        return LlmError(detail or f"the endpoint returned {status}", status, retryable=retry,
+                        retry_after=after)
 
 
 class AnthropicModel(Model):
     """The same agent, driven over Anthropic's Messages API.
 
-    Here because one model is not enough: a protocol choice or a mechanism to
-    reason about is a different kind of work from assembling a spec, and being
-    able to put a stronger model on the hard half is worth more than any
-    prompt. Everything above this file is untouched -- `agent.py` goes on
-    building Responses-shaped items and reading one reply shape, and the
-    translation both ways happens in here.
+    Everything above this file is untouched -- `agent.py` goes on building
+    Responses-shaped items and reading one reply shape, and the translation
+    both ways happens in here.
 
-    Two real differences, both already handled upstream rather than papered
-    over here:
+    THE THREAD
+    ----------
+    The Messages API keeps no conversation, so this does: the exact `messages`
+    array, appended to and never edited, handed back as `reply["thread"]` for
+    the caller to store and pass in with the next turn. It has to be exact. A
+    thinking block is tied to everything before it, and a tool result rebuilt
+    from the log's summary is a structure the model never saw. When the thread
+    is missing, or the API will not take it, `LlmThreadGone` sends the caller
+    back to the campaign log -- the same path as an expired OpenAI thread.
 
-      * No server-side thread. `stored` comes back False, so `agent.py` replays
-        the campaign log every turn -- which it calls the normal path for
-        anyone with storage off, and which is why that path exists. Prompt
-        caching is what makes it affordable, so the system prompt and the tool
-        table are marked as cache breakpoints and the hits are reported as
-        `cached` tokens like any other provider's.
-      * Extended thinking has rules about being handed back its own thinking
-        blocks alongside tool calls, and the log does not keep them. Rather
-        than guess which turns are safe, it is sent and -- if the endpoint
-        objects by name -- dropped by the degradation path that already exists
-        for `web_search` and `reasoning`, remembered, and reported.
+    WHAT A TURN ASKS FOR
+    --------------------
+      * adaptive thinking, with `output_config.effort` as the dial
+      * progress updates between tool calls, as sentences a person can read
+      * server-side fallbacks, so a safety classifier declining a turn about a
+        protein hands it to another Claude model instead of ending the run
+      * three cache breakpoints: tools, instructions, end of the conversation
+      * a stream, because a long turn over a silent connection gets dropped
+
+    Each is dropped, remembered and reported if the model or the endpoint says
+    no, by the same path that handles `web_search` for the other provider.
     """
 
-    # Enough to think with, bounded so a runaway turn is not a runaway bill.
-    # `none` turns extended thinking off rather than asking for zero of it.
-    THINKING = {"minimal": 1024, "low": 4096, "medium": 8192, "high": 16384}
+    client_thread = True
 
     def __init__(self, settings: Settings | None = None, key: str = ""):
         self.settings = settings or Settings.from_env()
@@ -680,66 +800,170 @@ class AnthropicModel(Model):
         if not self.configured:
             return {"ok": False, "why": self.why_not()}
         try:
-            listed = self._get("/models")
+            # The default page is twenty models. Ask for all of them.
+            listed = self._get("/models?limit=1000")
         except LlmError as error:
             return {"ok": False, "why": str(error), "status": error.status}
-        every = {str(item.get("id", "")) for item in listed.get("data", []) if item.get("id")}
-        names, others = sorted_models(every)
+        # Newest first, as the API lists them. Claude names put the family
+        # before the version, so there is nothing here to sort them by.
+        every = [str(item.get("id", "")) for item in listed.get("data", []) if item.get("id")]
+        names = [name for name in every if agent_capable(name)]
+        others = [name for name in every if not agent_capable(name)]
         wanted = self.settings.model
         if wanted and wanted not in every:
-            close = [name for name in names if name.startswith("claude")]
-            return {"ok": False,
-                    "why": f"this key cannot use {wanted!r}. " + (
-                        f"Models it does have: {', '.join(close[:8])}."
-                        if close else f"It has {len(every)} other models."),
-                    "models": names,
-                    "other_models": others}
+            # An alias is not in the list and still resolves on its own.
+            try:
+                found = self._get("/models/" + urllib.parse.quote(wanted, safe=""))
+            except LlmError as error:
+                if error.status not in (400, 404):
+                    return {"ok": False, "why": str(error), "status": error.status}
+                found = {}
+            if not found.get("id"):
+                return {"ok": False,
+                        "why": f"this key cannot use {wanted!r}. " + (
+                            f"Models it does have: {', '.join(names[:8])}."
+                            if names else f"It has {len(every)} other models."),
+                        "models": names,
+                        "other_models": others}
         return {"ok": True, "model": wanted, "models": names,
                 "other_models": others}
 
     # ------------------------------------------------------------------ turn
 
     def respond(self, *, instructions: str, items: list, tools: list,
-                previous_id: str = "") -> dict:
+                previous_id: str = "", effort: str = "",
+                thread: dict | None = None) -> dict:
+        """One model turn, in the shape `Model.respond` returns.
+
+        Two keys more: `thread`, to be stored and passed back with the next
+        turn (None when this one cannot be continued), and `updates` and
+        `notices`, sentences for the person watching.
+        """
         if not self.configured:
             raise LlmError(self.why_not())
 
+        messages = self._conversation(items, previous_id, thread)
+        body = self._request(instructions, messages, tools, effort)
+        replies: list[dict] = []
+        while True:
+            try:
+                reply = self._post_with_degradation("/messages", body)
+            except LlmError as error:
+                if previous_id and error.status == 400 and _THREAD_REFUSED.search(str(error)):
+                    raise LlmThreadGone(str(error), 400) from error
+                raise
+            replies.append(reply)
+            turn = _assistant_turn(reply)
+            if turn:
+                messages = messages + [turn]
+            if reply.get("stop_reason") != "pause_turn" or len(replies) > MAX_CONTINUATIONS:
+                break
+            # A long server-side search pauses the turn. Handing the paused
+            # content straight back is how it resumes.
+            body["messages"] = messages
+        asked_updates = (body.get("thinking") or {}).get("display") == "updates"
+        return self._read_turn(replies, messages, asked_updates)
+
+    def _conversation(self, items: list, previous_id: str, thread: dict | None) -> list:
+        new = to_messages(items)
+        if not previous_id:
+            return new
+        if not thread or thread.get("id") != previous_id or not thread.get("messages"):
+            raise LlmThreadGone("that conversation is no longer held here", 404)
+        before = list(thread["messages"])
+        # A turn that stopped with a search still running may be answered with
+        # tool results and nothing else.
+        if _search_pending(before[-1]) and any(
+                block.get("type") != "tool_result"
+                for turn in new for block in turn["content"]):
+            raise LlmThreadGone("a search was still running in that conversation", 400)
+        return before + new
+
+    def _request(self, instructions: str, messages: list, tools: list,
+                 effort: str) -> dict:
+        name = self.settings.model
+        dropped = self.settings.dropped
+        # An hour for the instructions and the tools: they are most of a turn,
+        # and a GPU job or an approval easily outlasts the five-minute default.
+        lasting = {"type": "ephemeral", "ttl": "1h"}
+        caching = "prompt_caching" not in dropped
+
         body: dict = {
-            "model": self.settings.model,
+            "model": name,
             "max_tokens": max(1024, int(self.settings.max_tokens)),
-            # A cache breakpoint on the instructions: they are the same every
-            # turn of every campaign, and they are not short.
-            "system": [{"type": "text", "text": instructions,
-                        "cache_control": {"type": "ephemeral"}}],
-            "messages": to_messages(items),
+            "system": [{"type": "text", "text": instructions}],
+            "messages": messages,
+            "stream": True,
         }
+        if caching:
+            body["system"][0]["cache_control"] = dict(lasting)
+            # Moves itself to the end of the conversation, so each turn reads
+            # everything before it from the cache.
+            body["cache_control"] = {"type": "ephemeral"}
         if tools:
             converted = [to_anthropic_tool(tool) for tool in tools]
             converted = [tool for tool in converted if tool]
             if converted:
-                # The second breakpoint, after the tool table -- so the cached
-                # prefix is instructions plus tools, which is most of what is
-                # resent each turn.
-                converted[-1] = {**converted[-1],
-                                 "cache_control": {"type": "ephemeral"}}
+                if caching:
+                    converted[-1] = {**converted[-1], "cache_control": dict(lasting)}
                 body["tools"] = converted
-            if self.settings.web_search and "web_search" not in self.settings.dropped:
+            if self.settings.web_search and "web_search" not in dropped:
                 body.setdefault("tools", []).append(
                     {"type": "web_search_20250305", "name": "web_search"})
 
-        budget = self.THINKING.get(self.settings.effort, 0)
-        if budget and "thinking" not in self.settings.dropped:
-            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            # The reply has to have room for the thinking and an answer after
-            # it, or the turn comes back truncated mid-thought.
-            body["max_tokens"] = max(body["max_tokens"], budget + 8192)
+        if "thinking" not in dropped:
+            body["thinking"] = {"type": "adaptive"}
+            if name.startswith(_UPDATE_MODELS) and "progress_updates" not in dropped:
+                body["thinking"]["display"] = "updates"
+        if "effort" not in dropped:
+            use = clamp_effort(at_least(self.settings.effort, effort), "anthropic")
+            if use in ("xhigh", "max"):
+                if "effort_above_high" in dropped:
+                    use = "high"
+                else:
+                    # Room to think in, or the deeper settings only truncate.
+                    body["max_tokens"] = max(body["max_tokens"], 64_000)
+            body["output_config"] = {"effort": use}
+        if name.startswith(_FALLBACK_MODELS) and "fallbacks" not in dropped:
+            body["fallbacks"] = "default"
+        return body
 
-        reply = self._post_with_degradation("/messages", body)
-        return self._read_message(reply)
+    def _post(self, path: str, body: dict) -> dict:
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        betas = []
+        if "fallbacks" in body:
+            betas.append(FALLBACK_BETA)
+        if (body.get("thinking") or {}).get("display") == "updates":
+            betas.append(UPDATES_BETA)
+        if betas:
+            headers["anthropic-beta"] = ",".join(betas)
+        return self._send(urllib.request.Request(
+            f"{self.settings.base_url}{path}", data=json.dumps(body).encode("utf-8"),
+            headers=headers, method="POST"))
+
+    def _receive(self, response) -> dict:
+        if "text/event-stream" in str(response.headers.get("Content-Type") or ""):
+            return _read_stream(response)
+        return super()._receive(response)
 
     def _drop_unsupported(self, message: str, body: dict) -> str:
         lowered = message.lower()
-        if "thinking" in lowered and "thinking" in body:
+        if _THREAD_REFUSED.search(lowered):
+            return ""          # about the history, not about a capability
+        thinking = body.get("thinking") or {}
+        if "fallback" in lowered and "fallbacks" in body:
+            body.pop("fallbacks")
+            return "fallbacks"
+        if "display" in lowered and "display" in thinking:
+            thinking.pop("display")
+            return "progress_updates"
+        if "effort" in lowered and "output_config" in body and "thinking.type" not in lowered:
+            if body["output_config"].get("effort") in ("xhigh", "max"):
+                body["output_config"] = {"effort": "high"}
+                return "effort_above_high"
+            body.pop("output_config")
+            return "effort"
+        if ("thinking" in lowered or "adaptive" in lowered) and "thinking" in body:
             body.pop("thinking")
             return "thinking"
         if "web_search" in lowered and "tools" in body:
@@ -748,47 +972,200 @@ class AnthropicModel(Model):
             if len(kept) != len(body["tools"]):
                 body["tools"] = kept
                 return "web_search"
-        if "cache_control" in lowered:
-            body["system"] = [{"type": "text",
-                               "text": body["system"][0]["text"]}]
+        if "cache_control" in lowered and (
+                "cache_control" in body or "cache_control" in body["system"][0]):
+            body.pop("cache_control", None)
+            body["system"] = [{"type": "text", "text": body["system"][0]["text"]}]
             for tool in body.get("tools") or []:
                 tool.pop("cache_control", None)
             return "prompt_caching"
         return ""
 
-    def _read_message(self, reply: dict) -> dict:
-        """One Messages reply, in the shape the loop already reads."""
+    def _read_turn(self, replies: list, messages: list, asked_updates: bool) -> dict:
+        """One turn -- however many replies it took -- as the loop reads it."""
+        final = replies[-1]
+        stop = str(final.get("stop_reason") or "")
+        if stop == "refusal":
+            raise LlmError(_refusal(final))
+
         text: list[str] = []
         calls: list[dict] = []
+        updates: list[str] = []
+        notices: list[str] = []
         searches = 0
-        for block in reply.get("content") or []:
-            kind = block.get("type")
-            if kind == "text" and block.get("text"):
-                text.append(block["text"])
-            elif kind == "tool_use":
-                calls.append({
-                    "call_id": str(block.get("id") or ""),
-                    "name": str(block.get("name") or ""),
-                    # The loop wants the arguments as a JSON string, because
-                    # that is what the other provider hands it.
-                    "arguments": json.dumps(block.get("input") or {}),
-                })
-            elif kind == "server_tool_use" and block.get("name") == "web_search":
-                searches += 1
+        usage: dict = {}
+        for reply in replies:
+            content = reply.get("content") or []
+            served = _served_from(content)
+            broken = reply.get("_broken") or {}
+            previous = ""
+            for index, block in enumerate(content):
+                kind = block.get("type")
+                if kind == "text" and block.get("text"):
+                    # A cited answer arrives as many adjoining blocks which are
+                    # one paragraph, not one line each.
+                    if previous == "text" and text:
+                        text[-1] += block["text"]
+                    else:
+                        text.append(block["text"])
+                elif kind == "thinking" and asked_updates and block.get("thinking"):
+                    updates.append(str(block["thinking"]).strip())
+                elif kind == "tool_use" and index >= served:
+                    call_id = str(block.get("id") or "")
+                    calls.append({
+                        "call_id": call_id,
+                        "name": str(block.get("name") or ""),
+                        # The loop wants the arguments as a JSON string, because
+                        # that is what the other provider hands it.
+                        "arguments": broken.get(call_id)
+                                     or json.dumps(block.get("input") or {}),
+                    })
+                elif kind == "server_tool_use" and block.get("name") == "web_search":
+                    searches += 1
+                elif kind == "fallback":
+                    notices.append(
+                        f"{(block.get('from') or {}).get('model') or 'the model'} declined "
+                        f"this turn; {(block.get('to') or {}).get('model') or 'another model'} "
+                        "answered it instead")
+                previous = kind
+            for key, value in _anthropic_usage(reply.get("usage") or {}).items():
+                usage[key] = usage.get(key, 0) + value
 
-        stop = str(reply.get("stop_reason") or "")
+        truncated = stop in _CUT_SHORT
+        if truncated:
+            calls = []          # a call cut off half way is not a call
+        identity = str(final.get("id") or "")
+        keep = (bool(self.settings.store) and not truncated and bool(identity)
+                and messages[-1]["role"] == "assistant"
+                # Past this, starting again from the log's summaries is worth
+                # more than the detail: every turn re-reads all of it.
+                and _anthropic_usage(final.get("usage") or {})["input"] < THREAD_TOKENS)
         return {
-            "id": str(reply.get("id") or ""),
+            "id": identity,
             "text": "\n".join(text).strip(),
             "calls": calls,
             "searches": searches,
-            "usage": _anthropic_usage(reply.get("usage") or {}),
-            # No stored thread to continue, so the log is replayed each turn.
-            "stored": False,
+            "usage": usage,
+            "stored": keep,
+            "thread": {"id": identity, "messages": messages} if keep else None,
+            "updates": updates,
+            "notices": notices,
             "status": stop,
-            "truncated": stop == "max_tokens",
-            "why_incomplete": ("the reply hit max_tokens" if stop == "max_tokens" else ""),
+            "truncated": truncated,
+            "why_incomplete": _CUT_SHORT.get(stop, ""),
         }
+
+
+def _served_from(content: list) -> int:
+    """Where the model that finished the turn began: after the last fallback."""
+    for index in range(len(content) - 1, -1, -1):
+        if content[index].get("type") == "fallback":
+            return index + 1
+    return 0
+
+
+def _assistant_turn(reply: dict) -> dict | None:
+    """A reply as the next request has to show it: every block, unchanged.
+
+    Except what the API itself will not take back: an empty text block, and the
+    thinking and half-made calls of a model that was replaced part way through.
+    """
+    content = reply.get("content") or []
+    served = _served_from(content)
+    kept = [block for index, block in enumerate(content)
+            if not (block.get("type") == "text" and not block.get("text"))
+            and not (index < served
+                     and block.get("type") in ("thinking", "redacted_thinking", "tool_use"))]
+    return {"role": "assistant", "content": kept} if kept else None
+
+
+def _search_pending(turn: dict) -> bool:
+    content = turn.get("content") or []
+    answered = {block.get("tool_use_id") for block in content}
+    return any(block.get("type") == "server_tool_use" and block.get("id") not in answered
+               for block in content)
+
+
+def _refusal(reply: dict) -> str:
+    details = reply.get("stop_details") or {}
+    category = str(details.get("category") or "")
+    why = str(details.get("explanation") or "").strip()
+    return " ".join(part for part in (
+        "Claude declined this request"
+        + (f" ({category} safety check)." if category else "."),
+        why,
+        "Reword it, or pick another model under Provider, and continue.") if part)
+
+
+def _read_stream(response) -> dict:
+    """A streamed reply, put back together as the one object it describes."""
+    message: dict = {}
+    blocks: dict = {}
+    pieces: dict = {}
+    broken: dict = {}
+    data: list[str] = []
+    finished = False
+    for raw in response:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+            continue
+        if line or not data:
+            continue                    # an `event:` name, or a blank between
+        event = json.loads("\n".join(data))
+        data = []
+        kind = event.get("type")
+        if kind == "message_start":
+            message = dict(event.get("message") or {})
+        elif kind == "content_block_start":
+            blocks[event.get("index")] = dict(event.get("content_block") or {})
+        elif kind == "content_block_delta":
+            block = blocks.get(event.get("index"))
+            delta = event.get("delta") or {}
+            part = delta.get("type")
+            if block is None:
+                continue
+            if part == "text_delta":
+                block["text"] = (block.get("text") or "") + str(delta.get("text") or "")
+            elif part == "thinking_delta":
+                block["thinking"] = ((block.get("thinking") or "")
+                                     + str(delta.get("thinking") or ""))
+            elif part == "signature_delta":
+                block["signature"] = ((block.get("signature") or "")
+                                      + str(delta.get("signature") or ""))
+            elif part == "input_json_delta":
+                pieces.setdefault(event.get("index"), []).append(
+                    str(delta.get("partial_json") or ""))
+            elif part == "citations_delta":
+                block["citations"] = [*(block.get("citations") or []), delta.get("citation")]
+        elif kind == "content_block_stop":
+            index = event.get("index")
+            written = "".join(pieces.pop(index, []))
+            if written.strip():
+                try:
+                    blocks[index]["input"] = json.loads(written)
+                except json.JSONDecodeError:
+                    # Kept as written, so the model is told its call did not
+                    # parse rather than having it run with nothing.
+                    broken[str(blocks[index].get("id") or "")] = written
+        elif kind == "message_delta":
+            message.update(event.get("delta") or {})
+            usage = {key: value for key, value in (event.get("usage") or {}).items()
+                     if value is not None}
+            message["usage"] = {**(message.get("usage") or {}), **usage}
+        elif kind == "message_stop":
+            finished = True
+            break
+        elif kind == "error":
+            problem = event.get("error") or {}
+            raise LlmError(str(problem.get("message") or "the stream reported an error"),
+                           retryable=str(problem.get("type") or "") in (
+                               "overloaded_error", "api_error", "rate_limit_error"))
+    if not finished:
+        raise LlmError("the reply was cut off before it finished", retryable=True)
+    message["content"] = [blocks[index] for index in sorted(blocks)]
+    message["_broken"] = broken
+    return message
 
 
 def to_anthropic_tool(tool: dict) -> dict:
@@ -850,6 +1227,11 @@ def to_messages(items: list) -> list:
     out = [turn for turn in out if turn["content"]]
     while out and out[0]["role"] == "assistant":
         out.pop(0)
+    # Results lead their turn, or the request is refused -- and a person who
+    # said something while a tool was running put their words first.
+    for turn in out:
+        if turn["role"] == "user":
+            turn["content"].sort(key=lambda block: block.get("type") != "tool_result")
     return out
 
 
@@ -859,8 +1241,9 @@ def _anthropic_usage(usage: dict) -> dict:
     written = int(usage.get("cache_creation_input_tokens") or 0)
     sent = int(usage.get("input_tokens") or 0) + read + written
     out = int(usage.get("output_tokens") or 0)
+    thought = (usage.get("output_tokens_details") or {}).get("thinking_tokens")
     return {"input": sent, "output": out, "total": sent + out, "cached": read,
-            "reasoning": 0}
+            "reasoning": int(thought or 0)}
 
 
 def build_model(settings: Settings | None = None) -> Model:
