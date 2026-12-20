@@ -513,17 +513,26 @@ function displaySection(app) {
     },
   });
 
+  // The theme sets the background too, so this swatch has to follow rather than
+  // keep showing the colour it was built with -- otherwise switching to light
+  // leaves a black square sitting under the word Background.
+  const backgroundInput = el('input', {
+    type: 'color',
+    value: hexString(app.settings.background),
+    oninput: (event) => app.updateSettings({ background: parseInt(event.target.value.slice(1), 16) }),
+  });
+  app.on('settings', () => {
+    const current = hexString(app.settings.background);
+    if (backgroundInput.value !== current) backgroundInput.value = current;
+  });
+
   return section('Display',
     el('div.row', null, check('Waters', 'showWater', 'Show water molecules'), check('Hydrogens', 'showHydrogens')),
     el('div.row', null, check('Depth cue', 'depthCue', 'Fade distant parts into the background'),
       check('Hover info', 'hoverPick', 'Identify atoms under the cursor')),
     el('div.row', null,
       el('span.muted', null, 'Background'),
-      el('input', {
-        type: 'color',
-        value: hexString(app.settings.background),
-        oninput: (event) => app.updateSettings({ background: parseInt(event.target.value.slice(1), 16) }),
-      })
+      backgroundInput
     ),
     el('div.row', null,
       el('span.muted', { title: 'Cut away the front of the scene to look inside' }, 'Clip'),

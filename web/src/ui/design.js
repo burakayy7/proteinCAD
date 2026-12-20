@@ -4,18 +4,86 @@
 
 import { el, clear, fixed } from './dom.js';
 import { VOLUME_SHAPES } from '../render/volume.js';
-import { summariseSpec } from '../design/spec.js';
+import { LIGANDMPNN_NOISE, dockArchitecture, summariseSpec } from '../design/spec.js';
 import { downloadText } from '../io/write.js';
 import * as api from '../api.js';
 import * as auth from '../auth.js';
+import { activitySection } from './activity.js';
+import { isBusy } from '../job-watch.js';
 
 const STATUS_MARK = { queued: '○', running: '◐', done: '●', failed: '✕', cancelled: '–' };
 
+// What a finished job's results are called, per stage. Three different things
+// come back from the three stages and calling them all "designs" was fine
+// while there were two.
+const RESULT_WORD = {
+  binder: 'designs', fold: 'sequences', placer: 'models', predict: 'predictions', dock: 'docks',
+};
+
+/** Why nothing can be docked here, or '' when it can. */
+function dockReady(app) {
+  if (app.dockAuth) {
+    return 'Sign in to dock. RPXDock runs on the hosted machine, which needs an account; '
+      + 'anyone can make one.';
+  }
+  if (!app.dockCatalogue) {
+    return 'This server cannot dock. Restart it: python3 -m proteincad';
+  }
+  return app.dockCatalogue.available === false ? app.dockCatalogue.why : '';
+}
+
+/** Why a complex cannot be predicted here, or '' when it can. */
+function predictReady(app) {
+  if (app.predictAuth) {
+    return 'Sign in to predict a complex. Boltz-1 runs on the hosted GPU, which needs an '
+      + 'account; anyone can make one.';
+  }
+  if (!app.predictCatalogue) {
+    return 'This server cannot predict a complex. Restart it: python3 -m proteincad';
+  }
+  return app.predictCatalogue.available === false ? app.predictCatalogue.why : '';
+}
+
+/**
+ * Why the site cannot be scored yet, or '' when it can.
+ *
+ * Asked where the cursor is -- in the tooltip and under the row -- rather than
+ * by greying the button out. The same choice the fold button makes, for the
+ * same reason: the fix is a sentence, and a disabled control cannot say one.
+ */
+function siteReady(app) {
+  // Signed out first, because on the hosted deployment it is the likely one
+  // and the other message -- restart your server -- is advice a person reading
+  // a website cannot take.
+  if (app.placerAuth) {
+    return 'Sign in to score a site. PLACER runs on the hosted GPU, which needs an '
+      + 'account; anyone can make one.';
+  }
+  if (!app.placerCatalogue) {
+    return 'This server cannot score a site. Restart it: python3 -m proteincad';
+  }
+  if (app.design.placerMode === 'ligand') {
+    return app.design.placerLigand
+      ? '' : 'Pick a ligand in "Score a site" above — PLACER needs one that is already '
+             + 'in the structure.';
+  }
+  return app.design.placerResidue
+    ? '' : 'Pick the residue at the centre of the site in "Score a site" above.';
+}
+
 export function createDesign(app, container) {
-  container.append(accountSection(app), machineSection(app), siteSection(app),
+  const jobs = jobsSection(app);
+  // First, because it answers the question somebody opens the tab with while
+  // anything is running. The full list stays at the bottom.
+  const happening = activitySection(app, {
+    onDetails: () => jobs.scrollIntoView({ behavior: 'smooth' }),
+  });
+  container.append(happening, accountSection(app), machineSection(app), siteSection(app),
                    volumeSection(app), runSection(app), advancedSection(app),
-                   foldSection(app), gpuSection(app), computeSection(app),
-                   jobsSection(app));
+                   dockSection(app),
+                   foldSection(app), predictSection(app), placerSection(app),
+                   gpuSection(app),
+                   computeSection(app), jobs);
   // One fetch, after the sections exist to be filled in. Everything that
   // depends on it redraws off the `catalogue` event.
   app.loadDesignCatalogue();
@@ -78,10 +146,20 @@ function accountSection(app) {
 
     const name = (who && (who.email || who.username)) || 'signed in';
     const quota = app.quota;
-    status.textContent = quota
-      ? `${name} — ${quota.used} of ${quota.daily} jobs today, `
-        + `${quota.concurrent} at a time. Resets in ${quota.resets_in}.`
-      : name;
+    if (!quota) {
+      status.textContent = name;
+      return;
+    }
+    // The shared pool, when this account is a guest on somebody else's
+    // deployment. Said out loud because running out of it is otherwise
+    // indistinguishable from running out of your own allowance, and the two
+    // have different answers: one waits for midnight, the other does not
+    // come back today however long you wait.
+    const pool = quota.pool
+      ? ` ${quota.pool_used} of ${quota.pool} shared guest jobs used.`
+      : '';
+    status.textContent = `${name} — ${quota.used} of ${quota.daily} jobs today, `
+      + `${quota.concurrent} at a time.${pool} Resets in ${quota.resets_in}.`;
   };
 
   // Three things move this: finishing a sign-in, a 401 on any call, and the
@@ -259,6 +337,56 @@ function runSection(app) {
   }, el('option', { value: 'binder' }, 'Binder'));
   const modeHelp = el('div.hint');
 
+  // Which molecule an all-atom design is built around. Only RFdiffusionAA has
+  // this row, and it is not a convenience: upstream match a ligand by residue
+  // NAME across the whole file and take every copy of that name as one
+  // molecule, so a structure with four haems in it has to be narrowed to one
+  // before anything is sent. The picker is how that choice gets made, and the
+  // hint under it is where the consequence is stated.
+  const ligandSelect = el('select.rep-select.wide', {
+    title: 'The ligand, cofactor or ion to design around',
+    onchange: (event) => app.updateDesign({ ligand: event.target.value }),
+  });
+  const ligandRow = el('div.row.tight', { hidden: true },
+    el('span.muted', { title: 'The molecule this design is built around' }, 'around'),
+    ligandSelect);
+  const ligandHint = el('div.hint', { hidden: true });
+
+  // RFdiffusion3's version of that row is a box, because the answer is a list:
+  // a substrate and a cofactor, or one copy named by chain and number, or every
+  // copy of a name. Which of those are there is in the hint underneath.
+  const ligandBox = el('input.wide.mono', {
+    type: 'text', placeholder: 'HEM   or   NAI,ACT   or   B301   or   ZN*',
+    title: 'The molecules this design is about: residue names, or chain and number for '
+      + 'one copy, or a name with * for every copy',
+    onchange: (event) => app.updateDesign({ ligand: event.target.value.trim() }),
+    onkeydown: (event) => event.stopPropagation(),
+  });
+  const ligandBoxRow = el('div.row.tight', { hidden: true },
+    el('span.muted', { title: 'The molecules this design is about' }, 'ligand'), ligandBox);
+
+  // Filling an atom condition from the picture. Eight of RFdiffusion3's
+  // settings take atoms by name, and nobody knows that a ligand's carbonyl is
+  // O31 -- but everybody can see it, and cmd-click selects exactly that atom.
+  const selectionTarget = el('select.rep-select.wide', {
+    title: 'Which setting the selected atoms go into',
+  });
+  const selectionButton = el('button.btn.small', {
+    title: 'Add the selected atoms or residues to that setting. Click a residue, or '
+      + 'cmd-click single atoms. What was added is under Advanced, and can be edited there.',
+    onclick: () => {
+      error.textContent = '';
+      try {
+        const count = app.addSelectionTo(selectionTarget.value);
+        selectionHint.textContent = `added ${count} to ${selectionTarget.selectedOptions[0].textContent}`;
+      } catch (e) { error.textContent = e.message; }
+    },
+  }, 'Add selection');
+  const selectionRow = el('div.row.tight', { hidden: true },
+    el('span.muted', { title: 'Put the selected atoms into a condition' }, 'atoms'),
+    selectionTarget, selectionButton);
+  const selectionHint = el('div.hint', { hidden: true });
+
   // The generated contig is right for almost every run and cannot express a
   // motif, an inpainted span or a chain break. Shown so it can be read, editable
   // so it can be overridden, and resettable so an edit is never a one-way door.
@@ -309,7 +437,7 @@ function runSection(app) {
 
   const contigRow = el('div.row.tight', null,
     el('span.muted', {
-      title: 'The contig string sent to RFdiffusion. Leave it empty to use the one '
+      title: 'The contig string sent to the model. Leave it empty to use the one '
         + 'built from the picked residues.',
     }, 'contigs'), contigs);
   const contigButtons = el('div.row.tight', null,
@@ -330,6 +458,11 @@ function runSection(app) {
     engineHelp,
     el('div.row.tight', null, el('span.muted', null, 'make'), modeSelect),
     modeHelp,
+    ligandRow,
+    ligandBoxRow,
+    ligandHint,
+    selectionRow,
+    selectionHint,
     el('div.row.tight', null,
       el('span.muted', { title: 'How much target to send around the picked site' }, 'Crop Å'),
       number('cropRadius', { min: 4, max: 30, step: 1 }),
@@ -349,11 +482,20 @@ function runSection(app) {
     el('div.row.tight', null,
       el('button.btn.small', {
         title: 'Show exactly what would be sent',
-        onclick: () => {
+        onclick: async () => {
           error.textContent = '';
           try {
             preview.hidden = !preview.hidden;
-            if (!preview.hidden) preview.textContent = JSON.stringify(summariseSpec(app.buildSpec()), null, 1);
+            if (preview.hidden) return;
+            preview.textContent = JSON.stringify(summariseSpec(app.buildSpec()), null, 1);
+            if (app.design.engine !== 'rfdiffusion3') return;
+            // This engine's job is worked out from the file on the server, so
+            // what is above is the question and not yet the answer. Ask for the
+            // document the model would read, and for whatever is wrong with it.
+            const checked = await app.checkDesign();
+            if (checked && !preview.hidden) {
+              preview.textContent = `${JSON.stringify(checked, null, 1)}\n\n${preview.textContent}`;
+            }
           } catch (e) { preview.hidden = true; error.textContent = e.message; }
         },
       }, 'Preview spec'),
@@ -370,13 +512,110 @@ function runSection(app) {
     const needs = current ? current.target : 'required';
     const engine = app.enginesById(app.design.engine);
     if (engineSelect.value !== app.design.engine) engineSelect.value = app.design.engine;
-    engineHelp.textContent = engine.help || '';
+    // Whether the machine that is actually running can do this engine at all.
+    // Proteina-Complexa needs an Ampere card and the cheapest machine on offer
+    // is Turing, so on the wrong one this is not a slow job, it is a job that
+    // cannot start -- and it is far cheaper to say so here than four minutes
+    // into a boot and a container start.
+    const cannot = ((app.machine || {}).gpu_cannot_run || {})[app.design.engine] || '';
+    engineHelp.textContent = cannot || engine.help || '';
+    engineHelp.classList.toggle('blocked', !!cannot);
     if (modeSelect.value !== app.design.mode) modeSelect.value = app.design.mode;
     modeHelp.textContent = current ? current.help : '';
 
-    // There are no contigs outside RFdiffusion: ESM3 is prompted with tracks,
-    // and an empty box labelled `contigs` would be a control that does nothing.
-    const hasContigs = app.design.engine === 'rfdiffusion';
+    // The ligand picker, and the sentence under it. Drawn from the structure
+    // rather than from the catalogue: which ligands exist is a property of
+    // what is loaded, and it changes when the scene does.
+    const allAtom = app.design.engine === 'rfdiffusion_aa';
+    const three = app.design.engine === 'rfdiffusion3';
+    const wantsLigand = three && current && current.ligand && current.ligand !== 'none';
+    ligandRow.hidden = !allAtom;
+    ligandBoxRow.hidden = !wantsLigand;
+    ligandHint.hidden = !allAtom && !wantsLigand;
+    if (wantsLigand) {
+      if (document.activeElement !== ligandBox) ligandBox.value = app.design.ligand;
+      const found = app.designLigands();
+      const names = [...new Set(found.map((row) => row.name))].sort();
+      const here = names.map((name) => {
+        const copies = found.filter((row) => row.name === name);
+        return `${name} (${copies.map((row) => `${row.chain}${row.seq}`).slice(0, 6).join(', ')}`
+          + `${copies.length > 6 ? ', …' : ''})`;
+      }).join(' · ');
+      ligandHint.textContent = !found.length
+        ? (current.ligand === 'required'
+          ? 'This structure has no ligand or ion in it, and this protocol designs around one.'
+          : '')
+        : `In this structure: ${here}. A name with several copies means the one nearest `
+          + 'your pick; add * for all of them.';
+    }
+    // The selections this protocol can take, offered as places to put what is
+    // selected. Drawn from the catalogue, so a condition added there appears.
+    const takes = three
+      ? (app.engineCatalogue().options || []).filter((o) => o.type === 'selection'
+        && (!current || (current.groups || []).includes(o.group)))
+      : [];
+    selectionRow.hidden = !takes.length || needs === 'none';
+    selectionHint.hidden = selectionRow.hidden;
+    const wanted = takes.map((o) => o.key).join(' ');
+    if (selectionTarget.dataset.keys !== `${app.design.mode} ${wanted}`) {
+      selectionTarget.dataset.keys = `${app.design.mode} ${wanted}`;
+      clear(selectionTarget);
+      const first = { ligand: 'buried', enzyme: 'fixedAtoms', motif: 'fixedAtoms',
+                      nucleic: 'hbondAcceptor' }[app.design.mode] || 'hotspotAtoms';
+      for (const option of takes) {
+        selectionTarget.append(el('option', {
+          value: option.key, title: option.help, selected: option.key === first,
+        }, option.label));
+      }
+      selectionHint.textContent = '';
+    }
+    if (allAtom) {
+      const found = app.designLigands();
+      const chosen = app.design.ligand;
+      clear(ligandSelect);
+      ligandSelect.append(el('option', { value: '' },
+        found.length === 1 ? `${found[0].name} — the only one` : 'work it out'));
+      // By name, not by instance: the name is what the model matches on, and
+      // offering four rows that all send `HEM` would imply a choice the model
+      // cannot act on. Which copy is decided by the residues you pick, and the
+      // hint says so.
+      const names = [...new Set(found.map((row) => row.name))].sort();
+      for (const name of names) {
+        const copies = found.filter((row) => row.name === name);
+        const where = copies.map((row) => `${row.chain}${row.seq}`).join(', ');
+        ligandSelect.append(el('option', { value: name },
+          `${name} — ${copies.length > 1 ? `${copies.length} copies: ${where}`
+            : `${copies[0].atoms} atom${copies[0].atoms === 1 ? '' : 's'} at ${where}`}`));
+      }
+      if (chosen && !names.includes(chosen)) {
+        ligandSelect.append(el('option', { value: chosen }, `${chosen} — not in this structure`));
+      }
+      ligandSelect.value = chosen;
+      if (!view) {
+        ligandHint.textContent = 'Open the structure the ligand or ion is in.';
+      } else if (!found.length) {
+        ligandHint.textContent = 'This structure has no ligand or ion in it, and every '
+          + 'protocol here designs around one. A crop made with ligands excluded has '
+          + 'already dropped it.';
+      } else {
+        const picked = names.length === 1 ? names[0] : chosen;
+        const copies = picked ? found.filter((row) => row.name === picked) : [];
+        ligandHint.textContent = copies.length > 1
+          ? `${copies.length} copies of ${picked}: only the one nearest the residues you `
+            + 'pick is sent, because upstream take every copy of a name as a single '
+            + 'molecule.'
+          : 'The sequence this engine returns is a placeholder — run the sequence stage '
+            + 'over the backbone before calling it a protein.';
+      }
+    }
+
+    // There are no contigs in ESM3, which is prompted with tracks, or in
+    // Proteina, which takes a length: an empty box labelled `contigs` would be
+    // a control that does nothing. Both RFdiffusions have one, and they
+    // separate a block's fragments with different characters -- which is what
+    // the hint below says, because getting it wrong is silent.
+    const hasContigs = app.design.engine === 'rfdiffusion' || allAtom
+      || (three && current && ['binder', 'motif', 'nucleic', 'fixed'].includes(current.contigs));
     contigRow.hidden = !hasContigs;
     contigButtons.hidden = !hasContigs;
     contigHint.hidden = !hasContigs;
@@ -388,8 +627,24 @@ function runSection(app) {
           + `${app.hotspotCount} picked residues`
           + `${current && current.subject ? '' : `, crop ${app.design.cropRadius} Å`}.`
         : needs === 'optional'
-          ? 'Pick a structure, or prompt with a sequence below.'
-          : 'Pick a design site to enable the run.';
+          ? (three ? 'On its own: pick residues of a structure to design against them instead.'
+            : 'Pick a structure, or prompt with a sequence below.')
+          : three && current && current.site !== 'required'
+            ? (view ? `From ${view.label}, with nothing picked.` : 'Open the structure to work from.')
+            : 'Pick a design site to enable the run.';
+    if (three && app.volume && current && ['binder', 'nucleic', 'macrocycle'].includes(current.id)
+        && !app.design.rfd3.oriToken) {
+      status.textContent += ' The design goes where the shape is drawn.';
+    }
+    if (three && current && current.per_subunit) {
+      const order = String(app.design.rfd3.symmetry || '');
+      const found = /^([CD])(\d+)$/i.exec(order);
+      const copies = found ? Number(found[2]) * (found[1].toUpperCase() === 'D' ? 2 : 1) : 0;
+      status.textContent += copies
+        ? ` Length is one subunit: ${copies} × ${app.design.lengthMax} = `
+          + `${copies * app.design.lengthMax} residues.`
+        : ' Length is one subunit.';
+    }
 
     // What will actually be sent, which for an empty box is the generated one.
     // Showing it is the difference between a contig you can reason about and a
@@ -402,6 +657,8 @@ function runSection(app) {
       }
       contigHint.textContent = shown
         ? `${app.design.contigs.trim() ? 'Typed' : 'Generated'}: ${shown}`
+          + (allAtom ? '  (commas, not slashes: this fork splits on commas)' : '')
+          + (three ? '  (commas; a chain break is /0 on its own)' : '')
         : 'Pick some residues and the contig appears here.';
     }
 
@@ -416,7 +673,17 @@ function runSection(app) {
     runButton.disabled = Boolean(why);
     runButton.title = why || 'Queue the job';
 
-    for (const control of controls) control.sync();
+    for (const control of controls) {
+      control.sync();
+      // A setting that names its protocols is only in plain sight on those. With
+      // eleven of them, a noise level on a symmetric ring is a question nobody
+      // asked -- and an answer to it is refused.
+      const only = control.option.modes;
+      const hidden = !!(three && current && ((only && !only.includes(current.id))
+        || (control.option.group && !(current.groups || []).includes(control.option.group))));
+      control.node.hidden = hidden;
+      if (control.label) control.label.hidden = hidden;
+    }
     sync();
   };
 
@@ -425,6 +692,11 @@ function runSection(app) {
   // The common settings are drawn from the same table as everything under
   // Advanced, so there is one definition of what `steps` means and one place its
   // range is written down.
+  // A different machine can mean a different answer to "can this engine run
+  // here", so the engine help is the machine's business as well as the
+  // design's.
+  app.on('machine', () => update());
+
   app.on('catalogue', (catalogue) => {
     // Offered only when the server reports more than one. A menu with a single
     // item is a claim that there is a choice to make.
@@ -449,7 +721,8 @@ function runSection(app) {
     for (const option of (catalogue.options || []).filter((o) => o.common)) {
       const control = optionControl(app, option);
       controls.push(control);
-      commonRow.append(el('span.muted', { title: option.help }, option.label), control.node);
+      control.label = el('span.muted', { title: option.help }, option.label);
+      commonRow.append(control.label, control.node);
     }
     update();
   });
@@ -463,6 +736,7 @@ function runSection(app) {
   // connection look like it did not work.
   const offerRunners = (runners) => {
     if (!Array.isArray(runners) || !runners.length) return;
+    app.runners = runners;
     clear(modelSelect);
     for (const runner of runners) {
       modelSelect.appendChild(el('option', { value: runner, selected: runner === app.design.model }, runner));
@@ -484,6 +758,9 @@ function runSection(app) {
         + 'the Design tab existed, restart it: python3 -m proteincad';
       return;
     }
+    // What each can do. Before the list is offered, so the first redraw it causes
+    // already knows; an older server sends none and the panel falls back to names.
+    app.runnerAbilities = health.runner_abilities || null;
     offerRunners(health.runners);
   }).catch(() => {
     error.textContent = api.hosted()
@@ -585,6 +862,10 @@ function advancedSection(app) {
     onkeydown: (event) => event.stopPropagation(),
   });
 
+  const extraRow = el('div.row.tight', null, el('span.muted', {
+    title: 'Passed to run_inference.py exactly as typed, one per line. This is the '
+      + 'escape hatch for anything above that this build has not heard of.',
+  }, 'overrides'));
   const allButton = el('button.btn.small', {
     title: 'Show settings the current protocol does not normally use',
     onclick: () => { showAll = !showAll; redraw(); },
@@ -606,10 +887,7 @@ function advancedSection(app) {
       }, 'Reset')
     ),
     body,
-    el('div.row.tight', null, el('span.muted', {
-      title: 'Passed to run_inference.py exactly as typed, one per line. This is the '
-        + 'escape hatch for anything above that this build has not heard of.',
-    }, 'overrides')),
+    extraRow,
     extra,
     status
   );
@@ -625,6 +903,10 @@ function advancedSection(app) {
     }
     status.textContent = '';
     allButton.classList.toggle('on', showAll);
+    // RFdiffusion3's job is a document checked field by field, so there is
+    // nothing for a free-form override to be.
+    extraRow.hidden = app.design.engine === 'rfdiffusion3';
+    extra.hidden = extraRow.hidden;
 
     const mode = (catalogue.modes || []).find((m) => m.id === app.design.mode);
     const groups = new Set((mode && mode.groups) || []);
@@ -848,6 +1130,9 @@ function gpuSection(app) {
 const MACHINE_POLL = {
   launching: 3000, booting: 3000, downloading: 2000, ready: 20000, gone: 30000,
 };
+// And no slower than this while a job is running or waiting: how far a model
+// download has got is read off the machine, and so is whether it is still there.
+const MACHINE_POLL_WORKING = 5000;
 
 const BYTES = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`);
 
@@ -906,6 +1191,69 @@ function machineSection(app) {
     onclick: () => start(),
   }, 'Start GPU machine');
 
+  // Which card to start. Only ever shown when there is no machine: the
+  // machine is shared, so this is a choice about the one being created, never
+  // a control that could change somebody else's running job underneath them.
+  //
+  // The options come from the server rather than from a list here, because
+  // the IAM policy is built from the same catalogue -- a menu written in
+  // JavaScript would be a choice AWS then refuses at RunInstances.
+  const gpuPicker = el('select.gpu-pick', {
+    title: 'Which GPU to start. Every design that runs on this machine runs '
+      + 'on this card.',
+  });
+  // Its own labelled row rather than a third control crowded in beside Start
+  // and the status word. The column is narrow enough that the three of them
+  // wrap, and a wrapped row reads as a mistake; this is the same shape the
+  // engine picker above already uses.
+  const gpuRow = el('div.row.tight', { hidden: true },
+    el('span.muted', { title: 'Which GPU this machine will be' }, 'card'),
+    gpuPicker);
+  let gpuChoice = '';
+  gpuPicker.addEventListener('change', () => {
+    gpuChoice = gpuPicker.value;
+    // On the press, not on the next poll. A tooltip still describing the card
+    // you just moved away from is worse than none.
+    describeChoice(app.machine);
+  });
+
+  /** What the card currently selected is, and what it cannot do. */
+  const describeChoice = (machine) => {
+    const chosen = ((machine && machine.gpus) || []).find((gpu) => gpu.id === gpuPicker.value);
+    if (!chosen) return;
+    const blocked = Object.keys(chosen.cannot_run || {});
+    gpuPicker.title = (chosen.help || '')
+      + (blocked.length ? ` Cannot run: ${blocked.join(', ')}.` : '');
+  };
+
+  const drawGpuChoice = (machine) => {
+    const list = (machine && machine.gpus) || [];
+    // Nothing to choose between is not a choice: one offered type should look
+    // like the panel did before this existed.
+    const choosing = list.length > 1
+      && (machine.state === 'gone' || machine.state === 'failed');
+    gpuRow.hidden = !choosing;
+    if (!choosing) return;
+
+    const wanted = gpuChoice || machine.default_gpu || list[0].id;
+    const already = [...gpuPicker.options].map((o) => o.value).join(',');
+    if (already !== list.map((g) => g.id).join(',')) {
+      clear(gpuPicker);
+      for (const gpu of list) {
+        // The card without its vendor: "T4" rather than "NVIDIA T4". The
+        // panel is a narrow column and the three facts that have to fit are
+        // the instance type, the card and the price; the full description is
+        // the title below.
+        const card = gpu.gpu.replace(/^NVIDIA\s+/, '');
+        gpuPicker.appendChild(el('option', { value: gpu.id },
+          `${gpu.label} · ${card} · $${gpu.usd_per_hour.toFixed(2)}/h`));
+      }
+    }
+    gpuPicker.value = list.some((g) => g.id === wanted) ? wanted : list[0].id;
+    gpuChoice = gpuPicker.value;
+    describeChoice(machine);
+  };
+
   // Two presses, not a dialog. The machine is shared, so this is worth being
   // sure about -- but a confirm() blocks the page and reads as a browser
   // warning rather than as a decision about a GPU.
@@ -916,10 +1264,56 @@ function machineSection(app) {
     onclick: () => retire(),
   }, 'Retire');
 
+  /* ------------------------------------------- the machine with no card
+   *
+   * Stage three (PLACER) chooses cuda, mps or cpu for itself and its weights
+   * are in the image, so it is the one thing here that runs without a GPU.
+   * This is the second machine, and it is deliberately a plain row rather
+   * than a second copy of everything above it: there are no weights to show,
+   * no engines to grey out and nothing to choose but the size.
+   *
+   * It is drawn only when the deployment has a CPU fleet -- the server sends
+   * no `cpu` key at all when it has not -- so a stack that has never been
+   * told to make one looks exactly as this panel did before.
+   */
+  const cpuState = el('span.gpu-state', null, '—');
+  const cpuDetail = el('div.hint');
+  const cpuError = el('div.sel-error');
+  const cpuStart = el('button.btn.small', {
+    title: 'Create a machine with no GPU. It runs site scores and nothing '
+      + 'else, and it turns itself off when nothing has needed it.',
+    onclick: () => startCpu(),
+  }, 'Start CPU machine');
+  const cpuRetireButton = el('button.btn.small', {
+    title: 'Ask the CPU machine to finish what it is doing and shut itself '
+      + 'down. Anything running or queued on it finishes first.',
+    onclick: () => retireCpu(),
+  }, 'Retire');
+  const cpuPicker = el('select.gpu-pick', {
+    title: 'How many cores. More is faster through an ensemble and costs '
+      + 'proportionally more per hour.',
+  });
+  const cpuPickRow = el('div.row.tight', { hidden: true },
+    el('span.muted', { title: 'How big a CPU machine to start' }, 'size'),
+    cpuPicker);
+  let cpuChoice = '';
+  cpuPicker.addEventListener('change', () => { cpuChoice = cpuPicker.value; });
+  const cpuBlock = el('div.cpu-machine', { hidden: true },
+    el('div.models-head', null, 'Machine with no GPU · stage three only'),
+    el('div.row.tight', null, cpuStart, cpuRetireButton, cpuState),
+    cpuPickRow, cpuDetail, cpuError);
+
   const node = section('GPU machine',
     el('div.row.tight', null, startButton, retireButton, state),
-    detail, progress, warn, error, modelsHead, models, footer);
+    gpuRow,
+    detail, progress, warn, error, modelsHead, models, footer, cpuBlock);
   node.hidden = true;
+
+  /** The card a type is, from the catalogue the server sent with the machine. */
+  const gpuLabel = (machine, id) => {
+    const found = (machine.gpus || []).find((gpu) => gpu.id === id);
+    return found ? `${found.gpu} (${found.id})` : id;
+  };
 
   // "4m12s", or "38s". Tabular so it does not jitter as it counts.
   const elapsed = (since) => {
@@ -931,7 +1325,9 @@ function machineSection(app) {
   const describe = (machine) => {
     switch (machine.state) {
       case 'launching':
-        return 'Asking AWS for a machine.';
+        return machine.gpu
+          ? `Asking AWS for a ${machine.gpu}.`
+          : 'Asking AWS for a machine.';
       case 'booting':
         // The boot script reports which of its four steps it is on. Until the
         // first one lands there is nothing to say but the truth: it is early.
@@ -941,18 +1337,36 @@ function machineSection(app) {
           return `${step}${machine.stage}.`;
         }
         return 'It exists and is starting up. About five minutes in total.';
-      case 'ready':
+      case 'ready': {
+        // Which card, named rather than left in a tooltip: every design that
+        // runs here runs on it, and it is the thing somebody has to retire the
+        // machine to change.
+        const card = machine.gpu_name || (machine.gpu ? gpuLabel(machine, machine.gpu) : '');
+        const on = card ? ` on ${card}` : '';
         if (machine.retiring) {
-          return 'Retiring. It finishes anything running or queued first, then shuts '
-            + 'itself down; the next design starts a fresh one.';
+          return `Retiring${on}. It finishes anything running or queued first, then `
+            + 'shuts itself down; the next design starts a fresh one.';
         }
-        return 'Running. Download what you need, or just press Run and it will '
+        // "Just press Run" to somebody waiting on a job reads as the machine
+        // not knowing about it.
+        if (app.jobs.some((job) => job.status === 'running')) {
+          return `Running${on}. A job is running: "Happening now", at the top of this `
+            + 'tab, says what it is on.';
+        }
+        return `Running${on}. Download what you need, or just press Run and it will `
           + 'fetch what the job needs.';
+      }
       case 'failed':
         return 'The last attempt did not work.';
-      default:
+      default: {
+        const list = (machine.gpus || []);
+        const choose = list.length > 1
+          ? ' Pick the card first — every design on it runs on that one, and changing '
+            + 'it means retiring the machine.'
+          : '';
         return 'There is no machine right now, which is why this costs nothing when '
-          + 'nobody is using it. Starting one takes four or five minutes.';
+          + `nobody is using it. Starting one takes four or five minutes.${choose}`;
+      }
     }
   };
 
@@ -962,6 +1376,7 @@ function machineSection(app) {
   const showAtOnce = (text, { starting = false } = {}) => {
     if (starting) {
       startButton.disabled = true;
+      gpuPicker.disabled = true;
       startButton.textContent = 'Starting…';
       state.textContent = 'starting';
       state.dataset.state = 'pending';
@@ -1015,7 +1430,7 @@ function machineSection(app) {
     clearTimeout(timer);          // no in-flight poll to repaint over this
     showAtOnce('', { starting: true });
     try {
-      const machine = await app.startMachine();
+      const machine = await app.startMachine(gpuChoice);
       busy--;
       draw(machine);
     } catch (e) {
@@ -1028,8 +1443,68 @@ function machineSection(app) {
       draw(app.machine);
     } finally {
       startButton.disabled = false;
+      gpuPicker.disabled = false;
       startButton.textContent = 'Start GPU machine';
       bar.classList.remove('waiting');
+      schedule(1200);
+    }
+  };
+
+  /** Start the machine with no card in it. */
+  const startCpu = async () => {
+    cpuError.textContent = '';
+    busy++;
+    clearTimeout(timer);
+    cpuStart.disabled = true;
+    cpuPicker.disabled = true;
+    cpuStart.textContent = 'Starting…';
+    cpuState.textContent = 'starting';
+    cpuState.dataset.state = 'pending';
+    cpuDetail.textContent = 'Asking AWS for a machine with no GPU…';
+    try {
+      const machine = await app.startMachine(cpuChoice || cpuDefault());
+      busy--;
+      draw(machine);
+    } catch (e) {
+      busy--;
+      cpuError.textContent = e.message;
+      draw(app.machine);
+    } finally {
+      cpuStart.disabled = false;
+      cpuPicker.disabled = false;
+      cpuStart.textContent = 'Start CPU machine';
+      schedule(1200);
+    }
+  };
+
+  /** Ask it to stand down. Two presses, like the card's. */
+  let cpuArmed = false;
+  const cpuDisarm = () => {
+    cpuArmed = false;
+    cpuRetireButton.textContent = 'Retire';
+    cpuRetireButton.classList.remove('on');
+  };
+  const retireCpu = async () => {
+    cpuError.textContent = '';
+    if (!cpuArmed) {
+      cpuArmed = true;
+      cpuRetireButton.textContent = 'Really retire?';
+      cpuRetireButton.classList.add('on');
+      setTimeout(() => { if (cpuArmed) { cpuDisarm(); draw(app.machine); } }, 5000);
+      return;
+    }
+    cpuDisarm();
+    busy++;
+    cpuRetireButton.disabled = true;
+    try {
+      const machine = await app.retireMachine('cpu');
+      busy--;
+      draw(machine);
+    } catch (e) {
+      busy--;
+      cpuError.textContent = e.message;
+    } finally {
+      cpuRetireButton.disabled = false;
       schedule(1200);
     }
   };
@@ -1204,6 +1679,88 @@ function machineSection(app) {
     modelsHead.hidden = !list.length;
   };
 
+  /** The default CPU size, for a press that made no choice. */
+  const cpuDefault = () => {
+    const cpu = (app.machine || {}).cpu || {};
+    const list = cpu.types || [];
+    return cpu.default_type || (list[0] || {}).id || '';
+  };
+
+  /** The CPU machine's row: its state, its controls and what it is for. */
+  const drawCpu = (cpu) => {
+    cpuBlock.hidden = !cpu || cpu.configured === false;
+    if (cpuBlock.hidden) return;
+
+    cpuState.textContent = cpu.state;
+    cpuState.dataset.state =
+      { ready: 'running', gone: 'stopped', failed: 'unknown' }[cpu.state] || 'pending';
+
+    const absent = cpu.state === 'gone' || cpu.state === 'failed';
+    cpuStart.hidden = !absent;
+    cpuStart.disabled = busy > 0 || !!trouble;
+    cpuRetireButton.hidden = !(!cpu.retiring
+      && (cpu.state === 'ready' || cpu.state === 'booting'));
+    cpuRetireButton.disabled = !!trouble || busy > 0;
+    if (cpuRetireButton.hidden && cpuArmed) cpuDisarm();
+
+    // The size, only while there is nothing running: it is a choice about the
+    // machine being made, never a control over one somebody else is using.
+    const list = cpu.types || [];
+    const choosing = absent && list.length > 1;
+    cpuPickRow.hidden = !choosing;
+    if (choosing) {
+      const already = [...cpuPicker.options].map((o) => o.value).join(',');
+      if (already !== list.map((c) => c.id).join(',')) {
+        clear(cpuPicker);
+        for (const one of list) {
+          cpuPicker.appendChild(el('option', { value: one.id, title: one.help },
+            `${one.label} · ${one.vcpus} vCPU · $${one.usd_per_hour.toFixed(2)}/h`));
+        }
+      }
+      const wanted = cpuChoice || cpu.default_type || list[0].id;
+      cpuPicker.value = list.some((c) => c.id === wanted) ? wanted : list[0].id;
+      cpuChoice = cpuPicker.value;
+      const picked = list.find((c) => c.id === cpuPicker.value);
+      cpuPicker.title = (picked && picked.help) || '';
+    }
+    cpuPicker.disabled = busy > 0 || !!trouble;
+
+    const named = list.find((c) => c.id === cpu.type);
+    switch (cpu.state) {
+      case 'launching':
+        cpuDetail.textContent = `Asking AWS for a ${cpu.type || 'machine'}.`;
+        break;
+      case 'booting':
+        cpuDetail.textContent = cpu.stage
+          ? `${cpu.step && cpu.steps ? `Step ${cpu.step} of ${cpu.steps}: ` : ''}${cpu.stage}.`
+          : 'It exists and is starting up.';
+        break;
+      case 'ready':
+        cpuDetail.textContent = cpu.retiring
+          ? `Retiring${cpu.type ? ` (${cpu.type})` : ''}. It finishes anything running `
+            + 'or queued first.'
+          : `Running on ${cpu.type || 'a machine with no GPU'}`
+            + `${named ? ` · ${named.vcpus} vCPU · $${named.usd_per_hour.toFixed(2)}/h` : ''}`
+            + '. Site scores go to it; the GPU machine can also take them, and does '
+            + 'it faster.';
+        break;
+      case 'failed':
+        cpuDetail.textContent = 'The last attempt did not work.';
+        break;
+      default:
+        // What this machine is honestly for. A card is both quicker and
+        // cheaper for an ensemble, and saying otherwise here would be the
+        // panel selling somebody a worse machine.
+        cpuDetail.textContent = 'No machine with a GPU is needed to score a site — '
+          + 'stage three runs on cores. A card is still quicker and cheaper for it, '
+          + 'so start one of these when no card can be had, or to leave the card '
+          + 'free for designing.';
+    }
+    // A launch that failed leaves its reason in the record for a few minutes;
+    // anything a press reported stays until the next press clears it.
+    if (cpu.error && !trouble) cpuError.textContent = cpu.error;
+  };
+
   const draw = (machine, fromPoll = false) => {
     // A poll answered while a press is still in flight is describing the world
     // before the press. Letting it paint puts "There is no machine right now"
@@ -1218,6 +1775,8 @@ function machineSection(app) {
       || 'pending';
     startButton.hidden = machine.state !== 'gone' && machine.state !== 'failed';
     startButton.disabled = busy > 0 || !!trouble;
+    drawGpuChoice(machine);
+    gpuPicker.disabled = busy > 0 || !!trouble;
     drawControls(machine);
     detail.textContent = describe(machine);
     detail.title = [machine.instance, machine.zone].filter(Boolean).join(' · ');
@@ -1268,6 +1827,20 @@ function machineSection(app) {
       note = 'Asked to retire ' + Math.round(machine.retire_waiting / 60) + ' min ago and '
         + 'still running. A machine started before this feature was deployed cannot act '
         + 'on it — terminate the instance in the AWS console to clear it.';
+    } else if (machine.stale_image) {
+      // Said before the build below, and separately from it, because they are
+      // different commands and only one of them is `cdk deploy`. This is the
+      // one that decides what the model can actually do: the engine menu is
+      // drawn from the server's catalogue and the models come from a container
+      // image nothing but `build.sh image` replaces. RFdiffusionAA was in the
+      // menu, its weights were published and this row said ready, against an
+      // image built before the engine existed -- and the job was accepted,
+      // given a card, given its 1.3 GB and refused inside the container.
+      note = 'This machine\u2019s model image is older than the server '
+        + `(${machine.image_build || 'it will not say, which means older still'}). `
+        + 'The engine list here comes from the server; the models come from the image, '
+        + 'and only `deploy/aws/worker/build.sh image` replaces it. An engine marked '
+        + 'unavailable below is unavailable for that reason.';
     } else if (machine.stale_build) {
       note = 'This machine is running an older build than the server '
         + `(${machine.build} against this deployment). It started before the last deploy `
@@ -1278,6 +1851,7 @@ function machineSection(app) {
     if (machine.error && !trouble) error.textContent = machine.error;
 
     drawModels(machine);
+    drawCpu(machine.cpu);
 
     footer.textContent = `Everyone shares this machine. Retire asks it to stand down `
       + `once anything running or queued has finished — it cannot cut a design short. `
@@ -1313,9 +1887,16 @@ function machineSection(app) {
       const machine = app.machine || {};
       const arriving = (machine.models || []).some(
         (model) => model.state === 'downloading' || model.state === 'wanted');
-      schedule(arriving || queued.size || pending.size
+      // Whichever machine is doing something changes the cadence: a CPU
+      // machine coming up is as much worth watching as a card coming up, and
+      // judging the delay by the card alone left the other row updating
+      // every twenty seconds through its own boot.
+      const soonest = Math.min(MACHINE_POLL[machine.state] || 15000,
+                               MACHINE_POLL[(machine.cpu || {}).state] || 15000);
+      const delay = arriving || queued.size || pending.size
         ? MACHINE_POLL.downloading
-        : (MACHINE_POLL[machine.state] || 15000));
+        : soonest;
+      schedule(app.jobs.some(isBusy) ? Math.min(delay, MACHINE_POLL_WORKING) : delay);
       return;
     }
 
@@ -1329,9 +1910,13 @@ function machineSection(app) {
   };
 
   // A job is the other thing that starts a machine, so follow one rather than
-  // waiting out the poll.
+  // waiting out the poll. The first sight of one too, whatever the state: the
+  // machine may be part-way through something on its account.
+  let working = false;
   app.on('design', () => {
-    if (app.machine && app.machine.state !== 'ready') schedule(1500);
+    const was = working;
+    working = app.jobs.some(isBusy);
+    if ((working && !was) || (app.machine && app.machine.state !== 'ready')) schedule(1500);
   });
 
   poll();
@@ -1440,12 +2025,77 @@ function computeSection(app) {
 function foldSection(app) {
   const { number, sync } = boundNumbers(app);
   const status = el('div.hint');
+  const scoreWhere = el('span.muted');
+  const scoreBox = el('input', {
+    type: 'checkbox',
+    onchange: (event) => app.updateDesign({ scoreSite: event.target.checked }),
+  });
+
+  const folder = el('select.rep-select', {
+    title: 'ESMFold folds one chain. Boltz-1 folds an assembly, so it is the one for a ring '
+      + 'or a binder of several chains. Left to itself, Boltz-1 is used where the machine has '
+      + 'it. The two models\' numbers are not comparable.',
+    onchange: (event) => app.updateDesign({ folder: event.target.value }),
+  }, el('option', { value: 'auto' }, 'whichever is there'),
+     el('option', { value: 'boltz1' }, 'Boltz-1'),
+     el('option', { value: 'esmfold' }, 'ESMFold'));
+  const againstBox = el('input', {
+    type: 'checkbox',
+    onchange: (event) => app.updateDesign({
+      foldWith: event.target.checked ? 'complex' : 'binder' }),
+  });
+
+  // What chooses the amino acids. ProteinMPNN is given the backbone and nothing
+  // else; LigandMPNN also sees what is bound to it.
+  const sequencer = el('select.rep-select', {
+    title: 'ProteinMPNN is given the backbone and nothing else, so a pocket built around a '
+      + 'haem, an ion or a strand of DNA is sequenced as though it were empty. LigandMPNN also '
+      + 'sees the ligands, ions and nucleic acid in the structure and chooses the residues '
+      + 'around them with them in view. Left to itself, LigandMPNN is used where there is '
+      + 'something for it to see and the machine has it.',
+    onchange: (event) => app.updateDesign({ sequencer: event.target.value }),
+  }, el('option', { value: 'auto' }, 'whichever fits'),
+     el('option', { value: 'proteinmpnn' }, 'ProteinMPNN'),
+     el('option', { value: 'ligandmpnn' }, 'LigandMPNN'));
+  // The checkpoints are the coordinate noise they were trained with. 0.1 is the
+  // default and is sent as nothing at all.
+  const noise = el('select.rep-select', {
+    title: 'The coordinate noise, in angstroms, the LigandMPNN checkpoint was trained with. '
+      + 'A low one follows the exact backbone it is given; a high one tolerates a backbone '
+      + 'that is not exact, which is what a diffusion model draws.',
+    onchange: (event) => app.updateDesign({
+      noise: event.target.value === '' ? '' : Number(event.target.value) }),
+  }, el('option', { value: '' }, '0.1 Å'),
+     ...LIGANDMPNN_NOISE.filter((n) => n !== 0.1)
+       .map((n) => el('option', { value: String(n) }, `${n} Å`)));
+  const sideBox = el('input', {
+    type: 'checkbox',
+    onchange: (event) => app.updateDesign({ sideChains: event.target.checked }),
+  });
+  const ligandRow = el('div.row.tight', null,
+    el('span.muted', { title: noise.title }, 'noise'), noise, sideBox,
+    el('span.muted', {
+      title: 'Let it see the side chains of every residue that is held, and not only their '
+        + 'backbone. Use it when the held residues are an active site. Residues from an '
+        + 'RFdiffusion3 design that were carried over from its input are held already.',
+    }, 'side chains of held residues'));
 
   const node = section('Sequence and fold',
     el('div.hint', null,
       'A backbone has no sequence — every residue comes back as glycine. ProteinMPNN '
-      + 'chooses the amino acids against the target, then the sequence is folded on its '
-      + 'own to see whether it returns to the shape it was designed for.'),
+      + 'chooses the amino acids against the target — or LigandMPNN, which also sees the '
+      + 'ligands, ions and nucleic acid — then the sequence is folded on its own to see '
+      + 'whether it returns to the shape it was designed for.'),
+    el('div.row.tight', null, el('span.muted', {
+      title: sequencer.title,
+    }, 'sequence with'), sequencer),
+    ligandRow,
+    el('div.row.tight', null, el('span.muted', null, 'check with'), folder, againstBox,
+      el('span.muted', {
+        title: 'Predict each design together with the target it was designed for, which says '
+          + 'where it lands and how confident the interface is. Uses Boltz-1. The target is '
+          + 'predicted too, and if it does not come back the answer is no evidence either way.',
+      }, 'against the target')),
     el('div.row.tight', null,
       el('span.muted', {
         title: 'How many sequences to design for the backbone. Seconds each, so several '
@@ -1463,13 +2113,36 @@ function foldSection(app) {
       }, 'temp'),
       number('samplingTemp', { min: 0, max: 1, step: 0.05 })
     ),
+    el('div.row.tight', null, scoreBox, el('span.muted', {
+      title: 'Runs PLACER on each design as it is made, so the site number arrives on '
+        + 'the same row as the fold number instead of in a second job you have to join '
+        + 'back up. The site is the one picked in "Score a site" below; with nothing '
+        + 'picked it is the residues this design was aimed at.',
+    }, 'score the site of each design'), scoreWhere),
     status
   );
 
   const update = () => {
     sync();
+    sequencer.value = app.design.sequencer || 'auto';
+    // LigandMPNN's own, so drawn only when it is the one named.
+    ligandRow.hidden = app.design.sequencer !== 'ligandmpnn';
+    noise.value = app.design.noise === '' || app.design.noise === 0.1
+      ? '' : String(app.design.noise);
+    sideBox.checked = Boolean(app.design.sideChains);
+    againstBox.checked = app.design.foldWith === 'complex';
+    folder.value = againstBox.checked ? 'boltz1' : (app.design.folder || 'auto');
+    folder.disabled = againstBox.checked;
+    scoreBox.checked = Boolean(app.design.scoreSite);
+    scoreBox.disabled = Boolean(siteBlocked(app));
+    scoreWhere.textContent = scoreBox.disabled ? (siteBlocked(app) || '')
+      : (app.design.scoreSite ? scoreTarget(app) : '');
+    // `=== 'binder'` rather than `!== 'fold'`: there are three kinds of job
+    // now, and a PLACER ensemble is not a backbone to be sequenced. The
+    // server refuses that, so counting one here would promise a button that
+    // cannot work.
     const ready = app.jobs.filter(
-      (job) => job.status === 'done' && job.kind !== 'fold' && (job.designs || []).length);
+      (job) => job.status === 'done' && job.kind === 'binder' && (job.designs || []).length);
     status.textContent = ready.length
       ? `Press "sequence" on a finished design below. ${ready.length} job${ready.length === 1 ? '' : 's'} ready.`
       : 'Run a design first — every finished backbone then gets a "sequence" button.';
@@ -1480,13 +2153,418 @@ function foldSection(app) {
   return node;
 }
 
+/**
+ * Why the site of each design cannot be scored here, or '' when it can.
+ *
+ * Only the reasons that hold before anything is picked. A site that is picked
+ * but unreadable is the server's refusal to make, by name, in the reply -- it
+ * has the structure and this does not.
+ */
+function siteBlocked(app) {
+  if (app.placerAuth) return 'sign in to score a site';
+  if (!app.placerCatalogue) return 'this server does not offer site scoring';
+  return '';
+}
+
+/** What a fold job would score, said before it is run rather than after. */
+function scoreTarget(app) {
+  if (app.design.placerMode === 'ligand') {
+    return app.design.placerLigand
+      ? `· the pose of ${app.design.placerLigand}`
+      : '· pick a ligand in "Score a site", or the one ligand in the structure is used';
+  }
+  return app.design.placerResidue
+    ? `· the side chains around ${app.design.placerResidue}`
+    : '· the side chains at the picked residues this design was aimed at';
+}
+
+/**
+ * Where a sequence job came from, in the three shapes a fold job has one.
+ *
+ * It read `sequence of #undefined` for a fold of a workspace file -- which is
+ * how the agent sequences everything it assembles itself, so the common case
+ * rather than the odd one. A scored job says so here too: in a list, the
+ * difference between one stage and two is worth a word.
+ */
+function foldSource(job) {
+  const from = job.source || {};
+  const scored = job.scoring ? ' + site' : '';
+  if (from.job !== undefined && from.job !== null) return `sequence of #${from.job}${scored}`;
+  if (Array.isArray(from.states) && from.states.length) {
+    return `sequence of ${from.states.length} states${scored}`;
+  }
+  return `sequence of ${from.file || 'a structure'}${scored}`;
+}
+
+/* ------------------------------------------------------------------ docking */
+
+/**
+ * RPXDock: proteins that are already there, into an architecture.
+ *
+ * Each component is a structure on screen, where it is -- so a ring built with
+ * `Ring of N`, a chain that was moved, or a design loaded from Jobs can all go
+ * in. Where it stands does not matter except to what stays put: the axle, the
+ * hole and the first of a pair come back where they were.
+ */
+function dockSection(app) {
+  const status = el('div.hint');
+  const help = el('div.hint');
+  const found = el('div.hint');
+  const rows = el('div');
+  const settings = el('div');
+  const more = el('details', null, el('summary', null, 'settings'), settings);
+  const protocol = el('select.rep-select.wide', {
+    title: 'What to build',
+    onchange: (event) => {
+      const mode = (app.dockCatalogue ? app.dockCatalogue.modes : [])
+        .find((entry) => entry.id === event.target.value);
+      if (mode) app.updateDesign({ dockArchitecture: mode.example });
+    },
+  });
+  const architecture = el('input.num.token', {
+    type: 'text', title: 'The architecture, as RPXDock writes it', style: 'width: 8em',
+    onchange: (event) => app.updateDesign({ dockArchitecture: event.target.value.trim() }),
+    onkeydown: (event) => event.stopPropagation(),
+  });
+
+  const guard = async (work) => {
+    const why = dockReady(app);
+    if (why) { app.emit('error', why); return; }
+    found.textContent = '';
+    try { await work(); } catch (e) { app.emit('error', e.message); }
+  };
+  const check = el('button.btn.small', {
+    title: 'Ask what each component would be taken for. Nothing is run.',
+    onclick: () => guard(async () => { found.textContent = understood(await app.checkDock()); }),
+  }, 'Check');
+  const go = el('button.btn.small.go', {
+    onclick: () => guard(async () => {
+      const blockers = app.runBlockers('dock').filter((b) => b.kind === 'unreachable');
+      if (blockers.length) throw new Error(blockers[0].message);
+      const job = await app.dockComplex();
+      found.textContent = understood(job);
+    }),
+  }, 'Dock');
+
+  /** One row for a component. Rebuilt whole: there are never more than three. */
+  const drawRows = () => {
+    clear(rows);
+    const arch = dockArchitecture(app.design.dockArchitecture);
+    app.dockRows().forEach((row, index) => {
+      const pick = el('select.rep-select', {
+        title: 'Which structure on screen',
+        onchange: (event) => app.updateDockPart(index, {
+          slot: event.target.value === '' ? null : Number(event.target.value), site: '', chains: '',
+        }),
+      }, el('option', { value: '' }, app.views.length ? '—' : 'load a structure'),
+        ...app.views.map((view) => el('option', {
+          value: String(view.slot), selected: view === row.view,
+        }, view.label)));
+      const chains = el('input.num.token', {
+        type: 'text', placeholder: 'all', value: row.chains,
+        title: 'Which chains, as ABC. All the protein when empty.',
+        onchange: (event) => app.updateDockPart(index, { chains: event.target.value.trim() }),
+        onkeydown: (event) => event.stopPropagation(),
+      });
+      const site = el('input.num.token', {
+        type: 'text', placeholder: 'any residue', value: row.site, style: 'width: 9em',
+        title: 'Residues that may be in the interface: A10-40,A55. Named on any copy of a ring.',
+        onchange: (event) => app.updateDockPart(index, { site: event.target.value.trim() }),
+        onkeydown: (event) => event.stopPropagation(),
+      });
+      const flip = el('input', {
+        type: 'checkbox', checked: row.flip !== false,
+        title: 'Try it both ways up',
+        onchange: (event) => app.updateDockPart(index, { flip: event.target.checked }),
+      });
+      const flips = arch && ['axle', 'cage', 'dihedral', 'layer'].includes(arch.mode);
+      rows.append(
+        el('div.row.tight', null,
+          el('span.muted', {
+            title: row.fold > 1
+              ? `A whole C${row.fold} oligomer: its axis is found from its copies.`
+              : 'One protein',
+          }, row.fold > 1 ? `${index + 1} · C${row.fold}` : `${index + 1}`),
+          pick, el('span.muted', null, 'chains'), chains),
+        el('div.row.tight', null,
+          el('span.muted', null, 'site'), site,
+          el('button.btn.small', {
+            title: 'Use the selected residues',
+            onclick: () => {
+              try { app.addSelectionToDock(index); } catch (e) { app.emit('error', e.message); }
+            },
+          }, 'From selection'),
+          ...(flips ? [flip, el('span.muted', null, 'flip')] : [])));
+    });
+  };
+
+  /** Every setting the server lists, drawn from what it says about it. */
+  const drawSettings = () => {
+    clear(settings);
+    const arch = dockArchitecture(app.design.dockArchitecture);
+    const only = { radius: ['cage', 'dihedral', 'layer'], axial: ['axle'], flat: ['cyclic'],
+                   flatness: ['cyclic'], maxTrim: ['cyclic'], trimEnds: ['cyclic'],
+                   maxDeltaH: ['cage', 'dihedral', 'layer'] };
+    for (const option of (app.dockCatalogue ? app.dockCatalogue.options : [])) {
+      if (only[option.key] && !(arch && only[option.key].includes(arch.mode))) continue;
+      const held = app.design.dockRun[option.key];
+      const value = held === undefined ? option.default : held;
+      const set = (next) => {
+        const run = { ...app.design.dockRun };
+        if (next === option.default || next === '') delete run[option.key];
+        else run[option.key] = next;
+        app.updateDesign({ dockRun: run });
+      };
+      let control;
+      if (option.type === 'choice') {
+        control = el('select.rep-select', { onchange: (e) => set(e.target.value) },
+          ...option.choices.map((choice) => {
+            const table = option.key === 'table' && app.dockCatalogue.tables
+              ? app.dockCatalogue.tables[choice] : null;
+            return el('option', { value: choice, selected: choice === value,
+                                  title: table ? table.help : '' },
+              table ? `${choice} · ${table.label}` : choice);
+          }));
+      } else if (option.type === 'bool') {
+        control = el('input', { type: 'checkbox', checked: Boolean(value),
+                                onchange: (e) => set(e.target.checked) });
+      } else if (option.type === 'int' || option.type === 'float') {
+        control = el('input.num', {
+          type: 'number', value, min: option.min, max: option.max,
+          step: option.type === 'int' ? 1 : 'any',
+          onchange: (e) => set(e.target.value === '' ? '' : Number(e.target.value)),
+          onkeydown: (event) => event.stopPropagation(),
+        });
+      } else {
+        control = el('input.num.token', {
+          type: 'text', value, placeholder: option.type === 'range' ? 'all' : '',
+          onchange: (e) => set(e.target.value.trim()),
+          onkeydown: (event) => event.stopPropagation(),
+        });
+      }
+      settings.append(el('div.row.tight', { title: option.help },
+        el('span.muted', null, option.label), control));
+    }
+  };
+
+  const node = section('Dock',
+    el('div.hint', null,
+      'RPXDock: proteins you have, fitted into a ring, a cage, a sheet, onto an axle, or against '
+      + 'each other. It moves rigid bodies and is blind to sequence, so what comes back is a '
+      + 'shape. Give the best one a sequence from Jobs.'),
+    el('div.row.tight', null, el('span.muted', null, 'make'), protocol),
+    el('div.row.tight', null, el('span.muted', null, 'architecture'), architecture),
+    help, rows, more,
+    el('div.row.tight', null, check, go),
+    found, status);
+
+  let drawn = '';
+  const update = () => {
+    const modes = app.dockCatalogue ? app.dockCatalogue.modes : [];
+    const arch = dockArchitecture(app.design.dockArchitecture);
+    if (protocol.options.length !== modes.length) {
+      clear(protocol);
+      for (const mode of modes) protocol.append(el('option', { value: mode.id }, mode.label));
+    }
+    if (arch) protocol.value = arch.mode;
+    if (document.activeElement !== architecture) architecture.value = app.design.dockArchitecture;
+    const mode = modes.find((entry) => arch && entry.id === arch.mode);
+    help.textContent = mode ? `${mode.help} ${mode.architectures}.`
+      : `"${app.design.dockArchitecture}" is not an architecture this build docks.`;
+    // Redrawn only when something in them changed, or typing in one would be
+    // taken out from under the cursor by a poll of the job list.
+    const now = JSON.stringify([app.design.dockArchitecture, app.design.dockParts,
+      app.design.dockRun, app.views.map((view) => [view.slot, view.label]),
+      Boolean(app.dockCatalogue)]);
+    if (now !== drawn) {
+      drawn = now;
+      drawRows();
+      drawSettings();
+    }
+    status.textContent = dockReady(app);
+  };
+  app.on('design', update);
+  app.on('structures', update);
+  app.loadDockCatalogue();
+  update();
+  return node;
+}
+
+/** What the server took each component for, in one line. */
+function understood(said) {
+  const parts = (said.components || []).map((part) => {
+    const ring = part.fold > 1
+      ? `a C${part.fold} ring${part.ring_rmsd > 0.5 ? ` (${fixed(part.ring_rmsd, 1)} Å from one)` : ''}`
+      : 'one protein';
+    return `${part.name}: ${ring}, ${part.residues} residues`
+      + `${part.site ? `, ${part.site} in the site` : ''}`
+      + `${part.placeholder ? ', no sequence' : ''}`;
+  });
+  return [`${said.architecture || ''}${said.runner ? ` on ${said.runner}` : ''} — ${parts.join('; ')}.`,
+          ...(said.notes || [])].join(' ');
+}
+
+/** What the docks say. Each sentence is the worker's, so nothing here re-reads a score. */
+function dockVerdict(designs) {
+  const best = designs.map((d) => d.metrics || {}).find((m) => m.reading);
+  if (!best) return null;
+  const small = best.whole === false
+    ? ` · ${best.written} of ${best.subunits} subunits written` : '';
+  return el('div.hint', {
+    title: 'A score is not an energy and no value of it means a design will assemble. It compares '
+      + 'docks of the same parts with the same table. The sequence at the new interface has not '
+      + 'been chosen until "sequence" chooses it.',
+  }, `${best.reading}${small}${best.dropped ? ` · ${best.dropped} set aside for clashing` : ''}`,
+  ...(best.notes || []).map((note) => el('div', null, note)));
+}
+
+/* ------------------------------------------------------ predicting a complex */
+
+/**
+ * Boltz-1 over whatever somebody has: what is on screen, chains they type, or
+ * both. A finished design has its own button, in Jobs.
+ */
+function predictSection(app) {
+  const { number, sync } = boundNumbers(app);
+  const status = el('div.hint');
+  const text = (key, placeholder, title) => el('input.num.token', {
+    type: 'text', placeholder, title,
+    onchange: (event) => app.updateDesign({ [key]: event.target.value.trim() }),
+    onkeydown: (event) => event.stopPropagation(),
+  });
+  const chains = text('predictChains', 'all', 'Which chains of the structure: AB');
+  const binder = text('predictBinder', 'none',
+    'Which chains are the binder. The interface numbers are then about that side, and the '
+    + 'prediction is placed on the rest.');
+  const pocket = text('predictPocket', 'A45,A48',
+    'Residues one chain should sit against, within 6 Å. One pocket for one chain. It is an '
+    + 'instruction: a prediction that obeys it is not evidence the pocket is right.');
+  const cyclic = text('predictCyclic', 'none', 'Chains whose ends are joined');
+  const scene = el('input', {
+    type: 'checkbox', onchange: (event) => app.updateDesign({ predictScene: event.target.checked }),
+  });
+  const potentials = el('input', {
+    type: 'checkbox',
+    onchange: (event) => app.updateDesign({ predictPotentials: event.target.checked }),
+  });
+  const typed = el('textarea.wide.mono', {
+    rows: 4, spellcheck: false,
+    placeholder: '>protein copies=2\nMKV…\n>ligand ccd\nATP',
+    onchange: (event) => app.updateDesign({ predictText: event.target.value }),
+    onkeydown: (event) => event.stopPropagation(),
+  });
+  const msaChain = el('input.num.token', {
+    type: 'text', placeholder: 'A', title: 'The chain the alignment is for',
+    onkeydown: (event) => event.stopPropagation(),
+  });
+  const msaFile = el('input', {
+    type: 'file', accept: '.a3m,.txt',
+    onchange: async (event) => {
+      const file = event.target.files && event.target.files[0];
+      const chain = (msaChain.value || '').trim().slice(0, 1);
+      if (!file) return;
+      if (!chain) { app.emit('error', 'Say which chain the alignment is for first.'); return; }
+      app.updateDesign({ predictMsa: { ...app.design.predictMsa, [chain]: await file.text() } });
+      event.target.value = '';
+      update();
+    },
+  });
+  const msaList = el('div.row.tight');
+  const go = el('button.btn.small', {
+    onclick: async () => {
+      const why = predictReady(app);
+      if (why) return app.emit('error', why);
+      const blockers = app.runBlockers('predict').filter((b) => b.kind === 'unreachable');
+      if (blockers.length) return app.emit('error', blockers[0].message);
+      try { await app.predictComplex(); } catch (e) { app.emit('error', e.message); }
+    },
+  }, 'Predict');
+
+  const node = section('Predict a complex',
+    el('div.hint', null,
+      'Boltz-1: protein, DNA, RNA and small molecules, from their sequences, with a '
+      + 'confidence for every interface. The only check here that looks at whether two '
+      + 'things go together. A finished design has its own button in Jobs.'),
+    el('div.row.tight', null, scene, el('span.muted', null, 'the structure on screen')),
+    el('div.row.tight', null, el('span.muted', null, 'chains'), chains),
+    el('div.row.tight', null, el('span.muted', null, 'binder'), binder),
+    typed,
+    el('div.row.tight', null,
+      el('span.muted', { title: 'How many structures to draw. Several that disagree are the '
+        + 'model not knowing.' }, 'samples'), number('predictSamples', { min: 1, max: 16, step: 1 }),
+      el('span.muted', null, 'recycles'), number('predictRecycles', { min: 0, max: 20, step: 1 })),
+    el('div.row.tight', null, potentials, el('span.muted', {
+      title: 'Steer away from clashes and broken chemistry. Slower; for ligands, mostly.',
+    }, 'steer away from clashes')),
+    el('div.row.tight', null, el('span.muted', null, 'pocket'), pocket),
+    el('div.row.tight', null, el('span.muted', null, 'cyclic'), cyclic),
+    el('div.row.tight', null, el('span.muted', {
+      title: 'An a3m file whose first sequence is the chain\'s own. A designed protein needs '
+        + 'none; a natural one is much weaker without.',
+    }, 'alignment'), msaChain, msaFile),
+    msaList,
+    el('div.row.tight', null, go),
+    status);
+
+  const update = () => {
+    sync();
+    scene.checked = Boolean(app.design.predictScene);
+    potentials.checked = Boolean(app.design.predictPotentials);
+    chains.disabled = !scene.checked;
+    for (const [node2, key] of [[chains, 'predictChains'], [binder, 'predictBinder'],
+                                [pocket, 'predictPocket'], [cyclic, 'predictCyclic'],
+                                [typed, 'predictText']]) {
+      if (document.activeElement !== node2) node2.value = app.design[key] || '';
+    }
+    clear(msaList);
+    for (const chain of Object.keys(app.design.predictMsa || {})) {
+      msaList.appendChild(el('button.btn.small', {
+        title: 'Remove this alignment',
+        onclick: () => {
+          const rest = { ...app.design.predictMsa };
+          delete rest[chain];
+          app.updateDesign({ predictMsa: rest });
+          update();
+        },
+      }, `alignment for ${chain} ✕`));
+    }
+    const why = predictReady(app);
+    status.textContent = why || (Object.keys(app.design.predictMsa || {}).length ? ''
+      : 'With no alignment. That is right for a designed protein and weak for a natural one.');
+  };
+  app.on('design', update);
+  app.loadPredictCatalogue();
+  update();
+  return node;
+}
+
+/**
+ * What a prediction says. The sentence is the worker's -- `boltz_verdict` in
+ * colab_worker.py -- so the panel, the agent and the job agree about what 0.7
+ * means.
+ */
+function predictVerdict(designs) {
+  const best = designs.map((d) => d.metrics || {}).find((m) => m.reading);
+  if (!best) return null;
+  const extra = [];
+  if (Number.isFinite(best.pose_rmsd)) extra.push(`binder ${fixed(best.pose_rmsd, 1)} Å from its design`);
+  if (Number.isFinite(best.target_rmsd)) extra.push(`target ${fixed(best.target_rmsd, 1)} Å`);
+  return el('div.hint', {
+    title: 'ipTM over 0.8 is confident and under 0.6 probably not; between them it is not '
+      + 'evidence either way. If the target did not come back, nothing about the interface is. '
+      + 'None of this is an affinity.',
+  }, `${best.good ? '✓' : '·'} ${best.reading}${extra.length ? ` · ${extra.join(' · ')}` : ''}`);
+}
+
 /** The designed sequences as FASTA, with the numbers that judge them. */
 function toFasta(job, designs) {
   const lines = [];
   for (const design of designs) {
     const metrics = design.metrics || {};
     if (!metrics.sequence) continue;
-    const notes = ['mpnn_score', 'plddt', 'rmsd_to_backbone', 'contacts', 'hotspot_contacts']
+    const notes = ['mpnn_score', 'mpnn_confidence', 'ligand_confidence', 'plddt',
+                   'rmsd_to_backbone', 'contacts', 'hotspot_contacts',
+                   'site', 'site_prmsd', 'site_plddt']
       .filter((key) => metrics[key] !== undefined && metrics[key] !== null)
       .map((key) => `${key}=${metrics[key]}`).join(' ');
     lines.push(`>proteincad_job${job.id}_${design.name}${notes ? ` ${notes}` : ''}`);
@@ -1520,6 +2598,293 @@ function foldVerdict(designs) {
   }, `${good ? '✓' : '·'} ${scored.length} of ${designs.length} folded · best `
      + `${fixed(best.rmsd_to_backbone, 2)} Å from the backbone`
      + (Number.isFinite(best.plddt) ? `, pLDDT ${fixed(best.plddt, 0)}` : ''));
+}
+
+/**
+ * What chose the sequences, and what it could see.
+ *
+ * A line of its own because it answers a question the fold line does not: the
+ * fold line says whether a sequence returns to its backbone, and this says whether
+ * the amino acids around a ligand were chosen with the ligand in view. The numbers
+ * are the model's own confidence in what it chose -- not a fold check, and not an
+ * affinity. The worker wrote every word of it; this only lays it out.
+ */
+function sequencerVerdict(designs) {
+  const all = designs.map((d) => d.metrics || {});
+  const ran = all.filter((m) => m.sequencer === 'ligandmpnn');
+  if (!ran.length) {
+    // ProteinMPNN ran where LigandMPNN was wanted: said, because the sequence was
+    // then chosen without seeing the thing the structure was built around.
+    const said = all.find((m) => m.sequencer_note);
+    return said ? el('div.hint.blocked', null, said.sequencer_note) : null;
+  }
+  const best = ran.reduce((a, b) => (b.mpnn_confidence > a.mpnn_confidence ? b : a));
+  const seen = best.ligand_context ? `saw ${best.ligand_context}` : 'nothing bound to see';
+  const parts = [`confidence ${fixed(best.mpnn_confidence, 2)}`];
+  if (Number.isFinite(best.ligand_confidence)) {
+    parts.push(`at the ligand ${fixed(best.ligand_confidence, 2)}`);
+  }
+  if (best.ligand_bound_residues) {
+    parts.push(`${best.ligand_bound_residues} bonded to a ligand, kept as they were`);
+  }
+  return el('div.hint', {
+    title: 'The confidence is the model\'s own in the sequence it chose, from 0 to 1, and the '
+      + 'second figure is over the residues at the ligand. It is not a fold check and not '
+      + 'an affinity, and it does not compare with ProteinMPNN\'s score. Residues bonded to a '
+      + 'ligand -- a histidine on a haem iron -- are part of the ligand to this model and '
+      + `keep what they had.${best.sequencer_note ? ` ${best.sequencer_note}.` : ''}`,
+  }, `${best.ligand_context ? '✓' : '·'} LigandMPNN ${seen} · best ${parts.join(' · ')}`
+     + (best.noise !== undefined && best.noise !== 0.1 ? ` · noise ${best.noise} Å` : ''));
+}
+
+/**
+ * What the model's own numbers say about a batch of RFdiffusion3 designs.
+ *
+ * Its thresholds and its words: `flags` is written by the worker from upstream's
+ * output reference, so there is one place that decides 0.4 alanine is too much.
+ * A line here rather than in a tooltip because a design with a chain break in it
+ * looks exactly like one without.
+ */
+function rfd3Verdict(designs) {
+  const metrics = designs.map((d) => d.metrics || {}).filter((m) => m.source === 'rfdiffusion3');
+  if (!metrics.length) return null;
+  const clean = metrics.filter((m) => !(m.flags || []).length).length;
+  const counts = new Map();
+  for (const m of metrics) for (const flag of m.flags || []) {
+    const kind = flag.replace(/[\d.]+%? ?/g, '').replace(/\(s\)|\(es\)/g, '').trim().slice(0, 44);
+    counts.set(kind, (counts.get(kind) || 0) + 1);
+  }
+  const worst = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 2)
+    .map(([kind, n]) => `${kind} ×${n}`).join(', ');
+  const motif = metrics.map((m) => m.insertion_rmsd).filter(Number.isFinite);
+  return el('div.hint', {
+    title: metrics.map((m, i) => `${i + 1}: ${(m.flags || []).join('; ') || 'nothing flagged'}`)
+      .join('\n'),
+  }, `${clean ? '✓' : '·'} ${clean} of ${metrics.length} with nothing flagged`
+     + (motif.length ? ` · motif placed to ${fixed(Math.min(...motif), 2)} Å at best` : '')
+     + (worst ? ` · ${worst}` : ''));
+}
+
+/**
+ * The site half of a fold job's verdict, when it was asked for.
+ *
+ * A second line rather than more words on the first, because it answers a
+ * different question: the fold line says the sequence returns to its backbone,
+ * and this says whether the hole in the middle of it is a site. Read off
+ * `site_reading`, which the worker wrote -- the thresholds are upstream's and
+ * there is one place in this app that applies them.
+ */
+function foldSiteVerdict(job, designs) {
+  const asked = job.scoring && job.scoring.site !== undefined;
+  const metrics = designs.map((d) => d.metrics || {});
+  const scored = metrics.filter((m) => Number.isFinite(m.site_prmsd));
+  if (!scored.length) {
+    const failed = metrics.find((m) => m.site_error);
+    if (failed) {
+      return el('div.hint.blocked', null, `Site not scored: ${failed.site_error}`);
+    }
+    return asked ? el('div.hint', null, 'Site scoring was asked for; no number came back.')
+                 : null;
+  }
+  const best = scored.reduce((a, b) => (b.site_prmsd < a.site_prmsd ? b : a));
+  return el('div.hint', {
+    title: 'PLACER rebuilt the side chains at this site for every design and these are '
+      + 'the ensembles it produced. prmsd is its own predicted deviation in angstroms: '
+      + 'under 2 is trustworthy, up to 4 is acceptable when plddt is over 0.8, and above '
+      + 'that the model is saying it does not know. The spread is the measurement, so the '
+      + 'median is the number to compare designs on.',
+  }, `${best.site_good ? '✓' : '·'} site ${best.site || ''} · best prmsd `
+     + `${fixed(best.site_prmsd, 2)} Å of ${scored.length} scored`
+     + (Number.isFinite(best.site_plddt) ? `, plddt ${fixed(best.site_plddt, 2)}` : ''));
+}
+
+/* ------------------------------------------------------- stage three: the site
+
+   The question neither of the other two stages asks. A backbone is a shape and
+   a sequence folds back to it -- and nothing so far has looked at a side chain,
+   or at a ligand at all. This section is PLACER: pick a place in a structure,
+   run it fifty times, and read how much the ensemble agrees with itself.      */
+
+function placerSection(app) {
+  const { number, sync } = boundNumbers(app);
+  const status = el('div.hint');
+  const site = el('div.row.tight');
+  const verdictNote = el('div.hint');
+  const run = el('div.row.tight');
+
+  const protocol = el('select.rep-select.wide', {
+    onchange: (event) => { app.updateDesign({ placerMode: event.target.value }); update(); },
+  }, el('option', { value: 'pocket' }, 'side chains at a site'),
+     el('option', { value: 'ligand' }, "a ligand's pose"));
+
+  const residue = el('input.num.token', {
+    type: 'text', placeholder: 'A-149',
+    onchange: (event) => app.updateDesign({ placerResidue: event.target.value.trim() }),
+    onkeydown: (event) => event.stopPropagation(),
+  });
+
+  // A menu rather than a box, because the ligand has to be one that is already
+  // in the coordinates and nobody reads a HETATM record to find out which.
+  const ligand = el('select.rep-select.wide', {
+    onchange: (event) => app.updateDesign({ placerLigand: event.target.value }),
+  });
+
+  const fromSelection = el('button.btn.small', {
+    title: 'Use the residue you have selected as the centre of the site',
+    onclick: () => {
+      const found = app.siteFromSelection();
+      if (!found) {
+        app.emit('error', 'Select a residue first — click one in the viewport, or write '
+          + 'its id as chain-number.');
+        return;
+      }
+      app.updateDesign({ placerResidue: found });
+      update();
+    },
+  }, 'from selection');
+
+  const scoreScene = el('button.btn.small', {
+    title: 'Run PLACER on the active structure as it is on screen',
+    onclick: async () => {
+      try { await app.scoreSceneSite(); } catch (e) { app.emit('error', e.message); }
+    },
+  }, 'Score the site');
+
+  const node = section('Score a site',
+    el('div.hint', null,
+      'A backbone that folds is a shape. Whether the hole in it holds anything is a '
+      + 'different question, and this is the one that answers it: PLACER rebuilds the '
+      + 'side chains around a place you pick — or the pose of a ligand already in the '
+      + 'file — many times over, and the spread of that ensemble is the measurement.'),
+    el('div.row.tight', null, el('span.muted', null, 'protocol'), protocol),
+    site,
+    el('div.row.tight', null,
+      el('span.muted', {
+        title: 'How many models make the ensemble. Fifty is enough to judge side chains; '
+          + 'a ligand pose wants fifty to a hundred. A model is a second or two on a GPU.',
+      }, 'models'),
+      number('placerSamples', { min: 1, max: 400, step: 10 }),
+      el('span.muted', {
+        title: 'How many of the best come back as structures to look at. The statistics '
+          + 'are over the whole ensemble whatever this is.',
+      }, 'keep'),
+      number('placerKeep', { min: 1, max: 32, step: 1 })
+    ),
+    run,
+    status,
+    verdictNote
+  );
+
+  function update() {
+    sync();
+    const mode = app.design.placerMode;
+
+    clear(site);
+    if (mode === 'ligand') {
+      const found = app.ligandsInScene();
+      clear(ligand);
+      if (!found.length) {
+        ligand.appendChild(el('option', { value: '' }, 'no ligand in this structure'));
+        ligand.disabled = true;
+      } else {
+        ligand.disabled = false;
+        for (const entry of found) {
+          ligand.appendChild(el('option', { value: entry.id },
+                                `${entry.name} ${entry.chain}${entry.seq} · ${entry.atoms} atoms`));
+        }
+        // Keep a choice that is still in the scene; otherwise take the biggest,
+        // which is what the list is sorted by.
+        const keep = found.some((e) => e.id === app.design.placerLigand)
+          ? app.design.placerLigand : found[0].id;
+        if (keep !== app.design.placerLigand) app.updateDesign({ placerLigand: keep });
+        ligand.value = keep;
+      }
+      site.append(el('span.muted', null, 'ligand'), ligand);
+    } else {
+      residue.value = app.design.placerResidue || '';
+      site.append(el('span.muted', {
+        title: 'The residue to crop around, as chain-number. PLACER sees about 600 atoms '
+          + 'of its surroundings and nothing beyond that, which is why it is fast and why '
+          + 'this has to be said.',
+      }, 'residue'), residue, fromSelection);
+    }
+
+    clear(run);
+    run.append(scoreScene);
+
+    // What this says depends on three things that are all ordinary states, so
+    // each gets its own sentence rather than one message covering all of them.
+    if (app.placerAuth || !app.placerCatalogue) {
+      status.textContent = app.placerAuth
+        ? 'Sign in to score a site — PLACER runs on the hosted GPU, and an account is '
+          + 'what the GPU time is counted against. Anyone can make one.'
+        : 'This server does not offer site scoring. Restart it: python3 -m proteincad';
+      scoreScene.disabled = true;
+      verdictNote.textContent = '';
+      return;
+    }
+    scoreScene.disabled = false;
+    const thresholds = app.placerCatalogue.thresholds || {};
+    if (mode === 'ligand') {
+      status.textContent = app.ligandsInScene().length
+        ? 'The ligand is taken out, put back and scored, with everything else held where '
+          + 'it is.'
+        : 'PLACER cannot dock a molecule that is not already in the coordinates — there is '
+          + 'no SMILES input. For an empty pocket, score the side chains instead.';
+    } else {
+      status.textContent = app.design.placerResidue
+        ? `The side chains around ${app.design.placerResidue} are rebuilt `
+          + `${app.design.placerSamples} times.`
+        : 'Pick a residue at the centre of the site — click one and press "from '
+          + 'selection".';
+    }
+    verdictNote.textContent = 'prmsd is the model’s own predicted deviation, in '
+      + `angstroms: under ${thresholds.good_prmsd ?? 2} is trustworthy, up to `
+      + `${thresholds.fair_prmsd ?? 4} is acceptable when plddt is above `
+      + `${thresholds.good_plddt ?? 0.8}, and above that it is saying it does not know.`;
+  }
+
+  app.on('design', update);
+  app.on('selection', update);
+  app.on('structures', update);
+  app.loadPlacerCatalogue();
+  update();
+  return node;
+}
+
+/**
+ * Is it a site? The ensemble, read the way upstream say to read it.
+ *
+ * The same shape as `foldVerdict` above and deliberately so: these are the two
+ * numbers a design is judged on, and they should look like siblings. The
+ * reading itself comes from the worker -- `placer_verdict` in colab_worker.py
+ * -- rather than being computed again here, because a second opinion about what
+ * prmsd 2.1 means is how two halves of one app disagree about whether a design
+ * worked.
+ */
+function placerVerdict(designs) {
+  const scored = designs.map((d) => d.metrics || {})
+    .filter((m) => Number.isFinite(m.prmsd));
+  if (!scored.length) {
+    const placeholder = designs.map((d) => d.metrics || {}).find((m) => m.placeholder);
+    return placeholder
+      ? el('div.hint', null, `No scores: ${placeholder.note || 'placeholder run'}`)
+      : null;
+  }
+  const best = scored.reduce((a, b) => (b.prmsd < a.prmsd ? b : a));
+  // `reading` and `good` are the worker's own verdict, carried on every model
+  // of the ensemble. Fall back to the number alone on a result from an older
+  // worker that did not send one.
+  const reading = best.reading || `best prmsd ${fixed(best.prmsd, 2)} Å`;
+  const share = Number.isFinite(best.confident)
+    ? ` · ${Math.round(best.confident * 100)}% of the ensemble under 2 Å` : '';
+  return el('div.hint', {
+    title: 'Every model here is one prediction of the same site. The spread across them '
+      + 'is the measurement: a site whose side chains come back the same way every time '
+      + 'is determined, and one whose rotamers scatter is not, however good the fold '
+      + 'check was. prmsd is in the B-factor column of each model, per atom.',
+  }, `${best.good ? '✓' : '·'} ${best.site ? `${best.site}: ` : ''}${reading}`
+     + `${share}`);
 }
 
 /* ------------------------------------------------------------------- jobs */
@@ -1571,16 +2936,29 @@ function jobsSection(app) {
           el('span.job-mark', { class: job.status }, STATUS_MARK[job.status] || '·'),
           el('span.mono', null, `#${job.id}`),
           el('span.muted', null, job.model || ''),
-          job.mode && job.mode !== 'binder' && job.kind !== 'fold'
+          job.mode && job.mode !== 'binder' && job.kind !== 'fold' && job.kind !== 'predict'
             ? el('span.muted', null, job.mode) : null,
           // Where a sequence job came from, so a pair of jobs reads as one
           // design taken through two stages rather than as two unrelated runs.
           job.kind === 'fold'
-            ? el('span.muted', null, `sequence of #${job.source ? job.source.job : '?'}`)
+            ? el('span.muted', null, foldSource(job))
+            : null,
+          // Same reason as the line above: a score and the design it scores
+          // are one piece of work across two jobs, and without this they read
+          // as two unrelated runs.
+          job.kind === 'placer'
+            ? el('span.muted', null, job.source && job.source.job
+              ? `site of #${job.source.job}`
+              : `site of ${(job.source && job.source.file) || 'the scene'}`)
+            : null,
+          job.kind === 'predict'
+            ? el('span.muted', null, job.source && job.source.job
+              ? `complex of #${job.source.job}`
+              : `complex of ${(job.source && job.source.file) || 'the scene'}`)
             : null,
           el('span.chain-meta', null,
             running ? `${job.progress || 0}/${job.total || '?'}`
-              : done ? `${designs.length} ${job.kind === 'fold' ? 'sequences' : 'designs'}` : job.status)
+              : done ? `${designs.length} ${RESULT_WORD[job.kind] || 'designs'}` : job.status)
         ),
         // What the model is doing right now. A run spends its first minute
         // loading weights and several more on each design, so "0/4" on its own
@@ -1614,10 +2992,13 @@ function jobsSection(app) {
         // Stage two, on whichever backbone is worth taking further. Offered per
         // design rather than per job because they are not equally good, and the
         // folding is slow enough that choosing matters.
-        done && designs.length && job.kind !== 'fold'
+        done && designs.length && (job.kind === 'binder' || job.kind === 'dock')
           ? el('div.row.tight', null,
             el('span.muted', {
-              title: 'Design a sequence for this backbone and fold it to see whether it '
+              title: job.kind === 'dock'
+                ? 'Design the residues in the new interface, hold the rest, and give every copy '
+                  + 'of a protein the same sequence. Settings are in "Sequence and fold".'
+                : 'Design a sequence for this backbone and fold it to see whether it '
                 + 'holds the shape. Settings are in "Sequence and fold" above.',
             }, 'sequence'),
             // Stage two needs different weights from stage one -- ProteinMPNN
@@ -1644,10 +3025,66 @@ function jobsSection(app) {
             }, `${index + 1}`))
           )
           : null,
-        done && designs.length && job.kind !== 'fold' && foldBlocked
+        done && designs.length && (job.kind === 'binder' || job.kind === 'dock') && foldBlocked
           ? el('div.hint.blocked', null, foldBlocked)
           : null,
+        done && job.kind === 'binder' ? rfd3Verdict(designs) : null,
         done && job.kind === 'fold' ? foldVerdict(designs) : null,
+        done && job.kind === 'fold' ? sequencerVerdict(designs) : null,
+        // Beside it rather than inside it: two stages ran, so two readings.
+        done && job.kind === 'fold' ? foldSiteVerdict(job, designs) : null,
+        // Stage three, offered on a sequenced design and on nothing else.
+        //
+        // Not on a backbone job, and that is the whole point of the condition:
+        // a backbone is poly-glycine, PLACER predicts side chains, and the
+        // server refuses the job with that reason. A button that is always
+        // refused is worse than no button -- so it appears exactly where it
+        // can work, which is on the output of stage two.
+        done && designs.length && job.kind === 'fold'
+          ? el('div.row.tight', null,
+            el('span.muted', {
+              title: 'Rebuild the side chains around the site in this design, many times '
+                + 'over, and report whether they agree. Pick the site in "Score a site" '
+                + 'above.',
+            }, 'score site'),
+            ...designs.slice(0, 12).map((design, index) => el('button.btn.small', {
+              title: siteReady(app)
+                || `Run PLACER ${app.design.placerSamples} times on ${design.name}`,
+              onclick: async () => {
+                const why = siteReady(app);
+                if (why) return app.emit('error', why);
+                try {
+                  await app.scoreDesignSite(job.id, index);
+                } catch (e) { app.emit('error', e.message); }
+              },
+            }, `${index + 1}`))
+          )
+          : null,
+        done && designs.length && job.kind === 'fold' && siteReady(app)
+          ? el('div.hint.blocked', null, siteReady(app))
+          : null,
+        done && job.kind === 'placer' ? placerVerdict(designs) : null,
+        // Whether the two go together, offered where there is a sequence to
+        // predict: on stage two's output, and on a design from an engine that
+        // writes one. A bare backbone is refused by the server with that reason.
+        done && designs.length && (job.kind === 'fold'
+          || (job.kind === 'binder' && designs.some((d) => (d.metrics || {}).sequence)))
+          ? el('div.row.tight', null,
+            el('span.muted', {
+              title: 'Predict this design together with the target it was made for, with '
+                + 'Boltz-1. Settings are in "Predict a complex" above.',
+            }, 'predict'),
+            ...designs.slice(0, 12).map((design, index) => el('button.btn.small', {
+              title: predictReady(app) || `Predict ${design.name} with its target`,
+              onclick: async () => {
+                const why = predictReady(app);
+                if (why) return app.emit('error', why);
+                try { await app.predictDesign(job.id, index); } catch (e) { app.emit('error', e.message); }
+              },
+            }, `${index + 1}`)))
+          : null,
+        done && job.kind === 'predict' ? predictVerdict(designs) : null,
+        done && job.kind === 'dock' ? dockVerdict(designs) : null,
         done && job.kind === 'fold' && designs.some((d) => (d.metrics || {}).sequence)
           ? el('div.row.tight', null,
             el('button.btn.small', {
@@ -1688,7 +3125,7 @@ function jobsSection(app) {
 
   app.on('design', update);
   app.on('machine', update);
-  app.refreshJobs();
+  app.followJobs();
   update();
   return node;
 }

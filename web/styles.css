@@ -1,20 +1,107 @@
-/* proteinCAD -- a dark, technical shell around the 3D viewport. */
+/* proteinCAD -- a technical shell around the 3D viewport, in two themes.
+ *
+ * Every colour the interface uses is a token, declared twice: once here for
+ * the dark theme and once under [data-theme='light'] below. Nothing further
+ * down this file -- and nothing in src/ -- names a colour of its own, so
+ * switching themes is setting one attribute on <html> and no more. The 3D
+ * viewport is included: --viewport is the one token the renderer needs as a
+ * number rather than a string, and ui/theme.js reads it back out of the
+ * computed style instead of keeping a second copy of it.
+ *
+ * Dark is what you get until you ask otherwise. To follow the operating
+ * system instead, see the note in ui/theme.js -- it is one line.
+ *
+ * The names the site's own patches reach for (--line, --text, --muted,
+ * --radius, --accent-dim) are checked by tools/push-adumbra.sh. Renaming one
+ * silently un-themes the wrapper adumbra injects around this page.
+ */
 
 :root {
+  color-scheme: dark;
+
   --bg: #0e1116;
   --panel: #151a21;
   --panel-2: #1b212a;
+  --raised: #222a35;          /* a control under the cursor */
   --line: #262e39;
+  --hairline: rgba(255, 255, 255, 0.15);
   --text: #dfe6ee;
   --muted: #8b97a6;
   --accent: #4f9dff;
   --accent-dim: #2b5c99;
+  --accent-wash: rgba(79, 157, 255, 0.08);
+  --accent-deep: #1b2a3d;     /* behind a primary button, hovered */
   --warn: #ffd54a;
+  --warn-ink: #10141a;        /* text that sits on --warn */
+  --ok: #5fd68a;
+  --bad: #ff8a80;
+  --info: #6aa9ff;
+  --helix: #f26d6d;
+  --sheet: #f2c14e;
+  --viewport: #0e1116;        /* read by the renderer; see above */
+  --active: #1d2733;
+  --selected: #24344a;
+  --scroll: #2b3440;
+  --label-bg: rgba(14, 17, 22, 0.82);
+  --float: rgba(21, 26, 33, 0.94);
+  --scrim: rgba(6, 8, 11, 0.6);
+  --shadow: rgba(0, 0, 0, 0.5);
+  --error-bg: #241a1a;
+  --error-line: #4a2b2b;
+  --error-text: #ffb4a8;
+  --gate: #1d1b14;
+
   --radius: 6px;
   --header: 46px;
   --status: 26px;
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+/* The same tokens in daylight. The ordering of surfaces inverts -- the page is
+ * grey and the panels are white, where in the dark theme the page is darkest
+ * and the panels sit above it -- so depth still reads the same way round.
+ *
+ * The signal colours are not simply the dark ones reused: amber, mint and
+ * coral are chosen for contrast against #0e1116 and are close to illegible as
+ * text on white, so each has a darker counterpart here. --warn-ink inverts
+ * with it, because the one place --warn is a background rather than ink is the
+ * selected residue in the sequence strip.
+ */
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --bg: #e9eef4;
+  --panel: #ffffff;
+  --panel-2: #f3f6fa;
+  --raised: #e2e9f2;
+  --line: #d2d9e3;
+  --hairline: rgba(0, 0, 0, 0.16);
+  --text: #16202c;
+  --muted: #5a6675;
+  --accent: #0f62cc;
+  --accent-dim: #8ab4e8;
+  --accent-wash: rgba(15, 98, 204, 0.09);
+  --accent-deep: #dce9f9;
+  --warn: #8a5d00;
+  --warn-ink: #fff8e6;
+  --ok: #157f49;
+  --bad: #c23b2e;
+  --info: #0f62cc;
+  --helix: #c0392b;
+  --sheet: #9a6d00;
+  --viewport: #eef2f7;
+  --active: #dfe8f4;
+  --selected: #cfe0f6;
+  --scroll: #c3ccd8;
+  --label-bg: rgba(255, 255, 255, 0.9);
+  --float: rgba(255, 255, 255, 0.95);
+  --scrim: rgba(28, 36, 48, 0.4);
+  --shadow: rgba(20, 32, 48, 0.25);
+  --error-bg: #fdecea;
+  --error-line: #f0c2bb;
+  --error-text: #8c2316;
+  --gate: #fdf5e0;
 }
 
 * { box-sizing: border-box; }
@@ -77,11 +164,14 @@ body {
   cursor: pointer;
   white-space: nowrap;
 }
-.btn:hover:not(:disabled) { border-color: var(--accent-dim); background: #222a35; }
+.btn:hover:not(:disabled) { border-color: var(--accent-dim); background: var(--raised); }
 .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn.ghost { background: transparent; }
 .btn.on { border-color: var(--accent); color: var(--accent); }
 .btn.small { padding: 3px 7px; font-size: 11px; }
+/* Delete: the word is red, and the one that does it has a red edge too. */
+.btn.danger-text { color: var(--bad); }
+.btn.danger { border-color: var(--bad); color: var(--bad); }
 /* A button that cannot be pressed has to look like one. Without this a
    disabled button kept full-strength text, its ordinary border and a pointer
    cursor, lit up on hover, and did nothing when clicked -- which from the
@@ -201,7 +291,7 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
 
 .panel-body { overflow-y: auto; overflow-x: hidden; flex: 1; min-height: 0; }
 .panel-body::-webkit-scrollbar { width: 9px; }
-.panel-body::-webkit-scrollbar-thumb { background: #2b3440; border-radius: 5px; }
+.panel-body::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 5px; }
 .panel-body::-webkit-scrollbar-track { background: transparent; }
 
 /* --------------------------------------------------------------- viewport */
@@ -230,7 +320,7 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
 .label {
   position: absolute;
   transform: translate(-50%, -50%);
-  background: rgba(14, 17, 22, 0.82);
+  background: var(--label-bg);
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 1px 5px;
@@ -248,7 +338,7 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
   display: flex;
   align-items: center;
   gap: 8px;
-  background: rgba(21, 26, 33, 0.94);
+  background: var(--float);
   border: 1px solid var(--line);
   border-radius: 20px;
   padding: 5px 14px 5px 10px;
@@ -275,7 +365,7 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
   cursor: default;
 }
 .tree-structure:hover { background: var(--panel-2); }
-.tree-structure.active { background: #1d2733; }
+.tree-structure.active { background: var(--active); }
 /* The structure the tools act on. */
 .tree-structure.current { box-shadow: inset 3px 0 0 var(--accent); }
 .tree-structure.current .tree-name { color: var(--accent); }
@@ -293,6 +383,7 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
 .twisty.open { transform: rotate(90deg); }
 
 .tree-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.tree-size { flex: none; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tree-sub { font-size: 11px; color: var(--muted); padding: 0 8px 6px 28px; }
 .tree-sub.title { color: var(--text); padding-bottom: 3px; }
 
@@ -312,16 +403,27 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
   font-size: 12px;
 }
 .chain-row:hover { background: var(--panel-2); }
-.chain-row.selected { background: #24344a; }
+.chain-row.selected { background: var(--selected); }
 .swatch {
   width: 10px; height: 10px; border-radius: 2px; flex: none;
-  border: 1px solid rgba(255,255,255,0.15);
+  border: 1px solid var(--hairline);
   cursor: pointer;
 }
 .chain-id { font-family: var(--mono); min-width: 22px; }
 .chain-meta { color: var(--muted); font-size: 11px; margin-left: auto; }
 
 .rep-select { font-size: 11px; padding: 2px 4px; }
+
+/* The card to start, beside the Start button. Allowed to shrink -- the option
+   text carries the card and the price, which is long, and the row it sits in
+   also holds a button and a status word. */
+.gpu-pick {
+  font-size: 11px; padding: 2px 4px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  flex: 1 1 auto; min-width: 0;
+}
+.gpu-pick:disabled { opacity: 0.45; color: var(--muted); cursor: not-allowed; }
 
 /* -------------------------------------------------------------- inspector */
 
@@ -347,7 +449,7 @@ select:focus, input:focus { outline: none; border-color: var(--accent); }
   font-family: var(--mono);
   font-size: 11.5px;
 }
-.sel-error { color: #ff8a80; font-size: 11px; }
+.sel-error { color: var(--bad); font-size: 11px; }
 
 label.check { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
 input[type="checkbox"] { accent-color: var(--accent); }
@@ -378,7 +480,7 @@ input.num:disabled { opacity: 0.4; }
 /* ----------------------------------------------------------------- design */
 
 .btn.go { border-color: var(--accent-dim); color: var(--accent); }
-.btn.go:hover:not(:disabled) { border-color: var(--accent); background: #1b2a3d; }
+.btn.go:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-deep); }
 .btn.go:disabled { color: var(--muted); border-color: var(--line); }
 
 pre.spec {
@@ -453,18 +555,34 @@ textarea.wide {
 }
 input.wide.mono, input.mono { font-family: var(--mono); }
 
+/* The box a visitor pastes their own API key into. Monospaced because a key
+   is a token and a mistyped one is easier to spot in a fixed pitch, and
+   type=password so it is not readable over a shoulder or in a screenshot. */
+.text-input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.text-input:focus { outline: none; border-color: var(--accent-dim); }
+
 pre.job-error {
   margin: 4px 0 2px;
   padding: 5px 6px;
   max-height: 190px;
   overflow: auto;
-  background: #241a1a;
-  border: 1px solid #4a2b2b;
+  background: var(--error-bg);
+  border: 1px solid var(--error-line);
   border-radius: 4px;
   font-family: var(--mono);
   font-size: 10.5px;
   line-height: 1.45;
-  color: #ffb4a8;
+  color: var(--error-text);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -473,8 +591,8 @@ pre.job-error {
 .job:first-child { border-top: 0; }
 .job-mark { width: 12px; display: inline-block; }
 .job-mark.running { color: var(--accent); }
-.job-mark.done { color: #5fd68a; }
-.job-mark.failed { color: #ff8a80; }
+.job-mark.done { color: var(--ok); }
+.job-mark.failed { color: var(--bad); }
 .job-mark.queued { color: var(--muted); }
 .empty-note { color: var(--muted); font-size: 12px; padding: 14px 12px; }
 
@@ -492,9 +610,14 @@ pre.job-error {
 }
 .sequence span { cursor: pointer; padding: 0 0.5px; }
 .sequence span:hover { background: var(--accent-dim); }
-.sequence span.sel { background: var(--warn); color: #10141a; }
-.sequence span.h { color: #f26d6d; }
-.sequence span.e { color: #f2c14e; }
+.sequence span.h { color: var(--helix); }
+.sequence span.e { color: var(--sheet); }
+/* Last, and on purpose. A residue's span carries its secondary structure and
+   its selection as two classes of equal weight, so source order decides which
+   colours the text -- and a selected residue has to read as selected whatever
+   it is part of. Helix red on the selection amber was poor in the dark theme
+   and illegible in the light one. */
+.sequence span.sel { background: var(--warn); color: var(--warn-ink); }
 
 /* ------------------------------------------------------------- status bar */
 
@@ -515,7 +638,7 @@ pre.job-error {
 .dialog-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(6, 8, 11, 0.6);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -528,7 +651,7 @@ pre.job-error {
   padding: 18px 20px;
   min-width: 380px;
   max-width: 520px;
-  box-shadow: 0 20px 60px rgba(0,0,0,0.5);
+  box-shadow: 0 20px 60px var(--shadow);
 }
 .dialog h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
 .shortcuts { display: grid; grid-template-columns: 168px 1fr; gap: 4px 12px; margin: 0 0 16px; font-size: 12px; }
@@ -541,7 +664,7 @@ pre.job-error {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(79, 157, 255, 0.08);
+  background: var(--accent-wash);
   border: 2px dashed var(--accent);
   display: flex;
   align-items: center;
@@ -584,10 +707,19 @@ pre.job-error {
   color: var(--muted);
   border-bottom: 1px solid var(--line);
 }
+
+/* The second machine: the one with no card in it. Set off from the card's
+   controls above it, because the two have separate Start buttons and a reader
+   who takes one for the other presses the wrong one. */
+.cpu-machine {
+  margin-top: 12px;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
 .model-mark { text-align: center; color: var(--muted); }
-.model-mark[data-state='ready'] { color: #5fd68a; }
+.model-mark[data-state='ready'] { color: var(--ok); }
 .model-mark[data-state='downloading'],
-.model-mark[data-state='wanted'] { color: #6aa9ff; }
+.model-mark[data-state='wanted'] { color: var(--info); }
 .model-mark[data-state='failed'] { color: var(--warn); }
 .model-why { grid-column: 1 / -1; white-space: pre-wrap; }
 /* Why a button is greyed out, said next to it rather than only in a tooltip:
@@ -609,7 +741,7 @@ pre.job-error {
   height: 100%;
   width: 3%;
   border-radius: 2px;
-  background: #6aa9ff;
+  background: var(--info);
   transition: width 400ms ease;
 }
 /* Before the first word comes back there is nothing to measure, so the bar
@@ -628,6 +760,41 @@ pre.job-error {
   .bar-fill.waiting { animation: none; width: 100%; opacity: 0.45; }
 }
 .bar-timer { margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+/* What is running right now. Held at the top of the Design tab while the rest
+   scrolls under it, because the job list is a long way down. */
+.section.now {
+  position: sticky; top: 0; z-index: 3;
+  background: var(--panel);
+  border-bottom: 1px solid var(--accent-dim);
+  max-height: 50vh; overflow-y: auto;
+}
+.now-job + .now-job { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
+/* Takes the width that is left, so a long one wraps beside its mark. */
+.now-title { font-size: 12px; font-weight: 600; flex: 1; min-width: 0; }
+.now-clock {
+  margin-left: auto;
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.now-phase { font-size: 12px; margin: 3px 0 0; }
+
+/* The same news from any other tab. Laid over the label's corner rather than
+   beside it: the four tabs have no room to spare, and a dot that took some
+   wrapped onto a line of its own. */
+.tab.busy { position: relative; }
+.tab.busy::after {
+  content: '';
+  position: absolute; top: 1px; right: 0;
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: proteincad-working 1.4s ease-in-out infinite;
+}
+@keyframes proteincad-working { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) {
+  .tab.busy::after { animation: none; }
+}
 
 /* One per model row, spanning the columns under the name. */
 .model-bar { grid-column: 2 / -1; margin: 3px 0 1px; }
@@ -662,7 +829,7 @@ pre.job-error {
   height: 186px;
   display: flex;
   flex-direction: column;
-  background: rgba(21, 26, 33, 0.94);
+  background: var(--float);
   border-top: 1px solid var(--line);
   backdrop-filter: blur(3px);
 }
@@ -777,3 +944,408 @@ pre.job-error {
 .plot-verdict.good { border-left-color: var(--accent); }
 .plot-verdict.fair { border-left-color: var(--accent-dim); }
 .plot-verdict.poor { border-left-color: var(--warn); }
+
+/* ------------------------------------------------------------------ agent */
+
+/* The setup instructions. Prose in a panel of controls, so it is given room to
+   be read rather than squeezed into a hint. */
+.agent-setup ol.agent-steps {
+  margin: 4px 0 8px; padding-left: 18px; font-size: 11.5px; color: var(--muted);
+}
+.agent-steps li { margin-bottom: 6px; }
+.agent-steps a { color: var(--accent); }
+.agent-steps pre.mono {
+  margin: 4px 0 0; padding: 5px 7px; font-size: 11px; line-height: 1.5;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 3px;
+  color: var(--text); white-space: pre-wrap; word-break: break-all;
+}
+.hint.good { color: var(--ok); }
+
+.agent-title { font-size: 12px; line-height: 1.45; margin-bottom: 4px; }
+
+/* What the campaign is doing, in a pill like the GPU's. The two statuses worth
+   catching without reading are "waiting for you", because nothing moves until
+   somebody clicks, and "stopped". */
+.agent-state {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 8px; border: 1px solid var(--line); border-radius: 10px;
+  font-size: 11px; color: var(--muted);
+}
+.agent-state.thinking, .agent-state.running { border-color: var(--accent-dim); color: var(--accent); }
+.agent-state.blocked { border-color: var(--warn); color: var(--warn); }
+.agent-state.failed { border-color: var(--bad); color: var(--bad); }
+.spinner.tiny { width: 8px; height: 8px; border-width: 1.5px; }
+
+/* The one section that costs money when clicked. */
+.section.agent-gate { background: var(--gate); border-left: 2px solid var(--warn); }
+.agent-why { font-size: 12px; margin-bottom: 6px; }
+
+.agent-args {
+  margin: 2px 0 6px; padding: 5px 7px; font-size: 10.5px; line-height: 1.45;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 3px;
+  color: var(--muted); max-height: 220px; overflow: auto; white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* The transcript. Fixed height with its own scroll, so the sections under it --
+   the results, which are the point -- stay reachable however long the campaign
+   runs. */
+.agent-log {
+  max-height: 46vh; overflow-y: auto; overflow-x: hidden;
+  margin-bottom: 8px; padding-right: 2px;
+}
+.agent-log::-webkit-scrollbar { width: 9px; }
+.agent-log::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 5px; }
+
+.agent-turn { margin: 0 0 8px; font-size: 12px; line-height: 1.5; }
+.agent-turn .agent-text { white-space: pre-wrap; word-wrap: break-word; }
+.agent-turn.user .agent-text {
+  padding: 5px 8px; background: var(--panel-2); border-radius: 4px; color: var(--text);
+}
+.agent-turn.model .agent-text { padding: 1px 0 1px 8px; border-left: 2px solid var(--accent-dim); }
+
+.agent-line { font-size: 11px; color: var(--muted); margin: 0 0 5px; line-height: 1.45; }
+.agent-line.note { color: var(--text); padding-left: 8px; border-left: 2px solid var(--line); }
+.agent-line.note b { color: var(--muted); font-weight: 500; text-transform: lowercase; }
+.agent-line.saved { color: var(--ok); }
+.agent-line.blocked { color: var(--warn); }
+.agent-line.failed { color: var(--bad); }
+/* What a model said it was doing between one tool call and the next. */
+.agent-line.update { color: var(--text); }
+/* The two providers, side by side and equal: a choice, not a setting. */
+.section .row.agent-providers .btn { flex: 1; }
+
+/* A tool call: one line, expandable. Rendered as a button so it is reachable
+   from the keyboard, and stripped of every button style. */
+.agent-callrow { margin-bottom: 3px; }
+.agent-call {
+  display: flex; align-items: baseline; gap: 6px; width: 100%;
+  padding: 1px 0; border: 0; background: none; cursor: pointer;
+  font: inherit; font-size: 11px; color: var(--muted); text-align: left;
+}
+.agent-call:hover { color: var(--text); }
+.agent-name { font-family: var(--mono); color: var(--text); flex: 0 0 auto; }
+/* The one-line summary beside a call or a campaign. `flex: 1 1 0` rather than
+   auto: its content is nowrap, so an auto basis makes its min-content width
+   the whole string, and the row wraps instead of the text ellipsising. */
+.agent-brief {
+  font-family: var(--mono); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0; flex: 1 1 0;
+}
+/* Money is the one mark that should catch the eye in a wall of tool calls. */
+.agent-cost { flex: 0 0 10px; text-align: center; font-family: var(--mono); }
+.agent-cost.gpu { color: var(--warn); font-weight: 600; }
+.agent-cost.cpu { color: var(--accent); }
+.agent-cost.ok { color: var(--ok); }
+.agent-cost.bad { color: var(--bad); }
+
+.section .row .spacer { flex: 1; }
+input.narrow { width: 52px; }
+
+/* ------------------------------------------------------------------- Bob */
+
+/* The agent, as a presence in the corner of the viewport rather than a panel
+   on the right. Docked inside .viewport like .labels and .strip, so he moves
+   with the canvas when either side panel collapses and needs no row of the
+   workspace grid.
+   --bob-lift is set from src/ui/bob.js: the measured height of the landscape
+   strip, so he steps up over it instead of being buried by it. */
+.bob {
+  position: absolute;
+  left: 12px;
+  bottom: calc(var(--bob-lift, 0px) + 12px);
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  /* The box spans whatever its children need; the gap between them is still
+     viewport, and a drag there has to reach the canvas. */
+  pointer-events: none;
+}
+.bob > * { pointer-events: auto; }
+
+/* ---- the avatar */
+
+.bob-avatar {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--float);
+  color: var(--accent);
+  cursor: pointer;
+  box-shadow: 0 2px 10px var(--shadow);
+  backdrop-filter: blur(3px);
+  transition: color 0.15s, border-color 0.15s, transform 0.12s;
+}
+.bob-avatar:hover { transform: translateY(-1px); border-color: var(--accent-dim); }
+.bob-avatar:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bob-face { display: block; width: 24px; height: 24px; }
+.bob-face svg {
+  display: block; width: 100%; height: 100%;
+  fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+
+/* The state, as one dot. Only `waiting` colours the whole avatar, because it
+   is the only state that is a question aimed at the reader. */
+.bob-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid var(--float);
+  border-radius: 50%;
+  background: var(--muted);
+}
+.bob[data-mood='ready'] .bob-dot { background: var(--ok); }
+.bob[data-mood='thinking'] .bob-dot,
+.bob[data-mood='working'] .bob-dot { background: var(--accent); }
+.bob[data-mood='waiting'] .bob-dot { background: var(--warn); }
+.bob[data-mood='stopped'] .bob-dot { background: var(--bad); }
+.bob[data-mood='off'] .bob-dot { background: var(--muted); }
+.bob[data-mood='waiting'] .bob-avatar { color: var(--warn); border-color: var(--warn); }
+
+/* Something was said while he was shut. */
+.bob-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* Thinking and working get a pulse. It is the only animation in the viewport
+   chrome, so it is slow and it is the ring, not the glyph -- a jittering face
+   over a structure is harder to ignore than it is worth. */
+.bob-avatar.live::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  animation: bob-pulse 1.8s ease-out infinite;
+}
+@keyframes bob-pulse {
+  0%   { opacity: 0.55; transform: scale(0.96); }
+  100% { opacity: 0;    transform: scale(1.14); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bob-avatar.live::after { animation: none; opacity: 0.4; }
+  .bob-avatar { transition: none; }
+}
+
+/* ---- the sheet */
+
+.bob-sheet {
+  width: min(330px, calc(100vw - 96px));
+  max-height: min(60vh, 460px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--float);
+  box-shadow: 0 6px 24px var(--shadow);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+}
+
+.bob-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.bob-name { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.bob-mood { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bob-head-right { display: flex; align-items: center; gap: 5px; margin-left: auto; flex: 0 0 auto; }
+.bob-sep { color: var(--line); }
+.bob-close {
+  border: 0; background: none; cursor: pointer; padding: 0 2px;
+  font: inherit; font-size: 15px; line-height: 1; color: var(--muted);
+}
+.bob-close:hover { color: var(--text); }
+
+/* The one link style in here: a word that acts, not a button that competes
+   with Approve. */
+.bob-link {
+  border: 0; background: none; padding: 0; cursor: pointer;
+  font: inherit; font-size: 11px; color: var(--accent); text-align: left;
+}
+.bob-link:hover { text-decoration: underline; }
+.bob-link.danger, .bob-delete { color: var(--bad); }
+.bob-delete { margin-left: auto; flex: 0 0 auto; padding: 0 2px; opacity: .7; }
+.bob-delete:hover { opacity: 1; text-decoration: none; }
+
+/* ---- the conversation */
+
+.bob-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.bob-turn {
+  max-width: 94%;
+  padding: 5px 8px;
+  border-radius: 9px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bob-turn.from-bob {
+  align-self: flex-start;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-bottom-left-radius: 3px;
+  color: var(--text);
+}
+.bob-turn.from-me {
+  align-self: flex-end;
+  background: var(--accent-wash);
+  border: 1px solid var(--accent-dim);
+  border-bottom-right-radius: 3px;
+  color: var(--text);
+}
+
+/* What happened between the sentences. One line each, quiet by default --
+   the arguments and the results are the Agent tab's job. */
+.bob-did {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.bob-did.note { font-family: var(--font); color: var(--text); }
+.bob-did.saved { color: var(--ok); }
+.bob-did.waiting { color: var(--warn); font-family: var(--font); }
+.bob-did.bad { color: var(--bad); }
+.bob-cost { flex: 0 0 8px; text-align: center; }
+.bob-cost.gpu { color: var(--warn); font-weight: 600; }
+.bob-cost.cpu { color: var(--accent); }
+
+.bob-empty { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.bob-resume { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; }
+.bob-resume > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bob-when { color: var(--muted); flex: 0 0 auto; }
+.bob-flag { color: var(--warn); flex: 0 0 auto; }
+
+/* ---- the gate */
+
+/* The approval, under the sentence that caused it. Same colour as the panel's
+   gate, and the only thing in here with a filled button. */
+.bob-gate {
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-top: 1px solid var(--warn);
+  background: var(--gate);
+  font-size: 12px;
+}
+.bob-gate-head { font-weight: 600; color: var(--warn); margin-bottom: 2px; }
+.bob-gate-why { color: var(--text); line-height: 1.45; }
+.bob-gate-what {
+  display: block; font-family: var(--mono); font-size: 11px;
+  color: var(--muted); margin: 3px 0 6px; overflow-wrap: anywhere;
+}
+.bob-gate-row { display: flex; gap: 6px; }
+.bob-ok, .bob-no {
+  padding: 3px 10px; border-radius: var(--radius); cursor: pointer;
+  font: inherit; font-size: 11.5px;
+}
+.bob-ok { border: 1px solid var(--warn); background: var(--warn); color: var(--warn-ink); font-weight: 600; }
+.bob-no { border: 1px solid var(--line); background: none; color: var(--muted); }
+.bob-no:hover { color: var(--text); border-color: var(--muted); }
+
+/* ---- out of turns */
+
+/* The same shape and the same colour as the gate, because it is the same kind
+   of decision: whether to spend more. The only difference is that it has no
+   arguments to show, so the gap the gate gets from `.bob-gate-what` is set
+   here instead -- without it the buttons sit against the sentence. */
+.bob-outof .bob-gate-why { margin-bottom: 6px; }
+
+/* ---- the box you type in */
+
+.bob-ask {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px;
+  border-top: 1px solid var(--line);
+}
+.bob-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  max-height: 96px;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  resize: none;
+}
+.bob-input:focus { outline: none; border-color: var(--accent-dim); }
+.bob-input:disabled { color: var(--muted); }
+.bob-send {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--accent-dim);
+  border-radius: var(--radius);
+  background: var(--accent-wash);
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+}
+.bob-send:hover:not(:disabled) { background: var(--accent-deep); }
+.bob-send:disabled { opacity: 0.45; cursor: default; }
+.bob-problem {
+  flex: 0 0 auto;
+  padding: 0 10px 7px;
+  font-size: 11.5px;
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+.bob-problem:empty { display: none; }
+
+/* On a phone the viewport is the whole screen and 330px of chat over it is
+   most of the molecule, so the sheet takes the width it can and gives the
+   conversation less height. The avatar stays where it is -- one tap to get
+   the structure back. */
+@media (max-width: 720px) {
+  .bob { left: 8px; bottom: calc(var(--bob-lift, 0px) + 8px); }
+  .bob-sheet { width: calc(100vw - 32px); max-height: 46vh; }
+}

@@ -285,6 +285,9 @@ function refuseBeforeAsking(name, args = {}) {
       && (args.score_site || args.score_residue || args.score_ligand)) {
     throw new ToolError(NO_SCORE_WITH_STATES);
   }
+  // Certain and free for the same reason: the runner is in the arguments, and
+  // nothing the GPU says will change whether it exists here.
+  if (name === 'fold_design') refuseRunnerHere(args.runner);
   if (name === 'dock_structures') dockComponents(args);
 }
 
@@ -357,15 +360,16 @@ function name(value) {
 
 async function readText(context, file) {
   const clean = name(file);
-  const text = await context.campaign.readFile(clean);
-  if (text === null) {
-    const files = (await context.campaign.listFiles()).map((f) => f.name);
-    throw new ToolError(`there is no file called ${clean} in this campaign's workspace. `
-      + (files.length
-        ? `It has: ${files.join(', ')}. Use open_structure to bring one in.`
-        : 'It is empty -- open_structure with a pdb_id puts something in it.'));
+  const mine = await workspaceName(context, clean);
+  if (mine !== null) return context.campaign.readFile(mine);
+  // Every tool that takes a `file` goes through here, so "the ring from the last
+  // run" works wherever it is named -- the same as in agent_tools.py.
+  const found = await borrowFrom(context, clean);
+  if (found) {
+    await context.campaign.writeFile(found.name, found.text);
+    return found.text;
   }
-  return text;
+  throw new ToolError(await nothingNamed(context, clean));
 }
 
 function chainList(value) {
@@ -491,7 +495,7 @@ async function loadStructure(context, args) {
     const jobId = String(args.job);
     const index = Number(args.design || 0);
     const text = await context.api.designText(jobId, index);
-    return [`job${jobId}-design-${index}.pdb`, text];
+    return [`job${jobId}-design-${index}.pdb`, text, null];
   }
 
   const pdbId = String(args.pdb_id || '').trim();
@@ -508,52 +512,414 @@ async function loadStructure(context, args) {
         ? `the RCSB has no entry ${pdbId.toUpperCase()}`
         : `files.rcsb.org returned ${response.status} for ${pdbId.toUpperCase()}`);
     }
-    return [`${pdbId.toUpperCase()}.cif`, await response.text()];
+    return [`${pdbId.toUpperCase()}.cif`, await response.text(), null];
   }
 
   const asked = String(args.file || '').trim();
   if (asked) {
     const file = name(asked);
-    const mine = await context.campaign.readFile(file);
-    if (mine !== null) return [file, mine];
-    // A campaign is not an island. The ring the person is looking at was
-    // built by the run before this one, and a new campaign that cannot reach
-    // it has to be told everything twice -- which is what happened: the model
-    // read the right name off the scene and the workspace said no such file.
-    const borrowed = await context.borrow(file);
-    if (borrowed) return [file, borrowed];
-    const here = (await context.campaign.listFiles()).map((f) => f.name);
-    const shelf = (await context.library()).map((row) => row.file);
-    throw new ToolError(`nothing here is called ${file}. This campaign has `
-      + `${here.length ? here.join(', ') : 'nothing yet'}`
-      + `${shelf.length ? `; earlier campaigns have ${[...new Set(shelf)].join(', ')}` : ''}`
-      + '. Use list_library to see everything, or give a pdb_id to fetch one.');
+    const only = await resolveCampaign(context, args.campaign);
+    if (only && !only.self) {
+      // Asked for by campaign: that campaign's file, even when the workspace
+      // has one of the same name. A name two campaigns share is two files, and
+      // the person who said whose they meant is owed that one.
+      const found = await borrowFrom(context, file, only);
+      if (!found) throw new ToolError(await nothingIn(context, only, file));
+      return settle(context, found);
+    }
+    const mine = await workspaceName(context, file);
+    if (mine !== null) return [mine, await context.campaign.readFile(mine), null];
+    const found = await borrowFrom(context, file);
+    if (found) return settle(context, found);
+    throw new ToolError(await nothingNamed(context, file));
   }
   throw new ToolError('give a pdb_id, a file, or a job and design to open');
 }
 
+/* ------------------------------------------------------- earlier campaigns */
+
+// A port of the same block in agent_tools.py, name for name. A campaign is not
+// an island: what an earlier one made, and why, is in this browser, and the
+// agent can read it, find it and build on it -- with the note its author left
+// on each result, which is most of what makes a file safe to build on.
+
+const STRUCTURE_SUFFIX = /\.(pdb|cif|ent|mmcif|pdb1)$/i;
+const STRUCTURE_ORDER = ['.pdb', '.cif', '.ent', '.mmcif', '.pdb1'];
+const LIBRARY_SHOWN = 60;
+const LIBRARY_MAX = 200;
+const CAMPAIGNS_SHOWN = 25;
+const CAMPAIGNS_MAX = 100;
+// Results before working files.
+const LIBRARY_ORDER = { result: 0, 'working file': 1 };
+const LAST_WORDS_CHARS = 4000;
+const NOTE_SHOWN_CHARS = 400;
+const NOTES_CHARS = 12000;
+
+function limitOf(value, fallback, ceiling) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const wanted = Math.trunc(Number(value));
+  if (!Number.isFinite(wanted)) return fallback;
+  return Math.max(1, Math.min(wanted, ceiling));
+}
+
+/** Every word of the query is somewhere in the texts, in any case. */
+function mentions(query, ...texts) {
+  const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const haystack = texts.map((text) => String(text ?? '')).join(' ').toLowerCase();
+  return words.every((word) => haystack.includes(word));
+}
+
+function whenOf(stamp) {
+  const seconds = Number(stamp);
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const iso = new Date(seconds * 1000).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
+function stemOf(text) {
+  const dot = text.lastIndexOf('.');
+  return dot < 0 ? text : text.slice(0, dot);
+}
+
+/** The other campaigns this account has here, newest first, each with its record. */
+async function earlierCampaigns(context) {
+  if (typeof context.earlier !== 'function') return [];
+  const found = [];
+  for (const state of await context.earlier()) {
+    if (!state || !state.id) continue;
+    const title = String(state.title || '').trim();
+    found.push({
+      id: String(state.id), state, title,
+      at: Number(state.updated || state.created || 0),
+      label: title ? `${state.id} (${title.slice(0, 48)})` : String(state.id),
+    });
+  }
+  return found;
+}
+
+function someOf(others) {
+  if (!others.length) return '; this browser has no earlier campaigns.';
+  return `. Latest: ${others.slice(0, 6).map((entry) => entry.label).join('; ')}.`;
+}
+
+/**
+ * The earlier campaign a person's words name; null if none was named.
+ *
+ * An id, the front of one, or a few words of the title. More than one match is
+ * an error that names them, because picking one quietly is how the wrong
+ * campaign's ring gets built on.
+ */
+async function resolveCampaign(context, ref) {
+  const asked = String(ref ?? '').trim();
+  if (!asked) return null;
+  const mine = String(context.campaign.state.id || '');
+  if (asked === mine) return { id: mine, self: true };
+  const wanted = asked.toLowerCase();
+  const others = await earlierCampaigns(context);
+  const exact = others.filter((entry) => entry.id.toLowerCase() === wanted);
+  if (exact.length) return exact[0];
+  const byId = wanted.length >= 4
+    ? others.filter((entry) => entry.id.toLowerCase().startsWith(wanted)) : [];
+  const hits = byId.length ? byId
+    : others.filter((entry) => mentions(wanted, entry.title, entry.state.goal));
+  if (hits.length === 1) return hits[0];
+  if (!hits.length) {
+    throw new ToolError(`no earlier campaign matches '${asked}'. list_campaigns shows what `
+      + `there is${someOf(others)}`);
+  }
+  throw new ToolError(`'${asked}' matches ${hits.length} earlier campaigns, so which one is not `
+    + `clear: ${hits.slice(0, 8).map((entry) => entry.label).join('; ')}. Say its id.`);
+}
+
+function resultsOf(entry) {
+  const out = {};
+  for (const record of entry.state.artifacts || []) {
+    if (record && record.name) out[String(record.name)] = record;
+  }
+  return out;
+}
+
+/** Every structure this campaign may open without being handed it. */
+async function libraryOf(context) {
+  const out = [];
+  for (const entry of await earlierCampaigns(context)) {
+    const results = resultsOf(entry);
+    for (const [kind, rows] of [['result', Object.values(results)],
+                                ['working file', entry.state.file_index || []]]) {
+      for (const row of rows) {
+        const name = String(row.name || '');
+        if (!STRUCTURE_SUFFIX.test(name)) continue;
+        const result = kind === 'result' ? row : {};
+        out.push({
+          name, source: kind, where: entry.label, bytes: row.bytes || 0,
+          at: Number(row.at || entry.at), campaign: entry.id, title: entry.title,
+          note: String(result.note || ''),
+          job: result.job, design: result.design,
+          made_from: result.source, atoms: result.atoms,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** One line of `list_library`: the name, whose it is, and what it was said to be. */
+function libraryRow(entry) {
+  const row = { file: entry.name, kind: entry.source, from: entry.where, bytes: entry.bytes,
+                when: whenOf(entry.at), campaign: entry.campaign };
+  if (entry.note) row.note = entry.note.slice(0, NOTE_SHOWN_CHARS);
+  for (const key of ['job', 'design', 'made_from', 'atoms']) {
+    if (entry[key] !== undefined && entry[key] !== null && entry[key] !== '') row[key] = entry[key];
+  }
+  return row;
+}
+
+/** A library file by name or by stem, with its text and where it came from. */
+async function borrowFrom(context, asked, only = null) {
+  const wanted = asked.toLowerCase();
+  const stem = stemOf(wanted);
+  const library = (await libraryOf(context))
+    .filter((entry) => !only || entry.campaign === only.id);
+  let hits = library.filter((entry) => entry.name.toLowerCase() === wanted);
+  if (!hits.length) hits = library.filter((entry) => stemOf(entry.name.toLowerCase()) === stem);
+  if (!hits.length) return null;
+  // A published result is the one somebody stood behind, so it beats a working
+  // file of the same name even in an older campaign. Stable: newest stays first.
+  hits = hits.map((entry, index) => [entry, index])
+    .sort((a, b) => ((LIBRARY_ORDER[a[0].source] ?? 2) - (LIBRARY_ORDER[b[0].source] ?? 2))
+                    || (a[1] - b[1]))
+    .map(([entry]) => entry);
+
+  let hit = null;
+  let text = null;
+  for (const entry of hits) {
+    const got = await context.borrow(entry.campaign, entry.name, entry.source);
+    if (got) { hit = entry; text = got.text; break; }
+  }
+  if (!hit) return null;
+
+  // The same name in another campaign is only a hazard when it is a different
+  // file: a result saved from a working file is one structure twice.
+  const also = [];
+  for (const other of hits) {
+    if (other === hit || other.campaign === hit.campaign || also.includes(other.campaign)) continue;
+    const got = await context.borrow(other.campaign, other.name, other.source);
+    if (got && got.text !== text) also.push(other.campaign);
+  }
+
+  const origin = { kind: hit.source, campaign: hit.campaign };
+  if (hit.title) origin.title = hit.title;
+  if (hit.note) origin.note = hit.note;
+  for (const key of ['job', 'design', 'made_from']) {
+    if (hit[key] !== undefined && hit[key] !== null && hit[key] !== '') origin[key] = hit[key];
+  }
+  if (also.length) {
+    origin.also_in = also;
+    origin.warning = 'other campaigns have a different file of this name; this is the newest. '
+      + 'Pass `campaign` to say whose you mean';
+  }
+  return { name: name(hit.name), text, origin, entry: hit };
+}
+
+/**
+ * A borrowed file's name here: its own, unless that would overwrite another.
+ * A workspace may already hold a different file called the same, and replacing
+ * it would silently change what every later call on that name measures.
+ */
+async function settle(context, found) {
+  let { name: file, origin } = found;
+  const held = await context.campaign.readFile(file);
+  if (held !== null && held !== found.text) {
+    const tag = String(found.entry.campaign || 'earlier').slice(0, 6);
+    const dot = file.lastIndexOf('.');
+    const renamed = dot >= 0 ? `${file.slice(0, dot)}-${tag}${file.slice(dot)}` : `${file}-${tag}`;
+    origin = { ...origin, renamed: `the workspace already has a different ${file}` };
+    file = renamed;
+  }
+  return [file, found.text, origin];
+}
+
+/**
+ * This campaign's own file for a name: exact, or by stem when it has no extension.
+ *
+ * The viewer names a structure without its extension and a handed-over file is
+ * stored with one, so without this the scene's own name missed the workspace,
+ * went to the library and found an earlier campaign's file of the same name --
+ * which then replaced the one on screen.
+ */
+async function workspaceName(context, asked) {
+  if (await context.campaign.hasFile(asked)) return asked;
+  if (STRUCTURE_SUFFIX.test(asked)) return null;
+  const wanted = asked.toLowerCase();
+  const hits = (await context.campaign.listFiles())
+    .map((file) => file.name)
+    .filter((file) => STRUCTURE_SUFFIX.test(file) && stemOf(file.toLowerCase()) === wanted);
+  hits.sort((a, b) => STRUCTURE_ORDER.indexOf(a.slice(a.lastIndexOf('.')).toLowerCase())
+                    - STRUCTURE_ORDER.indexOf(b.slice(b.lastIndexOf('.')).toLowerCase()));
+  return hits.length ? hits[0] : null;
+}
+
+async function nothingIn(context, only, file) {
+  const have = (await libraryOf(context)).filter((entry) => entry.campaign === only.id)
+    .map((entry) => entry.name);
+  let message = `campaign ${only.id} has no structure called '${file}'.`;
+  message += have.length
+    ? ` It has: ${have.slice(0, 15).join(', ')}.`
+    : ' It left no structure files; read_record with campaign shows its jobs.';
+  return message;
+}
+
+/** Never a bare refusal: say what there is instead. */
+async function nothingNamed(context, file) {
+  const have = (await context.campaign.listFiles()).map((f) => f.name).sort();
+  const library = await libraryOf(context);
+  let message = `there is no structure called '${file}'.`;
+  message += have.length
+    ? ` This campaign's workspace has: ${have.slice(0, 12).join(', ')}.`
+    : " This campaign's workspace is empty.";
+  if (library.length) {
+    const results = library.filter((entry) => entry.source === 'result');
+    const names = [...results, ...library].slice(0, 12)
+      .map((entry) => `${entry.name} (${entry.source})`).join(', ');
+    message += ` You can also open any of these by name, and list_library shows them all: ${names}. `
+      + 'list_campaigns finds an earlier campaign by what it was about.';
+  } else {
+    message += ' Nothing is in the library either, so open a pdb_id or run a design first.';
+  }
+  return message;
+}
+
+/** What a campaign says about itself, for a `query` to look through. */
+function campaignText(entry) {
+  const state = entry.state;
+  const texts = [entry.id, entry.title, state.goal];
+  for (const [file, record] of Object.entries(resultsOf(entry))) texts.push(file, record.note);
+  for (const note of state.notes || []) texts.push(note.text);
+  return texts;
+}
+
+/** A campaign as the overview shows it: enough to tell which one is meant. */
+function campaignRow(entry) {
+  const state = entry.state;
+  const results = Object.keys(resultsOf(entry));
+  const row = {
+    campaign: entry.id, title: entry.title, goal: String(state.goal || '').slice(0, 240),
+    status: state.status || '', when: whenOf(state.updated || entry.at),
+    results: results.slice(0, 8), result_count: results.length,
+    files: (state.file_index || []).length,
+    jobs: (state.jobs || []).slice(0, 12),
+    notes: Number(state.note_count || (state.notes || []).length || 0),
+  };
+  if (results.length > 8) row.results_not_shown = results.length - 8;
+  if (state.error) row.error = String(state.error).slice(0, 200);
+  return row;
+}
+
+/** An earlier campaign, read back: what it was asked, what it knew, what it left. */
+async function recallCampaign(context, entry) {
+  const state = entry.state;
+  let notes = (state.notes || []).map((note) => `[${note.kind}] ${note.text}`).join('\n\n');
+  // The newest notes decide the most, so it is the start that goes.
+  if (notes.length > NOTES_CHARS) notes = `…earlier notes cut…\n\n${notes.slice(-NOTES_CHARS)}`;
+  let words = String((await context.lastWords(entry.id)) || '');
+  if (words.length > LAST_WORDS_CHARS) words = `${words.slice(0, LAST_WORDS_CHARS)} …`;
+  const results = Object.entries(resultsOf(entry)).map(([file, record]) => {
+    const kept = { file };
+    for (const [key, value] of Object.entries(record)) {
+      if (['name', 'download', 'at', 'bytes'].includes(key)) continue;
+      if (value === null || value === undefined || value === '') continue;
+      if (typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length) continue;
+      kept[key] = value;
+    }
+    return kept;
+  });
+  return {
+    campaign: entry.id, title: entry.title, read_only: true,
+    goal: String(state.goal || '').slice(0, 1500),
+    status: state.status || '', when: whenOf(state.updated || entry.at),
+    error: String(state.error || '').slice(0, 300),
+    spent: state.spent || {},
+    last_words: words,
+    notes,
+    jobs: state.jobs || [],
+    scans: state.scans || [],
+    results,
+    files: (state.file_index || []).map((file) => file.name).sort(),
+    how: 'its files open with open_structure (file, campaign); its jobs with open_structure '
+      + '(job, design) or job_status; nothing here has been copied into this campaign',
+  };
+}
+
 body('open_structure', async (context, args) => {
-  const [file, text] = await loadStructure(context, args);
+  const [file, text, origin] = await loadStructure(context, args);
   const written = await context.campaign.writeFile(file, text);
   const summary = ACTIONS.summary({ structure: { text, name: written } });
-  return { file: written, bytes: text.length, ...summary };
+  const out = { file: written, bytes: text.length, ...summary };
+  if (origin) out.from = origin;
+  return out;
 });
 
-body('list_library', async (context) => {
+body('list_library', async (context, args) => {
   const mine = (await context.campaign.listFiles()).map((f) => f.name).sort();
   // The library on a laptop is other campaigns' directories plus the sample
   // and cache folders. Here it is the other campaigns this account has in this
   // browser -- which is the part that matters, because "the ring from last
   // time" is almost always in one of them.
-  const shelf = await context.library();
-  return {
+  const only = await resolveCampaign(context, args.campaign);
+  const query = String(args.query || '').trim();
+  const limit = limitOf(args.limit, LIBRARY_SHOWN, LIBRARY_MAX);
+  const self = Boolean(only && only.self);
+  const entries = self ? [] : (await libraryOf(context)).filter((entry) =>
+    (!only || entry.campaign === only.id) && mentions(query, entry.name, entry.note, entry.where));
+  // A published result is the thing somebody stood behind, so it leads: a
+  // campaign that left sixty working files must not push another campaign's one
+  // real design off the end of the list. Stable, so newest stays first.
+  const ordered = entries.map((entry, index) => [entry, index])
+    .sort((a, b) => ((LIBRARY_ORDER[a[0].source] ?? 2) - (LIBRARY_ORDER[b[0].source] ?? 2))
+                    || (a[1] - b[1]))
+    .map(([entry]) => entry);
+  const shelf = ordered.slice(0, limit).map(libraryRow);
+  const out = {
     workspace: mine,
-    library: shelf.slice(0, 60),
+    library: shelf,
+    total: ordered.length,
     how: 'open_structure with file set to any of these names copies it into this '
-      + "campaign's workspace; the extension is optional",
-    note: shelf.length ? '' : 'nothing from earlier campaigns is in this browser. A '
-      + 'campaign run on another machine is not reachable from here.',
+      + "campaign's workspace; the extension is optional. Add campaign when the same "
+      + 'name is in more than one',
   };
+  if (ordered.length > shelf.length) {
+    out.more = `${ordered.length - shelf.length} more not shown; narrow it with campaign or `
+      + 'query, or raise limit';
+  }
+  if (self) out.note = "that is this campaign: its own files are the workspace above";
+  else if (!ordered.length && !query && !only) {
+    out.note = 'nothing from earlier campaigns is in this browser. A campaign run on another '
+      + 'machine is not reachable from here.';
+  }
+  return out;
+});
+
+body('list_campaigns', async (context, args) => {
+  const query = String(args.query || '').trim();
+  const limit = limitOf(args.limit, CAMPAIGNS_SHOWN, CAMPAIGNS_MAX);
+  const rows = (await earlierCampaigns(context))
+    .filter((entry) => !query || mentions(query, ...campaignText(entry)))
+    .map(campaignRow);
+  const out = {
+    campaigns: rows.slice(0, limit),
+    total: rows.length,
+    this_campaign: context.campaign.state.id,
+    how: 'read_record with campaign set to an id reads what it concluded; list_library '
+      + 'with campaign lists its files; open_structure with file and campaign opens one',
+  };
+  if (rows.length > limit) out.more = `${rows.length - limit} more not shown; narrow it with query`;
+  if (!rows.length) {
+    out.note = query ? 'no earlier campaign matches that'
+      : 'this browser has no earlier campaigns. A campaign run on another machine is not '
+        + 'reachable from here.';
+  }
+  return out;
 });
 
 // What is on the viewer's screen now, as the viewer last said. The schema and
@@ -705,6 +1071,43 @@ body('crop_structure', async (context, args) => {
     file: written, atoms: cropped.atoms, residues: cropped.residues,
     spans: cropped.spans, site: cropped.site,
   };
+});
+
+/** `calmodulin-no-ca.pdb`. The same rule as `_stripped_name` in agent_tools.py. */
+function strippedName(source, ligands) {
+  const said = ligands.map((value) => value.replace(/[^A-Za-z0-9]+/g, '').toLowerCase())
+    .filter(Boolean).slice(0, 3);
+  return `${source.replace(/\.[^.]*$/, '')}-no-${said.join('-') || 'ligand'}.pdb`;
+}
+
+body('strip_ligand', async (context, args) => {
+  const source = name(args.file);
+  const ligands = names(args.ligand);
+  if (!ligands.length) {
+    throw new ToolError('say which ligand to remove, by name -- `CA` -- or as `A-149`. '
+      + 'Nothing is removed that was not named.');
+  }
+  const out = name(args.name || strippedName(source, ligands));
+  if (out === source) {
+    throw new ToolError(`\`${out}\` is the file this copy is made from, and a copy that `
+      + 'replaced its source would leave no holo to compare it with. Give it another name.');
+  }
+  const { pdb, ...done } = ACTIONS.strip({
+    structure: { text: await readText(context, source), name: source }, ligand: ligands,
+  });
+  const written = await context.campaign.writeFile(out, await carry(context, pdb, source));
+  return { file: written, from: source, ...done };
+});
+
+body('sequence_identity', async (context, args) => {
+  const one = name(args.file_a);
+  const two = name(args.file_b);
+  return ACTIONS.identity({
+    a: { text: await readText(context, one), name: one },
+    b: { text: await readText(context, two), name: two },
+    chain_a: String(args.chain_a || '').trim(),
+    chain_b: String(args.chain_b || '').trim(),
+  });
 });
 
 body('make_backbone', async (context, args) => {
@@ -1070,7 +1473,28 @@ function weightOf(value, what) {
   return weight;
 }
 
+/**
+ * What to say to a hosted call that names a runner. There is one out here, and a
+ * name that is not it was being dropped on the floor and the job queued on the
+ * GPU anyway, with the reply saying `runner: 'cloud'` as though that were what
+ * had been asked for. Bob named `ligandmpnn` -- a runner on a copy somebody runs
+ * on their own machine -- and read the reply as that runner having failed.
+ */
+function refuseRunnerHere(runner) {
+  const named = String(runner || '').trim().toLowerCase();
+  if (!named || named === 'cloud' || named === 'ec2') return;
+  const ligand = named === 'ligandmpnn'
+    ? ' `ligandmpnn` is a runner on a copy of proteinCAD that somebody runs on their '
+      + 'own machine, where it chooses sequences and does not fold them. Here LigandMPNN '
+      + 'is a `sequencer`, not a runner: name `sequencer: "ligandmpnn"`, leave `runner` '
+      + 'out, and it chooses the sequence on the GPU in the same job that checks the fold.'
+    : ' Leave `runner` out.';
+  throw new ToolError(`\`${named}\` is not a runner on the hosted deployment. There is `
+    + `one, \`cloud\`, which is the GPU.${ligand}`);
+}
+
 body('fold_design', async (context, args) => {
+  refuseRunnerHere(args.runner);
   const settings = {
     numDesigns: Number(args.num_designs) || 8,
     foldTop: Number(args.fold_top) || 2,
@@ -1651,6 +2075,12 @@ body('gpu_status', async (context) => {
     ...state,
     note: 'this is the shared hosted GPU. It starts itself when a job is queued and stops '
       + 'itself after its idle window, so there is nothing to start or stop by hand. '
+      // `absent` on a model meant two opposite things for a long time. Said here, in
+      // the reply, because the model reading it will not have read the history.
+      + 'A model that reads `absent` in `models` is either not published to the weights '
+      + 'bucket (a job that needs it fails) or published and simply not fetched yet '
+      + '(fetched on first use; nothing to do): read `models[].availability` for which, '
+      + 'and `ligandmpnn_status` for whether LigandMPNN can run now. '
       + 'Which card it starts follows the job: submitting a design for an engine this '
       + 'machine cannot run starts one that can, if the deployment offers one.'
       + (blocked.length
@@ -1830,6 +2260,45 @@ body('switch_evidence', async (context, args) => {
   return ACTIONS.switch_evidence(request);
 });
 
+// Also not a `geometryTool`: two states and every prediction of them, like
+// `switch_evidence`. The keys are hand-written here and read in Python there,
+// so they are the drift to watch: `tools/check_agent.py` sends one request
+// through both and compares the replies key by key.
+body('coupling_plan', async (context, args) => {
+  const load = async (entry, index, what) => {
+    const file = name(entry && entry.file);
+    const row = {
+      ...(entry || {}),
+      structure: { text: await readText(context, file), name: file },
+    };
+    delete row.file;
+    if (what && !row.name) row.name = `${(entry && entry.condition) || what}-${index + 1}`;
+    return row;
+  };
+  const list = async (rows, what) => {
+    const out = [];
+    const given = Array.isArray(rows) ? rows : [];
+    for (let i = 0; i < given.length; i++) out.push(await load(given[i], i, what));
+    return out;
+  };
+  const request = {
+    states: await list(args.states, ''),
+    predictions: await list(args.predictions, 'prediction'),
+    ion: args.ion,
+  };
+  // Passed through only when given, and never coerced or defaulted: `r0`,
+  // `reach` and `kd_tolerance_fold` have no defaults and the action refuses
+  // each by name, so sending an empty one here would answer for it -- and
+  // would answer differently from the Python tool, which sends nothing.
+  for (const key of ['across', 'hold_still', 'r0', 'reach', 'kd_tolerance_fold',
+    'label_sites', 'cutoff', 'shell_clearance', 'buried_sasa', 'min_samples', 'limit']) {
+    if (args[key] !== undefined && args[key] !== null && args[key] !== '') {
+      request[key] = args[key];
+    }
+  }
+  return ACTIONS.coupling_plan(request);
+});
+
 body('site_competition', async (context, args) => {
   const closed = name(args.file);
   const request = {
@@ -1906,6 +2375,26 @@ geometryTool('place_ion', (args) => ({
   },
   output: (source) =>
     `${source.replace(/\.[^.]*$/, '')}-${String(args.ion || 'ion').toLowerCase()}.pdb`,
+}));
+
+geometryTool('stereochemistry', (args) => ({
+  action: 'stereochemistry',
+  request: {
+    // `interface` is passed through untouched: the action reads and refuses its
+    // own shape, so a half written wrongly is refused in the same words on both
+    // sides. The thresholds go through only when given, because every one of
+    // them has a default in the core and sending an empty one would answer for
+    // it -- and would answer differently from the Python tool, which sends
+    // nothing. `backends` is NOT sent: the page cannot run a binary or a Python
+    // library, and the action says so itself.
+    ...(args.interface === undefined || args.interface === null || args.interface === ''
+      ? {} : { interface: args.interface }),
+    ...Object.fromEntries(['min_overlap', 'bond_separation', 'buried_atom_sasa',
+      'hbond_distance', 'cis_limit', 'twist_limit', 'eclipsed_limit', 'limit']
+      .filter((key) => args[key] !== undefined && args[key] !== null && args[key] !== '')
+      .map((key) => [key, args[key]])),
+  },
+  output: null,
 }));
 
 geometryTool('metal_site', (args) => ({
@@ -2139,4 +2628,8 @@ body('record_note', async (context, args) => {
   return { recorded: true, kind, notes: context.campaign.state.note_count };
 });
 
-body('read_record', async (context) => context.campaign.digest());
+body('read_record', async (context, args) => {
+  const earlier = await resolveCampaign(context, args.campaign);
+  if (!earlier || earlier.self) return context.campaign.digest();
+  return recallCampaign(context, earlier);
+});

@@ -86,6 +86,36 @@ export function signedIn() {
 }
 
 /**
+ * The Cognito subject: a stable id for this account, or '' when signed out.
+ *
+ * Used to key the agent's campaigns in IndexedDB, so two people sharing a
+ * browser keep separate sets of them and signing out hides yours rather than
+ * merging it with the next person's. The subject rather than the email
+ * because it does not change when an address does, and because it is not
+ * worth writing somebody's address into a database key.
+ */
+export function subject() {
+  return (session && session.who && session.who.sub) || '';
+}
+
+/**
+ * The refresh token, for handing to a copy of proteinCAD on your own machine.
+ *
+ * The one place anything is allowed to read this, and it exists for one
+ * purpose: the design agent runs locally -- its API key is a credential and a
+ * static page cannot hold one -- so to use this deployment's GPU it has to be
+ * able to sign in as you. The alternative is a browser flow with a registered
+ * localhost callback, which this user pool does not have.
+ *
+ * It is handed to the person, never sent anywhere by this page. It goes to the
+ * clipboard on an explicit click and from there into a server they are running
+ * themselves. See cloudSection in ui/agent.js for the other end.
+ */
+export function refreshToken() {
+  return (session && session.refresh) || '';
+}
+
+/**
  * A token to send, refreshing it first if it is about to expire.
  *
  * Returns '' rather than throwing when nobody is signed in: an unauthenticated

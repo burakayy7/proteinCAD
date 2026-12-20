@@ -190,6 +190,20 @@ export class Structure {
     this.radius = Math.sqrt(r2);
   }
 
+  /**
+   * Amino acids and nucleotides only. `residueCount` is every residue the file
+   * has, waters and ligands included, which is not how big a protein is: 1UBQ
+   * is 76 residues, not 134.
+   */
+  polymerCounts() {
+    let protein = 0, nucleic = 0;
+    for (const res of this.residues) {
+      if (res.kind === Kind.PROTEIN) protein++;
+      else if (res.kind === Kind.NUCLEIC) nucleic++;
+    }
+    return { protein, nucleic };
+  }
+
   /** Counts used by the UI: { protein, nucleic, water, ion, ligand, hydrogens }. */
   stats() {
     const out = { protein: 0, nucleic: 0, water: 0, ion: 0, ligand: 0, hydrogens: 0 };

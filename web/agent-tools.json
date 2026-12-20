@@ -24,7 +24,7 @@
     },
     {
       "name": "open_structure",
-      "description": "Load a structure into the campaign workspace and describe what is in it:\nchains, how long each one is, its sequence, helix and sheet content, ligands.\nGive either a PDB id (fetched from the RCSB and cached), a design that a job\nproduced, or the name of a file already in the workspace. Everything else that\ntakes a `file` takes the name this returns.",
+      "description": "Load a structure into the campaign workspace and describe what is in it:\nchains, how long each one is, its sequence, helix and sheet content, ligands.\nGive a PDB id (fetched from the RCSB and cached), a design that a job\nproduced, or the name of a file: one already in the workspace, or one an\nearlier campaign made (`list_library` and `list_campaigns` find them).\n\nA file taken from an earlier campaign comes back with `from`: whose it was,\nwhat kind of file, the note its author left on it and the job that made it.\nRead that before building on it -- a result can be published as a diagnostic, an\nunsequenced backbone or a failed attempt, and the note says which. Two earlier\ncampaigns can each have a file of the same name; `campaign` says whose you mean.\nEverything else that takes a `file` takes the name this returns.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -34,11 +34,22 @@
           },
           "file": {
             "type": "string",
-            "description": "A file already in the workspace"
+            "description": "A file in the workspace, or the name of one an earlier campaign made"
+          },
+          "campaign": {
+            "type": "string",
+            "description": "With `file`: the earlier campaign to take it from -- its id (or the start of it), or a few words of its title. Use it when the name alone could be two files, or to be sure whose it is"
           },
           "job": {
-            "type": "integer",
-            "description": "Open a result of this design job"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Open a result of this design job. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "design": {
             "type": "integer",
@@ -50,10 +61,41 @@
     },
     {
       "name": "list_library",
-      "description": "Every structure you can open by name without being handed it: what this\ncampaign already has, the results and working files of earlier campaigns on\nthis server, and the sample and cache directories. Read it before asking anyone\nto find a file for you -- if the person says \"the ring from last time\" or the\nscene names a structure, it is almost certainly in here.",
+      "description": "Every structure you can open by name without being handed it: what this\ncampaign already has, the results and working files of earlier campaigns on\nthis server, and the sample and cache directories. Results come first, newest\nfirst, each with the note its author left on it and the job that made it.\nRead it before asking anyone to find a file for you -- if the person says \"the\nring from last time\" or the scene names a structure, it is almost certainly in\nhere. `campaign` lists one earlier campaign's files only; `query` keeps the\nones whose name, note or campaign matches every word.",
       "parameters": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "campaign": {
+            "type": "string",
+            "description": "Only this earlier campaign's files: its id (or the start of it), or a few words of its title"
+          },
+          "query": {
+            "type": "string",
+            "description": "Only files whose name, note or campaign title contains every one of these words"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "How many to list, up to 200 (default 60)"
+          }
+        }
+      },
+      "cost": "none"
+    },
+    {
+      "name": "list_campaigns",
+      "description": "The earlier campaigns on this server: what each was asked, how it ended,\nwhen, and what it left behind (its results, its jobs, how many notes it wrote).\nNewest first. Use it when the person refers to earlier work -- \"the previous\nrun\", \"what we did yesterday\", \"the rotor from the EMD-25575 attempt\", \"job 7\" --\nand you need to find which campaign they mean. Then `read_record` with\n`campaign` reads what it concluded and why, `list_library` with `campaign`\nlists its files, and `open_structure` with `file` and `campaign` brings one in.\n`query` keeps the campaigns whose title, goal, notes or result names contain\nevery one of its words.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Only campaigns that mention every one of these words"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "How many to list, up to 100 (default 25)"
+          }
+        }
       },
       "cost": "none"
     },
@@ -205,6 +247,71 @@
         "required": [
           "file",
           "site"
+        ]
+      },
+      "cost": "none"
+    },
+    {
+      "name": "strip_ligand",
+      "description": "Write a copy of a structure with the ligands you name taken out, and nothing else\nchanged: `CA` removes every calcium, `A-149` or `A-CA-149` removes that one. This is how to\nmake the ion-free half of a holo/apo pair. Every line of the polymer comes back exactly as\nit was -- alternate conformers, occupancies and B-factors included -- and the copy is read\nback and compared with its source, so a copy whose polymer differs by one atom is refused\ninstead of written. The reply says what was removed and where it was, and what is still in\nthe file. Polymer residues, and anything you did not name, are never touched.\n\n`crop_structure` with `include_ligands: false` is not a substitute: it rewrites the file\nfrom the parsed structure and drops alternate conformers (cropping all of 1CLL lost three\npolymer atoms), so a pair made that way differs by more than the ion. PDB files only.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "A PDB file in the workspace"
+          },
+          "ligand": {
+            "description": "What to remove: `CA`, `HEM`, `HOH` (every residue of that name), or one residue as `A-149` or `A-CA-149`.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call the copy (default `<file>-no-<ligand>.pdb`)"
+          }
+        },
+        "required": [
+          "file",
+          "ligand"
+        ]
+      },
+      "cost": "none"
+    },
+    {
+      "name": "sequence_identity",
+      "description": "How much of one structure's sequence is the same as another's, position for position:\na design against its parent, or one design against another. Residues are paired by the number\nthe files give them, so it is exact for anything made from the other by sequence design or\npartial diffusion, and it refuses -- rather than aligns -- two chains that are neither\nnumbered alike nor the same length. Free, and instant. The reply carries the identity, the\npositions that differ, and what to make of it; chains are paired by id unless you name them.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_a": {
+            "type": "string",
+            "description": "The parent, or the first design"
+          },
+          "file_b": {
+            "type": "string",
+            "description": "The design, or the second"
+          },
+          "chain_a": {
+            "type": "string",
+            "description": "Only this chain of the first; the second's chain is the same unless `chain_b` says otherwise"
+          },
+          "chain_b": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_a",
+          "file_b"
         ]
       },
       "cost": "none"
@@ -459,8 +566,15 @@
         "type": "object",
         "properties": {
           "job": {
-            "type": "integer",
-            "description": "A backbone job"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "A backbone job. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "design": {
             "type": "integer",
@@ -484,7 +598,15 @@
         "type": "object",
         "properties": {
           "job": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "design": {
             "type": "integer",
@@ -670,7 +792,8 @@
             "description": "Models per design (default 20). It is multiplied by the number of designs, so the hosted API lowers it to hold the total down."
           },
           "runner": {
-            "type": "string"
+            "type": "string",
+            "description": "Which runner, on a copy of proteinCAD that someone runs themselves: `design_catalogue` lists them. Leave it out on the hosted site, which has one (`cloud`) and refuses any other name. LigandMPNN is chosen with `sequencer`, not here; the `ligandmpnn` runner is a local one that picks sequences and does not fold them."
           }
         }
       },
@@ -687,8 +810,15 @@
             "description": "A workspace file to score: a design, a structure you opened, an assembly you built"
           },
           "job": {
-            "type": "integer",
-            "description": "Instead of `file`: a job whose design to score. A `fold` job, normally -- its output has a sequence"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Instead of `file`: a job whose design to score. A `fold` job, normally -- its output has a sequence. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "design": {
             "type": "integer",
@@ -773,8 +903,15 @@
         "type": "object",
         "properties": {
           "job": {
-            "type": "integer",
-            "description": "A job whose design to predict"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "A job whose design to predict. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "design": {
             "type": "integer",
@@ -983,8 +1120,15 @@
                   "description": "A workspace structure"
                 },
                 "job": {
-                  "type": "integer",
-                  "description": "Or a job ..."
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "description": "Or a job .... The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
                 },
                 "design": {
                   "type": "integer",
@@ -1151,7 +1295,15 @@
         "type": "object",
         "properties": {
           "job": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           }
         },
         "required": [
@@ -1180,7 +1332,15 @@
         "type": "object",
         "properties": {
           "job": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           }
         },
         "required": [
@@ -1196,7 +1356,15 @@
         "type": "object",
         "properties": {
           "job": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "scan": {
             "type": "string"
@@ -1220,8 +1388,15 @@
             "description": "A workspace file to publish, e.g. a ring from make_ring"
           },
           "job": {
-            "type": "integer",
-            "description": "Or a design job to take a result from"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Or a design job to take a result from. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           },
           "design": {
             "type": "integer",
@@ -1721,6 +1896,195 @@
         "required": [
           "states",
           "predictions"
+        ]
+      },
+      "cost": "cpu"
+    },
+    {
+      "name": "stereochemistry",
+      "description": "Is the backbone strained, do atoms sit on top of each other, and is\nanything buried with nothing to bond to? The check a reviewer makes first, and\nthe one this build had no answer for. Free of GPU, no approval.\n\nREAD THIS BEFORE QUOTING ANYTHING FROM IT. There is no MolProbity and no Phenix\nin this build, so there is **no clashscore, no Ramachandran outlier percentage\nand no rotamer outlier percentage** in the reply, and those words are not used.\nA clashscore is defined over explicit hydrogens that `reduce` adds and radii\nthat come with `probe`; an outlier is defined against reference distributions\nover thousands of deposited structures. Neither is here. What IS here is the\ngeometry those definitions are computed from:\n\n    torsions     phi, psi, omega and chi1-chi4, measured. Flagged only where a\n                 flag needs no reference data: a cis or twisted peptide bond, a\n                 positive phi at a non-glycine, a chi1 off every staggered\n                 position. Every threshold is echoed and every one is a\n                 convention, not a measurement.\n    overlaps     non-bonded heavy atoms whose van der Waals spheres overlap by\n                 more than `min_overlap`, as a count and per 1000 atoms. Ions\n                 are excluded (a metal sits closer than any van der Waals sum to\n                 what coordinates it -- that is `metal_site`'s question), and\n                 polar pairs at hydrogen-bonding distance are listed apart\n                 rather than counted, because a hydrogen bond overlaps those\n                 spheres by construction.\n    buried       nitrogens and oxygens that are buried and have no partner of\n    unsats       the opposite kind nearby. The backbone half reads the same\n                 Kabsch & Sander hydrogen bonds the secondary-structure\n                 assignment computes, not a second criterion.\n\n`interface: {between, and}` is the question a hinge poses: two selections, as\n`measure_interface` takes them, and the buried polars split into the ones buried\nwherever they are and the ones buried BY THE CLOSURE -- exposed when the other\nlobe is taken away. Those are the ones the closed state pays for, and the ones\na reviewer asks about first.\n\n`backends` says what the canonical numbers would need and reports each absent\nwith the one command that would get it: `probe` or `phenix.molprobity` for a\nclashscore, PyRosetta for interface dG and its own buried unsats. **Nothing is\nsubstituted while a backend is absent.** Neither has ever run in this project.\n\nTHE TRAP, and it is the reason to read `side_chains` first: a backbone with no\nside chains cannot fail a side-chain test. Every design engine here returns\npoly-glycine, so a design before `fold_design` has no chi angles, no side-chain\npolars and almost nothing to overlap -- and a reply full of zeros reads as a\npass. The reply says NOTHING TO CHECK instead, and the verdict leads with it.\nRun this after sequence design, and on the predicted structure rather than on\nthe backbone, if you want it to mean anything.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The workspace file to measure"
+          },
+          "interface": {
+            "type": "object",
+            "description": "Two halves, to ask which polars are buried by the closure.",
+            "properties": {
+              "between": {
+                "type": "string",
+                "description": "One half, as a selection (`resi 1-75`)"
+              },
+              "and": {
+                "type": "string",
+                "description": "The other half"
+              }
+            },
+            "required": [
+              "between",
+              "and"
+            ]
+          },
+          "min_overlap": {
+            "type": "number",
+            "description": "How far two van der Waals spheres may overlap before the pair is listed, in angstroms. Default 0.4, a convention."
+          },
+          "bond_separation": {
+            "type": "number",
+            "description": "Atoms this many bonds apart or fewer are a molecule, not a clash. Default 3."
+          },
+          "buried_atom_sasa": {
+            "type": "number",
+            "description": "Solvent-accessible area below which an atom is buried, square angstroms. Default 1.0."
+          },
+          "hbond_distance": {
+            "type": "number",
+            "description": "Heavy-atom distance inside which a polar pair counts as bonded, angstroms. Default 3.2."
+          },
+          "cis_limit": {
+            "type": "number",
+            "description": "How far omega may sit from zero and still be cis, degrees. Default 30."
+          },
+          "twist_limit": {
+            "type": "number",
+            "description": "How far omega may sit from planar before the bond is called twisted. Default 30."
+          },
+          "eclipsed_limit": {
+            "type": "number",
+            "description": "How far chi1 may sit from a staggered position before it is called eclipsed. Default 30."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Rows per list. Default 40; counts are over all of it."
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "cost": "cpu"
+    },
+    {
+      "name": "coupling_plan",
+      "description": "How this design would be TESTED, with binding and motion measured as one\nevent rather than observed separately. For an ion-gated hinge, after\n`metal_site` and `switch_evidence`: those two passing is exactly the result that\nreads as coupling and is not -- a protein that binds zinc and a protein that\nhinges are two findings. Free of GPU, no approval.\n\nIt returns two kinds of thing and never lets them be read as one kind:\n\nCOMPUTED, from the predictions already in the workspace. Which residue pairs\nacross the hinge would report the motion as a distance change a dye pair could\nsee, and which would not, with the reason. Per condition it gives the RANGE of\nr over the samples and the range of transfer efficiency 1/(1 + (r/r0)^6) -- a\nrange, never a single value, because a single value is what a population\nmeasurement is not. `separable` is true only when the two conditions' widened\nefficiency intervals do not touch, and when they touch the overlap is reported\ninstead: the pessimistic reading, the same discipline as `switch_evidence`\nreturning the worse state's number. It also picks a CONTROL pair inside\n`hold_still` that must NOT separate, and lists the donor-disrupting mutant's\nsequence and the two predictions it needs.\n\nNOT COMPUTED: `controls`, the measurements a bench scientist has to make, every\nrow marked `required_not_run` -- binding by a method that is not this readout,\nthe same protein apo and with metal, the mutant, chelator reversal and\nre-addition, unfolding, aggregation, and whether the metal acts on the dyes.\n`decision_rule` says coupling may be claimed only when all of those hold\ntogether, including that the titration's apparent constant agrees with the\nindependent binding constant within `kd_tolerance_fold`.\n\nTHREE NUMBERS ARE REQUIRED AND HAVE NO DEFAULT, because each moves every result\nthat depends on it: `r0`, the Forster distance of the dye pair you mean to use,\nin angstroms; `reach`, how far the dye can sit from the residue it is attached\nto, which is the whole allowance for the C-beta proxy; and\n`kd_tolerance_fold`, the agreement you will accept between the two binding\nconstants -- set before the titration, not after. A dye pair BY NAME is refused\nrather than looked up: this build ships no dye table and nothing has read one\ninto it, the same refusal `metal_site` makes for an ion it has no parameters\nfor.\n\n`across` and `hold_still` are required too. A pair that does not span `across`\nis two residues on one lobe, which move together; the control pair comes out of\n`hold_still` and is the one control this tool can place for you.\n\nWhat it cannot do is the point. There are no populations in it -- the real\nmeasurement is a distance distribution over many molecules and what this has is\na handful of predicted structures, so `separable` means those widened ranges do\nnot touch and nothing more. No affinity, no free energy, nothing about whether\nthe metal binds, and no claim whatever that the mutant loses the site: that is\nthe PRE-REGISTERED PREDICTION of the experiment. The reply is a checklist for a\nbench scientist to review, not a validated protocol, and it says so in\n`not_computed` every time.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "array",
+            "description": "The two designed endpoints, as `switch_evidence` takes them. One must hold the ion and the other must not.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "What this state is called, e.g. `closed`"
+                },
+                "file": {
+                  "type": "string",
+                  "description": "A workspace file holding it"
+                }
+              },
+              "required": [
+                "name",
+                "file"
+              ]
+            }
+          },
+          "predictions": {
+            "type": "array",
+            "description": "Structures predicted FROM THE DESIGNED SEQUENCE, several per condition. Every distance here is measured in these, never in the two designed backbones. Exactly two conditions, one expecting each state.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "condition": {
+                  "type": "string",
+                  "description": "What this was predicted under, e.g. `zinc` or `apo`"
+                },
+                "expect": {
+                  "type": "string",
+                  "description": "The name of the state this condition is meant to produce"
+                },
+                "file": {
+                  "type": "string",
+                  "description": "A workspace file"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "A label for this sample. Optional."
+                }
+              },
+              "required": [
+                "condition",
+                "expect",
+                "file"
+              ]
+            }
+          },
+          "ion": {
+            "type": "string",
+            "description": "The metal, as `metal_site` takes it: `ZN`, or one of several as chain-name-number (`A-ZN-301`). It is what says which state is the bound one."
+          },
+          "across": {
+            "type": "string",
+            "description": "One side of the hinge, as a selection (`resi 1-75`) -- the same argument `metal_site` takes. A reporter pair is a pair that spans it. Required."
+          },
+          "hold_still": {
+            "type": "string",
+            "description": "The lobe that does not move, as a selection. The control pair that must NOT separate comes out of it. Required."
+          },
+          "r0": {
+            "type": "number",
+            "description": "Forster distance of your dye pair, in angstroms. REQUIRED, no default; a pair named instead of measured is refused."
+          },
+          "reach": {
+            "type": "number",
+            "description": "How far the dye can sit from its residue, in angstroms: linker plus accessible volume. REQUIRED, no default. Each condition's range is widened by it before anything is called separable."
+          },
+          "kd_tolerance_fold": {
+            "type": "number",
+            "description": "Agreement required between the FRET titration's apparent constant and the independent binding constant, as a fold difference. REQUIRED, no default."
+          },
+          "label_sites": {
+            "type": "array",
+            "description": "A pair you have already chosen, as two residue labels (`[\"A42\", \"A118\"]`). Checked against the same rejections and refused with the reason if it is a donor, inside the shell, buried, or on one lobe.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cutoff": {
+            "type": "number",
+            "description": "Furthest a donor may be from the ion, in angstroms. Default 3.0, as `metal_site`."
+          },
+          "shell_clearance": {
+            "type": "number",
+            "description": "How far from the ion a label must sit, in angstroms. Default 8, an assumption."
+          },
+          "buried_sasa": {
+            "type": "number",
+            "description": "Side-chain surface below which a residue is too buried to label, square angstroms. Default 20, an assumption."
+          },
+          "min_samples": {
+            "type": "number",
+            "description": "Samples per condition below which no range is read as a range. Default 3."
+          },
+          "limit": {
+            "type": "number",
+            "description": "How many reporter pairs to list. Default 12; the ranking is over every candidate either way."
+          }
+        },
+        "required": [
+          "states",
+          "predictions",
+          "ion",
+          "across",
+          "hold_still",
+          "r0",
+          "reach",
+          "kd_tolerance_fold"
         ]
       },
       "cost": "cpu"
@@ -2459,10 +2823,15 @@
     },
     {
       "name": "read_record",
-      "description": "Read the campaign record back: the goal, what has been spent, every note\nwritten so far, the jobs run and the artifacts saved. Read it when you are not\nsure what has already been tried -- that is cheaper than trying it again.",
+      "description": "Read the campaign record back: the goal, what has been spent, every note\nwritten so far, the jobs run and the artifacts saved. Read it when you are not\nsure what has already been tried -- that is cheaper than trying it again.\n\nWith `campaign` it reads an EARLIER campaign's record instead: what it was\nasked, how it ended and its own last words, every note it wrote (its findings,\ndecisions and dead ends are why it did what it did), its jobs, and each result\nwith the note its author left on it. Read that before building on its files or\nrepeating its work. It is read-only, and nothing of it is copied into this\ncampaign until you `open_structure` a file from it.",
       "parameters": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "campaign": {
+            "type": "string",
+            "description": "An earlier campaign: its id (or the start of it), or a few words of its title. `list_campaigns` finds it. Leave out for this campaign's own record"
+          }
+        }
       },
       "cost": "none"
     }

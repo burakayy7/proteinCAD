@@ -6,6 +6,16 @@
 <title>proteinCAD</title>
 <link rel="stylesheet" href="./styles.css">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='11' fill='none' stroke='%234f9dff' stroke-width='3'/><circle cx='16' cy='5' r='4' fill='%23ff7a5c'/></svg>">
+<script>
+// Before the first paint, so a reader who chose light does not get a dark
+// frame first. The key is also written by src/ui/theme.js, which owns it --
+// this is the one place it is duplicated, and only because a module script
+// cannot run early enough to do the job.
+try {
+  var saved = localStorage.getItem('proteincad.theme');
+  if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved;
+} catch (e) { /* storage off: the stylesheet's own default stands */ }
+</script>
 <script type="importmap">
 {
   "imports": {
@@ -49,6 +59,7 @@
   <div class="group right">
     <button id="btn-fit" class="btn ghost" title="Fit view (R)">Fit</button>
     <button id="btn-spin" class="btn ghost" title="Toggle spin">Spin</button>
+    <button id="btn-theme" class="btn ghost" title="Switch between light and dark (L)">Light</button>
     <button id="btn-snapshot" class="btn ghost" title="Save a PNG of the viewport">Snapshot</button>
     <button id="btn-export" class="btn ghost" title="Export the scene as a PDB file">Export</button>
     <a id="btn-docs" class="btn ghost" href="./docs.html" target="_blank" rel="noopener"
@@ -86,6 +97,13 @@
          the site's mobile stylesheet is written against. Hidden until a scan
          has produced a curve. -->
     <div class="strip" id="landscape" hidden></div>
+    <!-- Bob, in the corner of the viewport beside the structure he is talking
+         about. In here rather than in the workspace grid for the same reason
+         the strip above is: the three columns are what the site's mobile
+         stylesheet is written against. He is the near end of the agent -- the
+         far end is the Agent tab on the right, and both drive the one
+         campaign. See src/ui/bob.js. -->
+    <div class="bob" id="bob"></div>
   </section>
 
   <aside class="panel right" id="panel-right">
@@ -94,12 +112,14 @@
         <button class="tab on" data-tab="inspector">Inspect</button>
         <button class="tab" data-tab="design">Design</button>
         <button class="tab" data-tab="motion">Motion</button>
+        <button class="tab" data-tab="agent">Agent</button>
       </div>
       <button class="icon" id="collapse-right" title="Collapse panel">&#8250;</button>
     </div>
     <div class="panel-body" id="inspector"></div>
     <div class="panel-body" id="design" hidden></div>
     <div class="panel-body" id="motion" hidden></div>
+    <div class="panel-body" id="agent" hidden></div>
   </aside>
 </main>
 
@@ -128,6 +148,7 @@
       <dt>Esc</dt><dd>Clear the selection</dd>
       <dt>Backspace</dt><dd>Hide the selection's chains</dd>
       <dt>[ / ]</dt><dd>Collapse or show the side panels</dd>
+      <dt>L</dt><dd>Light or dark theme</dd>
     </dl>
     <p class="dialog-note">Everything else — selections, measuring, designing —
       is in <a href="./docs.html" target="_blank" rel="noopener">the docs</a>.</p>

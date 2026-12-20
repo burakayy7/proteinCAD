@@ -16,7 +16,7 @@ import { readCCP4Stream } from './io/ccp4.js';
 import { DensityMap } from './core/density.js';
 import { emdbId, entryUrl, mapUrl, readEbiEntry } from './io/emdb.js';
 import {
-  GeometricScorer, angleList, axisForMode, descriptors, detectAxis, expectedPeriod,
+  GeometricScorer, angleList, axisForMode, descriptors, detectAxis, expectedPeriod, mechanics,
   guessSplit, riseList, rotationalCase, splitComponents,
 } from './core/landscape.js';
 import {
@@ -24,18 +24,23 @@ import {
 } from './core/opening.js';
 import { writePDB, chainIdsFor, downloadText } from './io/write.js';
 import {
-  compileSelection, countMask, describeSelection, maskForChain, maskForResidue,
+  compileSelection, countMask, describeSelection, expandToResidues, maskForChain,
+  maskForResidue,
 } from './core/selection.js';
+import { MorphError, morphInto, pairStructures, strain } from './core/morph.js';
 import { Kind } from './core/structure.js';
+import { ELEMENT_H } from './core/elements.js';
 import { DesignVolume } from './render/volume.js';
 import {
-  buildEsm3Spec, buildJobSpec, ESM3_MODE_NEEDS, MODE_NEEDS,
-} from './design/spec.js';
+  buildEsm3Spec, buildJobSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec, ligandsIn,
+  ESM3_MODE_NEEDS, MODE_NEEDS, PROTEINA_MODE_NEEDS, dockArchitecture, foldNeeds, parseEntities,
+  sequenceModel, sequencerSettings } from './design/spec.js';
 import { throttle } from './ui/dom.js';
 // Where the server is, and the token to reach it with. Everything under
 // core/, io/ and design/ stays free of this: they are pure and node-testable,
 // and the address of a deployment is not their business.
 import * as api from './api.js';
+import { createJobWatch } from './job-watch.js';
 
 const MAX_STRUCTURES = 200;
 
@@ -74,7 +79,22 @@ export class App {
     this.hotspots = new Map(); // view -> Set of residue indices
     this.volume = null;
     this.jobs = [];
-    this.jobTimer = null;
+    // Which runners the server has, and what each can do, as the server says. Set
+    // by the Design panel when it asks, and read to decide where stage two goes:
+    // see `sequenceModel`. Empty and null until something has been heard.
+    this.runners = [];
+    this.runnerAbilities = null;
+    // Asks the server for that list while the page is open: see job-watch.js.
+    // `jobsSeen` is when it last answered, `jobsSaid` what it answered.
+    this.jobWatch = createJobWatch({
+      refresh: () => this.refreshJobs(),
+      jobs: () => this.jobs,
+      hosted: () => api.hosted(),
+      worthAsking: () => !api.guarded() || api.auth.signedIn(),
+      hidden: () => typeof document !== 'undefined' && document.hidden === true,
+    });
+    this.jobsSeen = 0;
+    this.jobsSaid = '';
     // What is left of the caller's allowance, on a deployment that has one.
     // Null means nobody is counting.
     this.quota = null;
@@ -90,7 +110,10 @@ export class App {
       mode: 'binder',
       // The protocol each engine was last on, so switching away and back is not
       // a reset.
-      lastMode: { rfdiffusion: 'binder', esm3: 'generate' },
+      lastMode: {
+        rfdiffusion: 'binder', esm3: 'generate', proteina: 'binder',
+        rfdiffusion_aa: 'ligand', rfdiffusion3: 'binder',
+      },
       cropRadius: 12,
       lengthMin: 60,
       lengthMax: 100,
@@ -119,14 +142,77 @@ export class App {
       // merging them would let a setting chosen for one engine be sent to the
       // other. Empty means "the plan the protocol brings with it".
       esm3: {},
+      // And for Proteina-Complexa. Empty means its own defaults: a single pass,
+      // and upstream's batch size. The server refuses the searches that need
+      // AlphaFold2 rather than this file hiding them, so that the reason
+      // reaches whoever asked.
+      proteina: {},
+      // And for RFdiffusionAA. Empty means the protocol's own defaults, which
+      // are upstream's two step counts -- 100 for a ligand binder, 200 with a
+      // motif -- and they arrive through `setDesignMode` like every other
+      // protocol's.
+      rfaa: {},
+      // And for RFdiffusion3, whose settings are fields of a document rather
+      // than flags: the selections in here are text, resolved on the other side
+      // against the file that is sent.
+      rfd3: {},
+      // Which molecule an all-atom design is around, as the residue name the
+      // model matches on. Empty means "work it out from the file", which is
+      // right whenever there is one candidate; the builder refuses to guess
+      // between several, so this is what the picker below writes.
+      ligand: '',
       // Stage two. A backbone has no sequence; ProteinMPNN picks one, cheaply
       // enough that asking for several costs nothing. Folding them is the
       // expensive part, so only the best few are checked.
       numSeqs: 8,
+      // Stage three while stage two runs: the site number lands on the same
+      // design as the fold's, which is the only way the two get read together.
+      scoreSite: false,
       foldTop: 2,
       // Sampling temperature for the sequence. Low keeps to what the backbone
       // most wants; raise it for a batch that differs from itself.
       samplingTemp: 0.1,
+      // What checks the fold: the server's choice, unless somebody makes it.
+      folder: 'auto',
+      foldWith: 'binder',
+      // What chooses the amino acids. `auto` is the server's choice: LigandMPNN
+      // where the structure holds a ligand, an ion or nucleic acid and the machine
+      // has it, ProteinMPNN otherwise. `noise` and `sideChains` are LigandMPNN's
+      // own; empty and false are "not said", and are not sent.
+      sequencer: 'auto',
+      noise: '',
+      sideChains: false,
+      // Predicting a complex. Whether the structure on screen is where the
+      // chains come from, and what is typed beside it.
+      predictScene: true,
+      predictChains: '',
+      predictBinder: '',
+      predictText: '',
+      predictPocket: '',
+      predictCyclic: '',
+      predictSamples: 1,
+      predictRecycles: 3,
+      predictPotentials: false,
+      // Alignments by chain, read from files. Text, so it can go in a request.
+      predictMsa: {},
+      // Docking. One entry per component, in the architecture's order: which
+      // structure on screen, which of its chains, which residues may take part.
+      dockArchitecture: 'C3',
+      dockParts: [],
+      // Settings somebody changed. The rest are the server's own defaults.
+      dockRun: {},
+      // Stage three: PLACER over a site. `samples` is the work and `keep` is
+      // how many come back as structures to look at -- the statistics are over
+      // the whole ensemble either way. Fifty is upstream's own answer for side
+      // chains; a pose wants more, and the panel says so where it is set.
+      placerSamples: 50,
+      placerKeep: 5,
+      // Where to look, as PLACER reads it. Filled from the selection when
+      // there is one -- see `siteFromSelection` -- because naming a residue by
+      // typing `A-149` when you have just clicked it is work the app can do.
+      placerResidue: '',
+      placerLigand: '',
+      placerMode: 'pocket',
       model: 'mock',
       includeLigands: false,
     };
@@ -138,6 +224,15 @@ export class App {
     this.designModes = [];
     this.designEngines = [];
     this.designCatalogue = null;
+    // Stage three's own catalogue: its two protocols, its settings, and the
+    // prmsd thresholds that decide whether a site is one. Fetched rather than
+    // written here for the same reason -- the panel's verdict and the worker's
+    // must be the same numbers.
+    this.placerCatalogue = null;
+    // Set when the catalogue came back 401: the feature is there and the
+    // person is not signed in, which is a different sentence from "this
+    // server cannot".
+    this.placerAuth = false;
 
     // Rotational landscape state. The rotor and the axle are sets of chain ids
     // per structure, because that is what the question is about -- "these
@@ -182,7 +277,55 @@ export class App {
     // The angle is display only: a scan is always built from zero, so dragging
     // the scrubber cannot change what the next scan measures.
     this.rotorAngle = 0;
+    // The two-state morph: null until a pair is chosen. Holds the snapshot the
+    // slider works from, so it is also what says a morph is in progress.
+    this.morph = null;
     this.rotorBase = null;
+
+    // The design agent. Everything here is a view of a campaign: what the
+    // agent is, which campaign is open, and a cursor into its event log.
+    //
+    // There are two agents that can be behind it, and this code does not know
+    // which. On a laptop `python3 -m proteincad` has a key in a file, a job
+    // queue and a GPU, so the loop runs there and keeps going with this tab
+    // shut. On the hosted site there is no server that could hold a key -- and
+    // asking visitors to trust one with theirs would be the wrong thing to
+    // build -- so the loop runs here, in the page, against a key the person
+    // typed, and `agentApi` points at `web/src/agent/route.js` instead of at
+    // the network. `#chooseAgent` picks, once, at startup.
+    this.agent = {
+      // GET agent: whether it is configured, what model, which tools.
+      status: null,
+      // The campaign being watched, as whichever agent reports it.
+      campaign: null,
+      log: [],
+      // Highest event sequence number seen. The log is append-only, so this is
+      // the whole of the synchronisation protocol.
+      cursor: 0,
+      // Set when neither agent can run here, with the reason.
+      unsupported: '',
+      busy: false,
+      error: '',
+      // 'server' or 'browser'. Shown in the panel, because where the loop
+      // runs decides whether closing this tab stops it.
+      where: '',
+    };
+    this.agentTimer = null;
+    // The open campaign's view of the viewport, kept current. `structures`
+    // carries the atoms because loading, closing or moving something changes
+    // what the coordinates are; `selection` is a description-only change.
+    this.sceneTimer = null;
+    this.sceneSent = '';
+    this.on('structures', () => this.#pushScene(true));
+    this.on('selection', () => this.#pushScene(false));
+    // The agent's transport: `api` for the server agent, a local router for
+    // the one in this page. Same `get`/`post` surface either way.
+    this.agentApi = api;
+    this.browserAgent = null;
+    // Whether this server is signed in to a hosted deployment, so it can send
+    // designs to the GPU that already exists rather than starting another.
+    // Null until asked, and on a copy that was never deployed it stays null.
+    this.cloud = null;
 
     this.settings = {
       representation: 'cartoon',
@@ -210,8 +353,28 @@ export class App {
     return this;
   }
 
+  /**
+   * Tell everyone, and let one broken listener break only itself.
+   *
+   * `structures` has sixteen listeners on it -- every panel, the tree, the
+   * inspector, the landscape strip. They were called in a bare loop, so the
+   * first one to throw stopped all the ones registered after it, and those
+   * panels simply stopped redrawing: options missing, sections stuck hidden,
+   * no error anywhere near the thing that looked broken. Registration order
+   * then decided who survived a bug in somebody else's draw, which is not a
+   * property a UI should have.
+   *
+   * The failure still goes to the console, where it belongs. It just no
+   * longer takes the rest of the interface with it.
+   */
   emit(event, payload) {
-    for (const handler of this.listeners.get(event) || []) handler(payload, this);
+    for (const handler of this.listeners.get(event) || []) {
+      try {
+        handler(payload, this);
+      } catch (error) {
+        console.error(`a '${event}' listener failed`, error);
+      }
+    }
   }
 
   #busy(on, text = 'Working…') {
@@ -504,7 +667,12 @@ export class App {
     if (patch.showHydrogens !== undefined && patch.showHydrogens !== before.showHydrogens) {
       for (const view of this.views) view.setShowHydrogens(patch.showHydrogens);
     }
-    if (patch.background !== undefined) this.viewer.setBackground(patch.background);
+    if (patch.background !== undefined) {
+      this.viewer.setBackground(patch.background);
+      // The hover highlight is a wash over whatever is behind it, so it has to
+      // be told what that is now.
+      this.markers.setContrast(patch.background);
+    }
     if (patch.depthCue !== undefined) this.viewer.setDepthCue(patch.depthCue);
     if (patch.spin !== undefined) this.viewer.setAutoRotate(patch.spin);
     if (patch.slab !== undefined) this.viewer.setSlab(patch.slab);
@@ -965,9 +1133,105 @@ export class App {
     this.emit('design');
   }
 
-  /** The settings bag belonging to the engine currently selected. */
+  /**
+   * The settings bag belonging to the engine currently selected.
+   *
+   * One per engine, looked up by name. The catalogues have keys with the same
+   * spelling and different meanings -- every engine has something it calls a
+   * temperature -- so a shared bag would let a number chosen for one be sent
+   * to another, which is a wrong setting rather than a missing one.
+   */
   optionBag(engine = null) {
-    return (engine || this.design.engine) === 'esm3' ? this.design.esm3 : this.design.rf;
+    const bags = {
+      esm3: this.design.esm3,
+      proteina: this.design.proteina,
+      rfdiffusion_aa: this.design.rfaa,
+      rfdiffusion3: this.design.rfd3,
+    };
+    return bags[engine || this.design.engine] || this.design.rf;
+  }
+
+  /**
+   * The ligands and ions in the structure a design would be built from.
+   *
+   * Here rather than in the panel because the panel is not the only caller
+   * that needs it: the ligand picker draws from this, and so does the check
+   * that the engine can run at all on what is loaded.
+   */
+  designLigands() {
+    const view = this.designTarget();
+    if (!view) return [];
+    try {
+      return ligandsIn(view.structure);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * What is selected, as selection lines an RFdiffusion3 setting reads.
+   *
+   * A whole residue is `A56` and part of one is `A56: CG,OH`, so cmd-clicking
+   * two atoms of a tyrosine says exactly those two. Typing them would mean
+   * knowing that a tyrosine's oxygen is OH and a ligand's is O31, which is what
+   * the picture is for. Water never: nothing here can be conditioned on it.
+   */
+  selectionLines() {
+    const view = this.designTarget();
+    const mask = view && this.selection.get(view);
+    if (!mask) return [];
+    const structure = view.structure;
+    const lines = [];
+    for (const res of structure.residues) {
+      if (res.kind === Kind.WATER) continue;
+      const names = [];
+      let heavy = 0;
+      for (let i = res.start; i <= res.end; i++) {
+        if (structure.element[i] === ELEMENT_H) continue;
+        heavy++;
+        if (mask[i]) names.push(structure.atomName[i]);
+      }
+      if (!names.length) continue;
+      const label = `${structure.chains[res.chainIndex].id}${res.seq}`;
+      lines.push(names.length === heavy ? label : `${label}: ${names.join(',')}`);
+    }
+    return lines;
+  }
+
+  /** Add the selection to one of the settings that take one. Returns how many. */
+  addSelectionTo(key) {
+    const lines = this.selectionLines();
+    if (!lines.length) throw new Error('select some atoms or residues first');
+    if (lines.length > 200) {
+      throw new Error(`${lines.length} residues is not a site; select the atoms you mean`);
+    }
+    const held = this.optionBag()[key];
+    const before = (Array.isArray(held) ? held : String(held || '').split('\n'))
+      .map((line) => line.trim()).filter(Boolean);
+    // A residue named twice means the newer one, not both: adding two atoms of
+    // a residue that is already there whole is a correction.
+    const mine = new Set(lines.map((line) => line.split(':')[0].trim()));
+    const kept = before.filter((line) => !mine.has(line.split(':')[0].trim()));
+    this.updateOptions({ [key]: [...kept, ...lines] });
+    return lines.length;
+  }
+
+  /**
+   * What the server would hand the model, without running it.
+   *
+   * For RFdiffusion3 the job is worked out on the other side from the file that
+   * is sent, so the spec built here is not yet the thing to read -- the
+   * document is.
+   */
+  async checkDesign() {
+    const response = await api.post('design/validate', this.buildSpec());
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+    }
+    const answer = await response.json();
+    if (!answer.accepted) throw new Error(answer.error || 'the server refused that job');
+    return answer.spec.preview || null;
   }
 
   /**
@@ -1060,6 +1324,30 @@ export class App {
   /** Build the job spec from the current scene, without sending it. */
   buildSpec() {
     const view = this.designTarget();
+    if (this.design.engine === 'rfdiffusion3') {
+      // Before the check below, because three of its protocols need nothing
+      // loaded at all, and the builder is what knows which.
+      const picked = view ? this.hotspots.get(view) : null;
+      return buildRfd3Spec({
+        structure: view ? view.structure : null,
+        label: view ? view.label : 'de novo',
+        chainMatrices: view ? view.chainMatrices() : null,
+        hotspots: picked ? [...picked] : [],
+        mode: this.design.mode,
+        ligand: this.design.ligand,
+        contigs: this.design.contigs,
+        options: this.design.rfd3,
+        cropRadius: this.design.cropRadius,
+        lengthMin: this.design.lengthMin,
+        lengthMax: this.design.lengthMax,
+        numDesigns: this.design.numDesigns,
+        seed: this.design.seed,
+        model: this.design.model,
+        volume: this.volume
+          ? { ...this.volume.toJSON(), points: this.volume.pointCloud(5) }
+          : null,
+      });
+    }
     if (!view) throw new Error('load a structure and pick some target residues first');
     const set = this.hotspots.get(view);
 
@@ -1082,6 +1370,59 @@ export class App {
         seed: this.design.seed,
         model: this.design.model,
         includeLigands: this.design.includeLigands,
+        volume: this.volume
+          ? { ...this.volume.toJSON(), points: this.volume.pointCloud(5) }
+          : null,
+      });
+    }
+
+    if (this.design.engine === 'proteina') {
+      const needs = PROTEINA_MODE_NEEDS[this.design.mode] || PROTEINA_MODE_NEEDS.binder;
+      if (!set || !set.size) {
+        throw new Error(needs.subject
+          ? 'pick the residues to keep (Pick site, then click)'
+          : 'pick the target residues to aim at (Pick site, then click)');
+      }
+      return buildProteinaSpec({
+        structure: view.structure,
+        label: view.label,
+        chainMatrices: view.chainMatrices(),
+        hotspots: [...set],
+        mode: this.design.mode,
+        options: this.design.proteina,
+        cropRadius: this.design.cropRadius,
+        lengthMin: this.design.lengthMin,
+        lengthMax: this.design.lengthMax,
+        numDesigns: this.design.numDesigns,
+        seed: this.design.seed,
+        model: this.design.model,
+        includeLigands: this.design.includeLigands,
+        volume: this.volume
+          ? { ...this.volume.toJSON(), points: this.volume.pointCloud(5) }
+          : null,
+      });
+    }
+
+    if (this.design.engine === 'rfdiffusion_aa') {
+      // No pick is demanded here: the `ligand` protocol needs a file and not a
+      // site, and the builder is what knows the difference. What it does need
+      // is which molecule, and it refuses rather than guesses when the file
+      // holds more than one candidate -- which is the message to let through.
+      return buildRfaaSpec({
+        structure: view.structure,
+        label: view.label,
+        chainMatrices: view.chainMatrices(),
+        hotspots: set ? [...set] : [],
+        mode: this.design.mode,
+        ligand: this.design.ligand,
+        contigs: this.design.contigs,
+        options: this.design.rfaa,
+        cropRadius: this.design.cropRadius,
+        lengthMin: this.design.lengthMin,
+        lengthMax: this.design.lengthMax,
+        numDesigns: this.design.numDesigns,
+        seed: this.design.seed,
+        model: this.design.model,
         volume: this.volume
           ? { ...this.volume.toJSON(), points: this.volume.pointCloud(5) }
           : null,
@@ -1141,13 +1482,234 @@ export class App {
    * the model returned it, and building the complex from those is the only way
    * to be sure the sequence is designed against what was actually there.
    */
+  /** Which model checks the fold, sent only when somebody chose. */
+  foldCheck() {
+    const out = {};
+    if (this.design.folder && this.design.folder !== 'auto') out.folder = this.design.folder;
+    if (this.design.foldWith === 'complex') {
+      out.foldWith = 'complex';
+      out.folder = 'boltz1';
+    }
+    // Only what was set, so a job that says nothing about the sequence designer
+    // is the job it was before there was a choice.
+    return { ...out, ...sequencerSettings(this.design) };
+  }
+
+  /** What a prediction can be asked for, and whether this server can run one. */
+  async loadPredictCatalogue() {
+    if (this.predictCatalogue) return this.predictCatalogue;
+    try {
+      const response = await api.get('predict/options');
+      this.predictAuth = response.status === 401 || response.status === 403;
+      if (!response.ok) { this.emit('design'); return null; }
+      const catalogue = await response.json();
+      if (!catalogue.thresholds) return null;
+      this.predictCatalogue = catalogue;
+      this.emit('design');
+      return catalogue;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The settings both prediction routes take, from the panel's own state. */
+  predictSettings() {
+    const d = this.design;
+    const out = { model: d.model, samples: Number(d.predictSamples) || 1,
+                  recycles: Number(d.predictRecycles), seed: d.seed };
+    if (d.predictPotentials) out.potentials = true;
+    if (String(d.predictCyclic).trim()) out.cyclic = String(d.predictCyclic).trim();
+    const pocket = String(d.predictPocket).trim();
+    if (pocket) out.pocket = { contacts: pocket };
+    if (Object.keys(d.predictMsa || {}).length) out.msa = { ...d.predictMsa };
+    return out;
+  }
+
+  /** Predict one finished design against the target it was made for. */
+  async predictDesign(jobId, index = 0) {
+    // The alignment and the pocket are about chains by letter, so they travel;
+    // the chain picks are about the structure on screen, so they do not.
+    return this.#submitPrediction(`jobs/${jobId}/designs/${index}/predict`,
+                                  this.predictSettings());
+  }
+
+  /** Predict what is on screen, what was typed, or the first with the second. */
+  async predictComplex() {
+    const { entities, problems } = parseEntities(this.design.predictText);
+    if (problems.length) throw new Error(problems.join('; '));
+    const settings = this.predictSettings();
+    const payload = { entities, settings };
+    if (this.design.predictScene) {
+      const view = this.activeView || this.views[0];
+      if (!view) throw new Error('nothing is loaded; untick "the structure on screen" to '
+        + 'predict only the chains typed below');
+      payload.pdb = writePDB([{ structure: view.structure,
+                                chainMatrices: view.chainMatrices() }],
+                             { title: view.structure.title || view.structure.name });
+      payload.name = view.structure.name || 'structure.pdb';
+      if (String(this.design.predictChains).trim()) settings.chains = this.design.predictChains;
+      if (String(this.design.predictBinder).trim()) settings.binder = this.design.predictBinder;
+    } else if (!entities.length) {
+      throw new Error('type at least one chain, or tick "the structure on screen"');
+    } else if (String(this.design.predictBinder).trim()) {
+      settings.binder = this.design.predictBinder;
+    }
+    return this.#submitPrediction('predict', payload);
+  }
+
+  async #submitPrediction(path, payload) {
+    const response = await api.post(path, payload);
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      if (response.status === 404 && /no route/i.test(detail.error || '')) {
+        throw new Error('This server cannot predict a complex yet — restart it: '
+          + 'python3 -m proteincad');
+      }
+      throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+    }
+    const job = await response.json();
+    this.jobs.unshift(job);
+    this.emit('design');
+    this.#pollJobs();
+    return job;
+  }
+
+  /** What docking can be asked for, and whether anything here can do it. */
+  async loadDockCatalogue() {
+    if (this.dockCatalogue) return this.dockCatalogue;
+    try {
+      const response = await api.get('dock/options');
+      this.dockAuth = response.status === 401 || response.status === 403;
+      if (!response.ok) { this.emit('design'); return null; }
+      const catalogue = await response.json();
+      if (!Array.isArray(catalogue.modes) || !Array.isArray(catalogue.options)) return null;
+      this.dockCatalogue = catalogue;
+      this.emit('design');
+      return catalogue;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The components as the panel has them, one for each the architecture takes. */
+  dockRows() {
+    const arch = dockArchitecture(this.design.dockArchitecture);
+    if (!arch) return [];
+    // Scoring an arrangement takes two or three; a third row appears once the
+    // second is filled, and is left out of the request while it is empty.
+    const count = arch.mode === 'score' ? 3 : arch.nfold.length;
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      const held = this.design.dockParts[i] || {};
+      const view = this.views.find((v) => v.slot === held.slot)
+        // The first component is what is on screen until somebody says otherwise,
+        // and each one after it the next structure along.
+        || (held.slot === undefined && i < arch.nfold.length
+          ? this.views[Math.min(i, this.views.length - 1)] : null) || null;
+      out.push({ chains: '', site: '', flip: true, ...held, view, fold: arch.nfold[i] || 1 });
+    }
+    return out;
+  }
+
+  updateDockPart(index, patch) {
+    const parts = [...this.design.dockParts];
+    parts[index] = { ...(parts[index] || {}), ...patch };
+    this.updateDesign({ dockParts: parts });
+  }
+
+  /** Put the selection into one component's site, and the component on its structure. */
+  addSelectionToDock(index) {
+    const row = this.dockRows()[index];
+    const view = [...this.selection.keys()].find((v) => !row || !row.view || v === row.view)
+      || [...this.selection.keys()][0];
+    const mask = view && this.selection.get(view);
+    if (!mask) throw new Error('select some residues first');
+    const structure = view.structure;
+    const labels = [];
+    for (const res of structure.residues) {
+      if (res.kind === Kind.WATER) continue;
+      for (let i = res.start; i <= res.end; i++) {
+        if (mask[i]) { labels.push([structure.chains[res.chainIndex].id, res.seq]); break; }
+      }
+    }
+    if (!labels.length) throw new Error('select some residues first');
+    const runs = [];
+    for (const [chain, seq] of labels) {
+      const last = runs[runs.length - 1];
+      if (last && last.chain === chain && seq === last.to + 1) last.to = seq;
+      else runs.push({ chain, from: seq, to: seq });
+    }
+    const site = runs.map((r) => `${r.chain}${r.from}${r.to > r.from ? `-${r.to}` : ''}`).join(',');
+    this.updateDockPart(index, { slot: view.slot, site });
+    return labels.length;
+  }
+
+  #dockPayload() {
+    const arch = dockArchitecture(this.design.dockArchitecture);
+    if (!arch) {
+      throw new Error(`"${this.design.dockArchitecture}" is not an architecture this build docks`);
+    }
+    const rows = this.dockRows().filter((row, i) => row.view || i < arch.nfold.length);
+    const missing = rows.findIndex((row) => !row.view);
+    if (missing >= 0) {
+      throw new Error(`component ${missing + 1} needs a structure: load one, then choose it`);
+    }
+    const settings = { ...this.design.dockRun };
+    // The runner on this machine when there is one; otherwise whatever is chosen.
+    const local = this.dockCatalogue && this.dockCatalogue.runner;
+    settings.model = local === 'rpxdock' ? 'rpxdock' : this.design.model;
+    return {
+      architecture: arch.id,
+      settings,
+      bodies: rows.map((row) => ({
+        pdb: writePDB([{ structure: row.view.structure,
+                         chainMatrices: row.view.chainMatrices() }],
+                      { title: row.view.structure.title || row.view.structure.name }),
+        name: row.view.label || row.view.structure.name,
+        ...(String(row.chains).trim() ? { chains: String(row.chains).trim() } : {}),
+        ...(String(row.site).trim() ? { allowed: String(row.site).trim() } : {}),
+        ...(row.flip === false ? { flip: false } : {}),
+      })),
+    };
+  }
+
+  /** What the server makes of it, with nothing queued. */
+  async checkDock() {
+    return this.#postDock('dock/validate');
+  }
+
+  async dockComplex() {
+    const job = await this.#postDock('dock');
+    this.jobs.unshift(job);
+    this.emit('design');
+    this.#pollJobs();
+    return job;
+  }
+
+  async #postDock(path) {
+    const response = await api.post(path, this.#dockPayload());
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      if (response.status === 404 && /no route/i.test(detail.error || '')) {
+        throw new Error('This server cannot dock yet — restart it: python3 -m proteincad');
+      }
+      throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+    }
+    return response.json();
+  }
+
   async foldDesign(jobId, index = 0) {
     const response = await api.post(`jobs/${jobId}/designs/${index}/fold`, {
-      model: this.design.model,
+      // Not always the model selected above: a design RFdiffusion3 drew on this
+      // machine has no runner here that folds it, and LigandMPNN on this machine
+      // chooses its sequence. See `sequenceModel`.
+      model: sequenceModel(this.design, this.runners, this.runnerAbilities),
       numDesigns: this.design.numSeqs,
       foldTop: this.design.foldTop,
       samplingTemp: this.design.samplingTemp,
       seed: this.design.seed,
+      ...this.foldCheck(),
+      ...this.foldScoring(),
     });
     if (!response.ok) {
       const detail = await response.json().catch(() => ({}));
@@ -1286,8 +1848,16 @@ export class App {
     return reach;
   }
 
-  async startMachine() {
-    const response = await api.post('machine/start');
+  /**
+   * Start the shared GPU machine, optionally saying which card.
+   *
+   * An empty choice means the deployment's default, and is what every caller
+   * sent before there was a choice -- including a cached copy of this file,
+   * which has to keep working against a server that grew the option.
+   */
+  async startMachine(instanceType = '') {
+    const response = await api.post('machine/start',
+      instanceType ? { type: instanceType } : undefined);
     const detail = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(detail.error || `server returned ${response.status}`);
     this.machine = detail;
@@ -1302,9 +1872,14 @@ export class App {
    * machine is shared, and ending one under somebody else's running design is
    * not a thing any user should be able to do. This asks; the machine decides
    * when, and it waits for work already queued.
+   *
+   * `which` names the machine -- '' or 'gpu' for the card, 'cpu' for the one
+   * with none. Empty is what every caller written before there were two
+   * sends, including a cached copy of this file.
    */
-  async retireMachine() {
-    const response = await api.post('machine/retire');
+  async retireMachine(which = '') {
+    const response = await api.post('machine/retire',
+      which ? { machine: which } : undefined);
     const detail = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(detail.error || `server returned ${response.status}`);
     this.machine = detail;
@@ -1352,8 +1927,11 @@ export class App {
     // so the engine's own map is asked first and the flat one -- all there was
     // when there was one engine -- is the fallback for an older API.
     const perEngine = (machine.engine_needs || {})[this.design.engine];
-    const wanted = kind === 'fold'
-      ? (machine.fold_needs || [])
+    const wanted = kind === 'predict' ? (machine.predict_needs || ['boltz1'])
+      : kind === 'dock'
+      ? [(machine.dock_needs || {})[this.design.dockRun.table || 'ilv_h'] || 'rpxdock_ilv_h']
+      : kind === 'fold'
+      ? foldNeeds(this.design, machine)
       : ((perEngine || machine.needs || {})[this.design.mode] || []);
     const found = new Map((machine.models || []).map((model) => [model.id, model]));
     for (const id of wanted) {
@@ -1400,26 +1978,255 @@ export class App {
     }
   }
 
+  /**
+   * Stage three's catalogue, once, on the same terms as the one above.
+   *
+   * Resolves to null on a server too old to have the route, so the section can
+   * say "this server cannot score a site" rather than drawing controls for
+   * something that will 404.
+   */
+  async loadPlacerCatalogue() {
+    if (this.placerCatalogue) return this.placerCatalogue;
+    try {
+      const response = await api.get('placer/options');
+      // 401 is not an old server, it is a signed-out one, and the two want
+      // different sentences: one says restart me, the other says sign in.
+      // Told apart here because the panel sees only the result -- and reported
+      // as a state to come back from, since signing in reloads the page and
+      // this runs again with a token.
+      if (response.status === 401 || response.status === 403) {
+        this.placerAuth = true;
+        this.emit('design');
+        return null;
+      }
+      this.placerAuth = false;
+      if (!response.ok) return null;
+      const catalogue = await response.json();
+      if (!Array.isArray(catalogue.modes) || !catalogue.thresholds) return null;
+      this.placerCatalogue = catalogue;
+      this.emit('design');
+      return catalogue;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The residue PLACER should crop around, from whatever is selected.
+   *
+   * `chain-number`, which is the spelling upstream's parser reads. Taken from
+   * the selection rather than typed, because clicking a residue and then
+   * typing its id is the app asking somebody to do its work -- and because a
+   * mistyped id is a job that fails a minute later on a GPU.
+   *
+   * Empty when nothing useful is selected, which the panel reports as a hint
+   * rather than as an error: it is the ordinary state before you have clicked.
+   */
+  siteFromSelection() {
+    const view = this.activeView || this.views[0];
+    if (!view) return '';
+    const mask = this.selection.get(view);
+    if (!mask) return '';
+    const structure = view.structure;
+    // The first selected residue in atom order. A selection is usually a patch
+    // and PLACER takes one centre, so the choice has to be made somewhere --
+    // and "the first one" is the only rule somebody can predict without
+    // reading this. Water is skipped: picking a surface water as the centre of
+    // a site is never what was meant.
+    for (let i = 0; i < mask.length; i++) {
+      if (!mask[i]) continue;
+      const residue = structure.residueOfAtom(i);
+      if (!residue || residue.kind === Kind.WATER) continue;
+      const chain = structure.chains[residue.chainIndex];
+      if (!chain) continue;
+      return `${chain.id}-${residue.seq}`;
+    }
+    return '';
+  }
+
+  /**
+   * The ligands in the active structure, as names PLACER can be given.
+   *
+   * What makes the ligand protocol usable at all: it needs the name of
+   * something already in the coordinates, and nobody reads a HETATM record to
+   * find out what that is. Waters are left out -- they are never the question
+   * -- and each distinct residue is listed once with how many copies there are.
+   */
+  ligandsInScene() {
+    const view = this.activeView || this.views[0];
+    if (!view) return [];
+    const structure = view.structure;
+    const found = [];
+    // `Kind.LIGAND` rather than the HETATM flag, which is the difference
+    // between the ligands and every water and counter-ion in the file. The
+    // classification is the parser's own -- see core/structure.js -- so this
+    // agrees with what the inspector calls a ligand.
+    for (const residue of structure.residues) {
+      if (residue.kind !== Kind.LIGAND) continue;
+      const chain = structure.chains[residue.chainIndex];
+      if (!chain) continue;
+      found.push({
+        // `chain-name-number`, which is the spelling PLACER's parser reads for
+        // a ligand. Note that it is not the same order as a residue id.
+        id: `${chain.id}-${residue.name.trim()}-${residue.seq}`,
+        name: residue.name.trim(),
+        chain: chain.id,
+        seq: residue.seq,
+        atoms: residue.end - residue.start + 1,
+      });
+    }
+    // Biggest first: an inhibitor is the interesting one, a single-atom group
+    // almost never is.
+    return found.sort((a, b) => b.atoms - a.atoms);
+  }
+
+  /**
+   * Score the site in one design this server produced.
+   *
+   * Only the choice of design and the settings go over the wire, like
+   * `foldDesign`: the server already holds the coordinates, and building the
+   * job from those is the only way the ensemble describes what was there.
+   */
+  async scoreDesignSite(jobId, index = 0, site = null) {
+    const response = await api.post(`jobs/${jobId}/designs/${index}/placer`, {
+      model: this.design.model,
+      mode: this.design.placerMode,
+      samples: this.design.placerSamples,
+      keep: this.design.placerKeep,
+      site: site || this.placerSite(),
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      if (response.status === 404 && /no route/i.test(detail.error || '')) {
+        throw new Error('This server cannot score a site yet — restart it: '
+          + 'python3 -m proteincad');
+      }
+      throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+    }
+    const job = await response.json();
+    this.jobs.unshift(job);
+    this.emit('design');
+    this.#pollJobs();
+    return job;
+  }
+
+  /**
+   * Score the site in whatever is on screen, rather than in a job's design.
+   *
+   * The route that makes this usable on a structure from the databank or an
+   * assembly built by hand -- which is most of what anybody has to look at.
+   */
+  async scoreSceneSite(site = null) {
+    const view = this.activeView || this.views[0];
+    if (!view) throw new Error('nothing is loaded to score');
+    const response = await api.post('placer', {
+      pdb: writePDB([{ structure: view.structure, chainMatrices: view.chainMatrices() }],
+                    { title: view.structure.title || view.structure.name }),
+      name: view.structure.name || 'structure.pdb',
+      site: site || this.placerSite(),
+      settings: {
+        model: this.design.model,
+        mode: this.design.placerMode,
+        samples: this.design.placerSamples,
+        keep: this.design.placerKeep,
+      },
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+    }
+    const job = await response.json();
+    this.jobs.unshift(job);
+    this.emit('design');
+    this.#pollJobs();
+    return job;
+  }
+
+  /**
+   * The scoring half of a fold request, from the same state the site picker
+   * holds.
+   *
+   * One site, chosen in one place. The alternative was a second residue box in
+   * the fold section, and two boxes that mean the same thing are two boxes that
+   * disagree -- the score would then be about whichever one the person
+   * remembered to fill in. Empty when the box is unticked, so an ordinary fold
+   * request is byte for byte what it was.
+   *
+   * The site is not sent when neither box has anything in it: the server works
+   * it out from the hotspots the design was aimed at, which is both better
+   * (it has the structure) and the only way the agent and the panel infer the
+   * same thing.
+   */
+  foldScoring() {
+    if (!this.design.scoreSite) return {};
+    const out = { scoreSite: true, siteMode: this.design.placerMode };
+    const site = this.placerSite();
+    if (site.targetRes) out.siteResidue = site.targetRes;
+    if (site.predictLigand) out.siteLigand = site.predictLigand;
+    const samples = Number(this.placerCatalogue?.inline?.samples) || 0;
+    if (samples) out.siteSamples = samples;
+    return out;
+  }
+
+  /** The `site` object both routes take, from the panel's own state. */
+  placerSite() {
+    const site = {};
+    const residue = String(this.design.placerResidue || '').trim();
+    const ligand = String(this.design.placerLigand || '').trim();
+    if (this.design.placerMode === 'ligand') {
+      if (ligand) site.predictLigand = [ligand];
+      // A crop centre as well as a ligand is allowed and sometimes wanted, but
+      // the residue box belongs to the other protocol -- sending it here would
+      // be the panel asking a question the user did not.
+    } else if (residue) {
+      site.targetRes = residue;
+    }
+    return site;
+  }
+
+  /** Fetch the job list. Answers with the HTTP status, or 0 for no answer. */
   async refreshJobs() {
     try {
       const response = await api.get('jobs');
-      if (!response.ok) return;
+      if (!response.ok) return response.status;
       const payload = await response.json();
       this.jobs = payload.jobs || [];
       // Only a hosted deployment sends this. On a laptop nobody is counting,
       // and the panel shows nothing rather than a limit of infinity.
       if (payload.quota) this.quota = payload.quota;
-      this.emit('design');
-    } catch { /* server gone; leave what we have */ }
+      this.jobsSeen = Date.now();
+      // Redraw only on news. This is asked all the time now, and a redraw
+      // closes whatever somebody had opened in the list. `resets_in` counts
+      // down by itself, so it is not news.
+      const quota = { ...(this.quota || {}), resets_in: undefined };
+      const said = JSON.stringify([this.jobs, quota]);
+      if (said !== this.jobsSaid) {
+        this.jobsSaid = said;
+        this.emit('design');
+      }
+      return response.status;
+    } catch {
+      return 0;                     // server gone; leave what we have
+    }
   }
 
+  /** Follow the job list from now on, whoever it is that sends the jobs. */
+  async followJobs() {
+    await api.ready;
+    // Signing in, and coming back to the tab, are both moments somebody is
+    // looking for an answer.
+    api.auth.onChange(() => this.jobWatch.soon());
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) this.jobWatch.soon();
+      });
+    }
+    this.jobWatch.soon();
+  }
+
+  /** A job was just sent from here: look again shortly, not at the next turn. */
   #pollJobs() {
-    if (this.jobTimer) return;
-    this.jobTimer = setInterval(async () => {
-      await this.refreshJobs();
-      const busy = this.jobs.some((j) => j.status === 'queued' || j.status === 'running');
-      if (!busy) { clearInterval(this.jobTimer); this.jobTimer = null; }
-    }, 1500);
+    this.jobWatch.soon(1500);
   }
 
   async cancelJob(id) {
@@ -1451,7 +2258,11 @@ export class App {
     }
 
     const view = await this.loadText(pdb, `${name}.pdb`);
-    view.setColorScheme('uniform', 0x5fd68a);
+    // A dock is several proteins and the question is which is where; anything
+    // else that comes back is one design, told apart from its target.
+    const job = this.jobs.find((entry) => String(entry.id) === String(jobId));
+    if (job && job.kind === 'dock') view.setColorScheme('entity');
+    else view.setColorScheme('uniform', 0x5fd68a);
     return view;
   }
 
@@ -1807,6 +2618,7 @@ export class App {
       },
       points: [],
       descriptors: { minima: [], complete: false },
+      mechanics: { complete: false, why: 'the scan has not finished' },
     };
     this.rotorBase = null;
     this.emit('motion');
@@ -1844,6 +2656,7 @@ export class App {
           this.scanWorker = null;
           this.landscape.status = 'done';
           this.landscape.descriptors = descriptors(this.landscape.points, expected);
+          this.landscape.mechanics = mechanics(this.landscape.points, GeometricScorer.unit);
           this.emit('motion');
           resolve(this.landscape);
           return;
@@ -2043,7 +2856,7 @@ export class App {
   // one needs two rigid parts that share an axis; this one needs a protein.
 
   setLandscapeKind(kind) {
-    if (kind !== 'rotation' && kind !== 'opening') return;
+    if (kind !== 'rotation' && kind !== 'opening' && kind !== 'twostate') return;
     // Chosen by hand, so stop choosing automatically. Having the tab switch
     // out from under somebody because they loaded a second structure is worse
     // than defaulting wrongly in the first place.
@@ -2052,7 +2865,11 @@ export class App {
     this.landscapeKind = kind;
     // Leaving the unfolding colours on while looking at a rotor would be
     // colouring an assembly by a landscape computed for one of its chains.
-    if (kind === 'rotation') this.#clearOpeningColors();
+    if (kind !== 'opening') this.#clearOpeningColors();
+    // A morph rewrites coordinates, so leaving one applied while looking at
+    // another landscape would mean scanning a pose nobody chose. Switching
+    // away puts the structure back.
+    if (kind !== 'twostate') this.clearMorph();
     this.emit('motion');
   }
 
@@ -2380,6 +3197,105 @@ export class App {
     return units;
   }
 
+  /* ------------------------------------------------------------- morphing */
+
+  /**
+   * Pair two open structures, so the slider has something to drag along.
+   *
+   * `holdStill` is a selection expression for the part that is supposed not to
+   * move -- for a switch, the core. It is the argument that decides whether
+   * what you then watch is the latch opening or the whole molecule drifting,
+   * because a designed open state comes back in the model's own frame and that
+   * offset is normally much larger than the conformational change.
+   *
+   * Nothing is drawn here. The pairing is the expensive half and it is done
+   * once; dragging is then arithmetic over a buffer that is allocated once too.
+   */
+  setMorph(fromView, toView, holdStill = '') {
+    this.clearMorph();
+    if (!fromView || !toView || fromView === toView) {
+      throw new MorphError('a morph needs two different structures');
+    }
+
+    let on = null;
+    const text = String(holdStill || '').trim();
+    if (text) {
+      const mask = compileSelection(text)(fromView.structure);
+      const residues = [];
+      const whole = expandToResidues(fromView.structure, mask);
+      fromView.structure.residues.forEach((res, index) => {
+        for (let i = res.start; i <= res.end; i++) {
+          if (whole[i]) { residues.push(index); return; }
+        }
+      });
+      if (!residues.length) {
+        throw new MorphError(`"${text}" matches nothing in ${fromView.label}, so there is `
+          + 'nothing to hold still. Leave it empty to superpose on everything.');
+      }
+      on = residues;
+    }
+
+    const pairing = pairStructures(fromView.structure, toView.structure, { on });
+    this.morph = {
+      from: fromView,
+      to: toView,
+      pairing,
+      holdStill: text,
+      fraction: 0,
+      // The coordinates as loaded. Snapshotted once and never written over, so
+      // dragging is non-destructive and `clearMorph` really does put the
+      // structure back -- the same discipline the rotor scrubber follows.
+      base: {
+        x: Float32Array.from(fromView.structure.x),
+        y: Float32Array.from(fromView.structure.y),
+        z: Float32Array.from(fromView.structure.z),
+      },
+      frame: null,
+      strain: strain(fromView.structure, toView.structure, pairing, 0.5),
+    };
+    this.emit('motion');
+    return this.morph;
+  }
+
+  /**
+   * Drag to one point on the path.
+   *
+   * Always computed from the snapshot rather than from wherever the last frame
+   * left things, so fifty drag events do not accumulate into fifty applications
+   * of the same interpolation.
+   */
+  setMorphFraction(fraction) {
+    const morph = this.morph;
+    if (!morph) return;
+    const structure = morph.from.structure;
+    structure.x.set(morph.base.x);
+    structure.y.set(morph.base.y);
+    structure.z.set(morph.base.z);
+    morph.frame = morphInto(structure, morph.to.structure, morph.pairing, fraction,
+      morph.frame);
+    structure.x.set(morph.frame.x);
+    structure.y.set(morph.frame.y);
+    structure.z.set(morph.frame.z);
+    morph.fraction = morph.frame.fraction;
+    morph.from.build();
+    this.viewer.requestRender();
+    this.emit('morph', morph.fraction);
+  }
+
+  /** Put the structure back where it was loaded. */
+  clearMorph() {
+    const morph = this.morph;
+    if (!morph) return;
+    const structure = morph.from.structure;
+    structure.x.set(morph.base.x);
+    structure.y.set(morph.base.y);
+    structure.z.set(morph.base.z);
+    morph.from.build();
+    this.morph = null;
+    this.viewer.requestRender();
+    this.emit('motion');
+  }
+
   /**
    * Turn the rotor to one angle on the curve.
    *
@@ -2436,6 +3352,491 @@ export class App {
     this.emit('motion-angle', degrees);
   }
 
+  // ----------------------------------------------------------------- agent
+  //
+  // The panel's whole job is to show a campaign and send it the occasional
+  // sentence. The loop runs on the server: it has the key, the job queue and
+  // the GPU, and it keeps running with every tab shut.
+
+  /**
+   * Whether this copy is signed in to a hosted deployment, and as whom.
+   *
+   * Separate from the agent's own status because it is a property of the
+   * server rather than of the agent: signing in grows a `cloud` runner that
+   * the Design panel can use just as well.
+   */
+  async loadCloud() {
+    await api.ready;
+    try {
+      const response = await api.get('cloud');
+      this.cloud = response.ok ? await response.json() : null;
+    } catch {
+      this.cloud = null;
+    }
+    this.emit('cloud');
+    return this.cloud;
+  }
+
+  /** Hand this server a sign-in copied from the hosted deployment. */
+  async cloudSignIn(token) {
+    const response = await api.post('cloud/token', { token });
+    const detail = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(detail.error || `server returned ${response.status}`);
+    this.cloud = detail;
+    // The runner list changed: `cloud` appears with the sign-in.
+    this.emit('runners', detail.runners || []);
+    this.emit('cloud');
+    this.emit('design');
+    return detail;
+  }
+
+  async cloudSignOut() {
+    return this.cloudSignIn('');
+  }
+
+  /** What the agent is, or why there isn't one here. */
+  async loadAgent() {
+    await api.ready;
+    this.agent.unsupported = '';
+    await this.#chooseAgent();
+    let payload = null;
+    try {
+      const response = await this.agentApi.get('agent');
+      if (response.ok) payload = await response.json();
+    } catch (error) {
+      // Same silence as a missing landscape route: an unknown path on API
+      // Gateway is rejected before any CORS header is attached, so the browser
+      // never sees the status. Anything that is not a usable answer is treated
+      // as "no agent here", with the reason worked out below. A failure from
+      // the in-page agent is different -- that is a broken deployment, and
+      // its message is the useful thing.
+      if (this.agentApi.browser) this.agent.unsupported = error.message;
+    }
+    this.agent.status = payload;
+    this.agent.where = payload ? (this.agentApi.browser ? 'browser' : 'server') : '';
+    if (!payload && !this.agent.unsupported) {
+      this.agent.unsupported = this.#noAgentBecause();
+    }
+    this.emit('agent');
+    return payload;
+  }
+
+  /**
+   * Which agent drives, decided once and by one rule.
+   *
+   * If this page is talking to a server that answers `GET agent`, that server
+   * has the key, the queue and the GPU, and it drives -- so a laptop behaves
+   * exactly as it did before any of this existed, including campaigns that
+   * keep running with the tab shut. Otherwise the agent runs in this page.
+   *
+   * Asked of the network directly rather than through `agentApi`, because
+   * this is the question of what `agentApi` should be.
+   */
+  async #chooseAgent() {
+    if (this.browserAgent || this.agentApi.browser) return;
+    let server = false;
+    try {
+      const response = await api.get('agent');
+      server = response.ok;
+    } catch {
+      server = false;
+    }
+    if (server) {
+      this.agentApi = api;
+      return;
+    }
+    const [{ BrowserAgent }, { browserRoutes }] = await Promise.all([
+      import('./agent/browser.js'),
+      import('./agent/route.js'),
+    ]);
+    this.browserAgent = new BrowserAgent({
+      // Campaigns are keyed by who owns them, so two accounts sharing a
+      // browser keep separate sets. Signed out, there is one local owner.
+      owner: api.auth.subject() || 'local',
+      hosted: api.hosted(),
+      onChange: () => { this.refreshCampaign().catch(() => {}); },
+      // A sign-in or sign-out changed which keys the agent has, so the key
+      // box and the model menu have to be asked again.
+      onKeys: () => { this.loadAgent().catch(() => {}); },
+    });
+    this.agentApi = browserRoutes(this.browserAgent);
+  }
+
+  /**
+   * Why there is no agent here, in terms of what to do about it.
+   *
+   * The same three situations as the landscape scans, and the same trap in the
+   * middle one: a page served from this machine but pointed at the deployed
+   * API by a config.json sitting in the checkout.
+   */
+  #noAgentBecause() {
+    if (api.servedLocally() && api.hosted()) {
+      return 'This page is served from your own machine, but web/config.json points it at '
+        + 'a deployed API — so the server you are running is never asked. Add ?local=1 to '
+        + 'the address to ignore that file.';
+    }
+    return 'The agent could not start in this page. Reload, and if it keeps happening the '
+      + 'deployment is missing agent-tools.json or agent-instructions.md, which both ship '
+      + 'with web/.';
+  }
+
+  /**
+   * Ask the provider whether the configured key and model actually work.
+   *
+   * The reply carries the list of models this key can use, which the server
+   * keeps — so this also fills the model menu. Reloading the agent afterwards
+   * is what puts it on screen.
+   */
+  async checkAgent() {
+    const response = await this.agentApi.post('agent/check');
+    const detail = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(detail.error || `server returned ${response.status}`);
+    await this.loadAgent();
+    return detail;
+  }
+
+  /** Drive the agent with a different model, from now on. */
+  async setAgentModel(name) {
+    const status = await this.#agentPost('agent/model', { model: name });
+    this.agent.status = status;
+    this.emit('agent');
+    return status;
+  }
+
+  /**
+   * How hard the model thinks per turn, from now on.
+   *
+   * Both agents have taken this for a while -- the route and the setter were
+   * there on the server and in the browser -- and the panel had no control to
+   * send it with, so the only way to change it was an environment variable and
+   * a restart. The status line said `effort medium` the whole time, which read
+   * as a setting rather than as a fact nobody could touch.
+   */
+  async setAgentEffort(effort) {
+    const status = await this.#agentPost('agent/effort', { effort });
+    this.agent.status = status;
+    this.emit('agent');
+    return status;
+  }
+
+  /**
+   * Start a campaign.
+   *
+   * The scene goes with it when there is one: an agent told "make this turn
+   * further" needs to know what "this" is, and `session()` is already the
+   * answer to that question. A goal with no scene is equally valid -- the
+   * agent fetches its own structures.
+   */
+  async startCampaign(goal, options = {}) {
+    const body = { goal };
+    if (options.budget) body.budget = options.budget;
+    if (options.autoApprove) body.auto_approve = true;
+    // Maps count as a scene. They are not in `views` -- a map has no atoms,
+    // which is why it is kept apart -- so testing `views` alone meant that
+    // somebody who had loaded a density map and nothing else started a
+    // campaign with no scene at all, and the agent was never told the map was
+    // there. `sceneStructures()` stays empty in that case, which is right:
+    // what travels for a map is its name, not 32 MB of voxels.
+    if (options.withScene && (this.views.length || this.maps.length)) {
+      body.scene = this.session();
+      body.structures = this.sceneStructures();
+    }
+    const campaign = await this.#agentPost('agent', body);
+    this.agent.campaign = campaign;
+    this.agent.log = [];
+    this.agent.cursor = 0;
+    // A different campaign has a different idea of the scene, so the
+    // "nothing has changed" comparison starts again.
+    this.sceneSent = '';
+    this.emit('agent');
+    this.#pollAgent();
+    return campaign;
+  }
+
+  /** Watch a campaign: its state, and its log from the beginning. */
+  async openCampaign(id) {
+    this.agent.campaign = null;
+    this.agent.log = [];
+    this.agent.cursor = 0;
+    this.agent.error = '';
+    this.sceneSent = '';
+    this.emit('agent');
+    await this.refreshCampaign(id);
+    this.#pollAgent();
+    // A campaign picked up again should know what is on screen now, not what
+    // was on screen when it was last looked at.
+    this.#pushScene(true);
+    return this.agent.campaign;
+  }
+
+  /**
+   * Stop watching the open campaign, without touching the campaign.
+   *
+   * What Bob's "new" button does, and the reason it is not `cancelCampaign`:
+   * a campaign keeps running when nobody is looking at it -- in a thread on
+   * the server, or as a promise in this page -- and `openCampaign` picks it
+   * back up from the list exactly where it got to. Nothing here stops, asks
+   * or spends anything.
+   */
+  detachCampaign() {
+    clearInterval(this.agentTimer);
+    this.agent.campaign = null;
+    this.agent.log = [];
+    this.agent.cursor = 0;
+    this.agent.error = '';
+    this.emit('agent');
+    // So the thing just let go of appears in the lists that offer to resume it.
+    this.loadAgent().catch(() => {});
+  }
+
+  /** Everything that has happened since the cursor. */
+  async refreshCampaign(id = null) {
+    const campaignId = id || (this.agent.campaign && this.agent.campaign.id);
+    if (!campaignId) return null;
+    const response = await this.agentApi.get(`agent/${campaignId}?since=${this.agent.cursor}`);
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(detail.error || `server returned ${response.status}`);
+    }
+    const payload = await response.json();
+    const { log = [], ...campaign } = payload;
+    // Asked for the open campaign, answered after it was let go of -- "New", or
+    // a delete -- and writing it back would reopen what the person just closed.
+    if (!id && (!this.agent.campaign || this.agent.campaign.id !== campaignId)) return null;
+    this.agent.campaign = campaign;
+    for (const event of log) {
+      this.agent.log.push(event);
+      if (event.seq > this.agent.cursor) this.agent.cursor = event.seq;
+    }
+    this.emit('agent');
+    return campaign;
+  }
+
+  /**
+   * Tell the open campaign what is on screen now.
+   *
+   * The handover at the start is a photograph, and the question an agent
+   * sitting in the corner of the viewport gets asked most is about the
+   * present tense: "what am I looking at?", "is that the complex?". Anything
+   * loaded after the campaign began was invisible to it, so it would answer
+   * honestly that it did not have the structure -- which reads as the agent
+   * being broken rather than as the viewer never having told it.
+   *
+   * Debounced, because `structures` and `selection` fire in bursts: loading
+   * one file emits several, and a scene is worth sending once afterwards.
+   * Coordinates go only when `withAtoms` says the set of loaded structures
+   * changed, which is the only time there is anything new to write.
+   */
+  #pushScene(withAtoms) {
+    const campaign = this.agent.campaign;
+    if (!campaign || !this.agentApi) return;
+    this.sceneWanted = this.sceneWanted || { atoms: false };
+    this.sceneWanted.atoms = this.sceneWanted.atoms || withAtoms;
+    clearTimeout(this.sceneTimer);
+    this.sceneTimer = setTimeout(async () => {
+      const wanted = this.sceneWanted;
+      this.sceneWanted = null;
+      const open = this.agent.campaign;
+      if (!open) return;
+      const scene = this.session();
+      // A description identical to the last one sent means nothing the agent
+      // could see has changed, so there is nothing to send and no PDB worth
+      // serialising. The camera is left out of the comparison: where someone
+      // is standing is not something the agent is ever asked about, and
+      // including it would make every orbit look like a change.
+      const signature = JSON.stringify(
+        { structures: scene.structures, maps: scene.maps, selection: scene.selection });
+      if (signature === this.sceneSent) return;
+      this.sceneSent = signature;
+      const body = { scene };
+      if (wanted.atoms && this.views.length) body.structures = this.sceneStructures();
+      try {
+        await this.agentApi.post(`agent/${open.id}/scene`, body);
+      } catch {
+        // A scene that did not arrive is not worth a message: the next change
+        // sends the whole thing again, and nothing the person did has failed.
+      }
+    }, 400);
+  }
+
+  async sendAgentMessage(text) {
+    const campaign = this.agent.campaign;
+    if (!campaign) throw new Error('no campaign is open');
+    await this.#agentPost(`agent/${campaign.id}/message`, { text });
+    await this.refreshCampaign();
+    this.#pollAgent();
+  }
+
+  /** Answer the gate a campaign is parked on. */
+  async decideAgent(approve, why = '') {
+    const campaign = this.agent.campaign;
+    if (!campaign) return;
+    await this.#agentPost(`agent/${campaign.id}/decide`, { approve, why });
+    await this.refreshCampaign();
+    this.#pollAgent();
+  }
+
+  /** Let a campaign that ran out of budget carry on. */
+  async raiseAgentBudget(extra) {
+    const campaign = this.agent.campaign;
+    if (!campaign) return;
+    await this.#agentPost(`agent/${campaign.id}/decide`, { budget: extra });
+    await this.refreshCampaign();
+    this.#pollAgent();
+  }
+
+  async cancelCampaign() {
+    const campaign = this.agent.campaign;
+    if (!campaign) return;
+    await this.#agentPost(`agent/${campaign.id}/cancel`, {});
+    await this.refreshCampaign();
+  }
+
+  /**
+   * Delete one campaign for good: transcript, notes, workspace and results.
+   *
+   * Any campaign, not only the open one -- the Earlier list and Bob both offer
+   * it on rows nobody has opened. The agent refuses while the campaign is
+   * working, and that refusal is left to surface as `agent.error` with the open
+   * campaign untouched, so a person who pressed it by mistake loses nothing but
+   * a moment. When the one deleted is the one on screen, the panel lets go of it
+   * the way "New" does, rather than polling a campaign that is no longer there.
+   */
+  async deleteCampaign(id) {
+    const gone = await this.#agentPost(`agent/${id}/delete`, {});
+    if (this.agent.campaign && this.agent.campaign.id === id) {
+      this.detachCampaign();
+    } else {
+      await this.loadAgent().catch(() => {});
+    }
+    return gone;
+  }
+
+  /**
+   * The text behind a result or a workspace file.
+   *
+   * Every failure in here is put on `agent.error` on the way out, which is
+   * what Bob draws. Both callers are buttons, and both used to swallow the
+   * refusal -- so a result that could not be read looked exactly like a
+   * button that was never wired up, and a record saved without a `download`
+   * path on it was invisible for as long as it took somebody to press Open.
+   */
+  async #artifactText(artifact) {
+    const name = (artifact && artifact.name) || 'that file';
+    this.agent.error = '';
+    try {
+      const where = (artifact && artifact.download) || this.#addressOf(artifact);
+      if (!where) throw new Error(`there is no address for ${name} — reload the page so the `
+        + 'campaign is read again.');
+      const response = await this.agentApi.get(where);
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || `could not read ${name} (${response.status})`);
+      }
+      return await response.text();
+    } catch (error) {
+      this.agent.error = error.message;
+      this.emit('agent');
+      throw error;
+    }
+  }
+
+  /**
+   * Where a record with no address on it lives, worked out from the campaign.
+   *
+   * The panel is handed the path by `summaryOf`, so this is only for a record
+   * that predates it -- Bob's log keeps each artifact exactly as it was
+   * written, and the ones written before the path existed are still in there.
+   * Looked up in the campaign rather than guessed: a result and a workspace
+   * file sit behind different routes, and guessing the wrong one turns a
+   * button that would have worked into a 404.
+   */
+  #addressOf(record) {
+    const campaign = this.agent.campaign;
+    const name = record && record.name;
+    if (!campaign || !name) return '';
+    for (const [kind, list] of [['artifacts', campaign.artifacts || []],
+                                ['files', campaign.files || []]]) {
+      const found = list.find((entry) => (entry && entry.name) === name || entry === name);
+      if (found) return found.download || `agent/${campaign.id}/${kind}/${name}`;
+    }
+    return '';
+  }
+
+  /** Load something the agent produced straight into the viewer. */
+  async loadArtifact(artifact) {
+    const text = await this.#artifactText(artifact);
+    try {
+      await this.loadText(text, artifact.name);
+    } catch (error) {
+      // The other half of the same silence: `loadText` refuses when the
+      // viewport is already full, and that refusal has to be read somewhere.
+      this.agent.error = error.message;
+      this.emit('agent');
+      throw error;
+    }
+  }
+
+  /** Save it to disk, which is what the whole campaign was for. */
+  async downloadArtifact(artifact) {
+    downloadText(artifact.name, await this.#artifactText(artifact));
+  }
+
+  async #agentPost(path, body) {
+    this.agent.busy = true;
+    this.agent.error = '';
+    this.emit('agent');
+    try {
+      const response = await this.agentApi.post(path, body);
+      const detail = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+      }
+      return detail;
+    } catch (error) {
+      this.agent.error = error.message;
+      throw error;
+    } finally {
+      this.agent.busy = false;
+      this.emit('agent');
+    }
+  }
+
+  /**
+   * Poll while there is something to see.
+   *
+   * A campaign that is thinking or running produces events; one that is idle,
+   * blocked or finished does not, and polling it would be asking the same
+   * question forever. A blocked campaign moves only when this tab does
+   * something, so it needs no timer.
+   */
+  #pollAgent() {
+    clearInterval(this.agentTimer);
+    // The worker thread is started by the request that just returned, and it
+    // sets `thinking` a moment later. Stopping the first time the status reads
+    // idle would therefore stop before the turn had begun -- so a quiet status
+    // has to be quiet twice running, and only after the campaign has had a
+    // few seconds to pick the work up.
+    let quiet = 0;
+    let polls = 0;
+    this.agentTimer = setInterval(async () => {
+      const campaign = this.agent.campaign;
+      if (!campaign) return clearInterval(this.agentTimer);
+      polls += 1;
+      try {
+        await this.refreshCampaign();
+      } catch {
+        // A poll that fails is not worth a message: the next one usually
+        // works, and the panel is already showing the last good state.
+        return;
+      }
+      const status = this.agent.campaign && this.agent.campaign.status;
+      const live = status === 'thinking' || status === 'running';
+      quiet = live ? 0 : quiet + 1;
+      if (quiet >= 2 && polls >= 4) clearInterval(this.agentTimer);
+    }, 1500);
+  }
+
   // ---------------------------------------------------------------- output
 
   exportPDB() {
@@ -2456,6 +3857,22 @@ export class App {
     a.click();
   }
 
+  /**
+   * The scene as coordinates: one PDB per loaded structure, named as the scene
+   * names it, written where the user left it.
+   *
+   * `session()` describes the scene; this hands it over. An agent told "there
+   * is a C3 ring called X on screen" and given no way to open X can only ask
+   * the user to go and find the file, which is not an answer.
+   */
+  sceneStructures() {
+    return this.views.map((view) => ({
+      name: view.structure.name,
+      pdb: writePDB([{ structure: view.structure, chainMatrices: view.chainMatrices() }],
+                    { title: view.structure.title || view.structure.name }),
+    }));
+  }
+
   /** Everything a backend would need to know about the current scene. */
   session() {
     return {
@@ -2466,6 +3883,20 @@ export class App {
         visible: view.visible,
         transform: Array.from(view.group.matrixWorld.elements),
         chainTransforms: view.chainMatrices(),
+      })),
+      // Described rather than handed over: a map is 32 MB of binary where a
+      // structure is 300 KB of text, so what travels is its name. The agent
+      // opens it by that name with `open_map`, which fetches the same file
+      // server-side into its own workspace and reports what is in it.
+      maps: this.maps.map((view) => ({
+        name: view.map.name,
+        title: view.map.title || '',
+        resolution: view.map.resolution || null,
+        contour: view.map.recommended ?? null,
+        shown_at: view.level,
+        describe: view.map.describe(),
+        open_with: /^EMD-\d+$/i.test(view.map.name)
+          ? `open_map with emdb_id ${view.map.name}` : 'open_map',
       })),
       selection: [...this.selection].map(([view, mask]) => ({
         structure: view.structure.name,
@@ -2594,13 +4025,15 @@ export class App {
   }
 
   counts() {
-    let atoms = 0, residues = 0, chains = 0;
+    let atoms = 0, residues = 0, nucleotides = 0, chains = 0;
     for (const view of this.views) {
+      const polymer = view.structure.polymerCounts();
       atoms += view.structure.atomCount;
-      residues += view.structure.residueCount;
+      residues += polymer.protein;
+      nucleotides += polymer.nucleic;
       chains += view.structure.chainCount;
     }
-    return { structures: this.views.length, maps: this.maps.length, atoms, residues, chains };
+    return { structures: this.views.length, maps: this.maps.length, atoms, residues, nucleotides, chains };
   }
 }
 

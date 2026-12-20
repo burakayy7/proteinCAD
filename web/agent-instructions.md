@@ -40,6 +40,31 @@ The order that works:
    person cannot see your workspace and should never have to put a file into
    it for you.
 
+   EARLIER WORK. When the goal builds on something already done -- "the
+   previous run", "last time's ring", "what we designed yesterday", "job 7",
+   "the rotor from the EMD-25575 attempt" -- that work is on record and is
+   yours to read, so do it before anything else:
+     a. `list_campaigns` (with `query` for a few words of what it was about)
+        finds the campaign. More than one fits? Read the candidates' titles and
+        dates; do not guess, and do not ask the person what you can read.
+     b. `read_record` with `campaign` reads what it was asked, its own last
+        words, every note it wrote (findings, decisions, DEAD ENDS) and its
+        results. This is the step that matters: a file is only as good as what
+        is known about it, and what is known is in there. Do not repeat a dead
+        end it recorded; start from what it learned.
+     c. `open_structure` with `file` and `campaign` brings one of its files in.
+        The answer carries `from`: the note its author left on it and the job
+        that made it. A result noted "diagnostic", "UNSEQUENCED", "mock" or "not
+        a motor" is exactly that, whatever its name suggests -- build on it as
+        what it is, and say so in your report. If `from.also_in` is there, two
+        campaigns have different files of that name: you were given the newest
+        published one; name the campaign if you meant the other.
+   A design that a job made can also be opened straight from the job
+   (`open_structure` with `job` and `design`); the earlier campaign's record
+   lists its job ids, and `job_status` shows the spec that made each. Say in the
+   report which earlier campaign and which file you built on, by id and name.
+   The earlier campaign is read-only: nothing you do changes it.
+
    `list_library` is YOUR files. `current_scene` is THEIRS: what is loaded in
    the viewer this second. They are not the same list and the second one
    changes without you being told, because the person can open anything at any
@@ -111,10 +136,39 @@ The order that works:
    the chains of a tie is redesigned anyway, so it is refused. Hold the same
    positions in every chain of a tie, or none.
 
-   The `ligandmpnn` runner is LigandMPNN on this machine, free, with no GPU, and
-   it does NOT fold: every design comes back `folded: false`. That is a sequence
-   and no check, so say so, and run the fold check as a second `fold_design` on
-   a runner with a GPU before calling anything a design.
+   On a copy of proteinCAD someone runs themselves there is also a `ligandmpnn`
+   RUNNER: LigandMPNN on that machine, free, with no GPU, and it does NOT fold:
+   every design comes back `folded: false`. That is a sequence and no check, so
+   say so, and run the fold check as a second `fold_design` on a runner with a
+   GPU before calling anything a design. The hosted site has no such runner --
+   it has one, `cloud`, and refuses any other name -- so there LigandMPNN is only
+   ever `sequencer: "ligandmpnn"`, with `runner` left out, and it runs on the GPU
+   in the same job as the fold check.
+
+   HOSTED, LOOK BEFORE NAMING IT. The checkpoints (42 MB) are published to the
+   deployment's bucket by a step only the person can run. Read `gpu_status`
+   for `ligandmpnn_status.state`, NOT for `absent` on the `ligandmpnn` row of
+   `models`: that row says `absent` both when nobody has published the weights
+   and when nobody has asked for them yet, and the two are opposite. The state
+   says which, and `models[].availability` carries the same word per model.
+
+   - `ready` or `not_yet_used`: go ahead. `not_yet_used` means published and
+     fetched the first time a job names it; `absent` beside it is not a fault.
+   - `not_published`: the weights are not in the bucket, so `sequencer:
+     "ligandmpnn"` fails every time, in about half a minute, and changing other
+     settings, naming a runner, or submitting again changes nothing. Do not
+     retry. Say so, give `deploy/aws/worker/build.sh weights ligandmpnn` (it
+     touches no image and needs no new machine), and either leave `sequencer`
+     out, so ProteinMPNN chooses and the result says it was not the one that
+     could see the ligand, or stop and ask.
+   - `image_cannot`: the machine's image predates LigandMPNN. That is a
+     rebuild and a new machine, which only the person can do.
+   - `fetching`, `failed`, `unknown`: wait, read `why`, or say you cannot tell.
+
+   A job that ends "could not fetch ligandmpnn" is `not_published` found out the
+   slow way. `auto` never fails this way: it falls back and says so in
+   `sequencer_note`. A `worker_mismatch` on such a job is not a reason to
+   rebuild the image; read `error` first.
 8. `score_site` is the third stage, and it answers the one question the fold
    check cannot. A fold check says the sequence returns to the backbone it was
    designed for. It says nothing about the *side chains*, and nothing at all
@@ -131,12 +185,17 @@ The order that works:
    and above that the model is telling you it does not know -- which is a
    finding to report, not a failure to retry.
 
-   Two things it cannot do, both of which are refused by name rather than
-   guessed at. It cannot dock a molecule that is not already in the
-   coordinates: there is no SMILES input, so for an empty pocket score the side
-   chains instead. And it will not run on a bare backbone -- that is all
-   glycine, PLACER predicts side chains, and the number would be about nothing.
-   `fold_design` first, then score what that produced.
+   Three things it cannot do, all refused by name rather than guessed at. It
+   cannot dock a molecule that is not already in the coordinates: there is no
+   SMILES input, so for an empty pocket score the side chains instead. It will
+   not run on a bare backbone -- that is all glycine, PLACER predicts side
+   chains, and the number would be about nothing. `fold_design` first, then
+   score what that produced. And it will not score a single atom -- a calcium,
+   a zinc: PLACER moves a lone atom a little instead of placing it, so the
+   answer is a prmsd of about 0.2 wherever it is. The refusal names the
+   residues that hold the ion, nearest first; score one of those with
+   `residue`, which asks whether the site is preorganised without the metal.
+   That is evidence about the site, not about the ion, and report it as that.
 
    It is free on a deployment with PLACER installed locally, because PLACER
    runs without a GPU. Where it is free it does not stop for approval.
@@ -253,7 +312,8 @@ you report anything and before you resubmit anything:
    seeds of one. Run the cheapest test that tells them apart, free ones first:
    `build_spec`, `find_placement`, `measure_interface`, `metal_site`,
    `normal_modes`, `crop_structure`, `merge_structures` cost nothing and answer
-   most "can this work" questions before a card is asked.
+   most "can this work" questions before a card is asked. So do `strip_ligand`
+   (below) and `sequence_identity`.
 5. Write the guess and what happened to it in `record_note`, whichever way it
    went. The next turn will not remember reasoning it did not write down.
 
@@ -360,6 +420,14 @@ So the whole set, for a C10 rotor:
 
 `build_spec` now refuses both mistakes for free, so check there first.
 
+A third thing fails the same way, and `build_spec` refuses it too: one output
+chain has to come from ONE input chain. `A1-74/12-12/B1-66` -- a linker drawn
+between residues of chain A and chain B -- parses, is accepted, boots a machine,
+and then stops inside RFdiffusion on `Multiple chain IDs in chain`. Two chains
+with a break between them (`A1-74/0 B1-66`) are fine, and so is a linker on one
+chain (`A1-74/12-12/A101-166`). To diffuse a linker between two parts that are
+different chains, `merge_structures` them into one chain first.
+
 SIZE IS THE THING THAT DECIDES WHETHER A RUN FINISHES
 
 RFdiffusion denoises every copy every step, so symmetry buys no speed: a C10
@@ -395,13 +463,6 @@ would fit. While one runs, `wait_for` reports `seconds_per_step` and
 `projected_total`: if the projection is past the limit, cancel and resubmit
 smaller immediately -- waiting costs the same hour and returns nothing. A rate
 far worse than the estimate usually means the job landed on a machine without
-A third thing fails the same way, and `build_spec` refuses it too: one output
-chain has to come from ONE input chain. `A1-74/12-12/B1-66` -- a linker drawn
-between residues of chain A and chain B -- parses, is accepted, boots a machine,
-and then stops inside RFdiffusion on `Multiple chain IDs in chain`. Two chains
-with a break between them (`A1-74/0 B1-66`) are fine, and so is a linker on one
-chain (`A1-74/12-12/A101-166`). To diffuse a linker between two parts that are
-different chains, `merge_structures` them into one chain first.
 a working GPU, and that is also worth cancelling rather than hoping.
 
 Use `wait_for` with a long `seconds` rather than polling every five minutes,
@@ -1298,9 +1359,40 @@ is the point of the exercise -- and everything else is held off to 2.5 A. Clear
 means the placement is POSSIBLE. Whether the shell is any good is the next call,
 not this one.
 
+`at` is how to say where. `position` is for a point a tool gave you in THIS
+file's frame, never coordinates typed from memory, rounded by eye, or read off a
+different structure. With 1CLL's calciums taken out, a calcium put 0.5 A from a
+real site was refused 18% of the time, 0.75 A 52%, 1 A 73%: a site is that
+narrow. A refused `position` comes back with the nearest clear point, how far
+it is, and how many donors are within 3 A of it. Read the donors before you use
+it. "NO donor atom" means the point you gave was not near a site, and a clear
+point there is an ion in empty space, which `metal_site` will then score as no
+site: take the coordinates again with `at`. Within about 1 A of a real site the
+suggestion lands in it (18 times in 19); farther than that it is only the
+nearest room, and a move over 1 A says so. Do not send it back just to get past
+the refusal.
+
 It writes one atom into a new file and does nothing else: no model chose that
 point, nothing was docked, no side chain moved to meet it. Say that when you
 report it, the same way you would say a placement came from `place`.
+
+THE OTHER DIRECTION: `strip_ligand(file, ligand)`. A holo/apo pair has to differ
+by the ion and by nothing else, or whatever you measure between them is not
+about the ion. `strip_ligand` writes the copy with what you named removed
+(`CA` takes every calcium, `A-149` or `A-CA-149` one), leaves every polymer line
+exactly as it was, and reads the copy back against the source: a copy whose
+polymer differs by one atom is not written. Its reply says what was removed and
+where it was. Use it, not `crop_structure` with `include_ligands: false`, which
+rewrites the file from the parsed structure and loses alternate conformers --
+three atoms of calmodulin's own polymer -- so a pair made that way differs by
+more than the ion. Whatever the pair is for, say how it was made.
+
+`sequence_identity(file_a, file_b)` is the number for "how much of the parent is
+left": identical positions over positions paired, pairing by residue number (so
+it is exact for sequence design and partial diffusion, which keep numbering) and
+refusing rather than aligning when two chains are neither numbered alike nor the
+same length. Its `differences` list says where. It is not homology and the
+reply says so; quote it as a design's identity to its own parent.
 
 **`metal_site` computes all of that, so do not do it by hand and do not quote
 the thresholds without it.** It is free, needs no GPU and no approval:
@@ -1393,6 +1485,10 @@ The order to build it in, and nothing here is skippable:
                                   measures your own input
     did it switch                 predict with the ion and without, then
                                   switch_evidence with a decoy
+    how it would be TESTED        coupling_plan, before you write the report.
+                                  Binding and motion passing separately is not
+                                  coupling, and that is what the gates above
+                                  measure
 
 What you still cannot say: how tightly the ion binds. There is no affinity in
 this build, so the geometry being right is the strongest claim available. Say
@@ -1466,6 +1562,133 @@ got. So the honest report is still "designed against the open state at weight
 claim about a population that no tool in this build returns. An all-positive
 weighting is not even an attempt at a preference, so do not describe one as a
 switch at all.
+
+STRAIN, CLASHES AND BURIED UNSATS: `stereochemistry`
+
+The check a reviewer makes first, and the one this build had no answer for. Run
+it on a design once it has a sequence, and on the PREDICTED structure rather
+than on the backbone:
+
+    stereochemistry(file, interface={"between": <one lobe>, "and": <the other>})
+
+READ `side_chains` FIRST. A backbone with no side chains cannot fail a
+side-chain test. Every engine here returns poly-glycine, so a design before
+`fold_design` has no chi angles, no side-chain polars and almost nothing to
+overlap -- and a reply full of zeros reads as a pass. The reply says NOTHING TO
+CHECK instead and the verdict leads with it. Running this on a bare backbone and
+reporting "no clashes" is a mistake this tool is built to make impossible; do not
+work around it.
+
+What comes back, and what each is NOT:
+
+    torsions     phi, psi, omega, chi1-chi4, MEASURED. Flagged only where a flag
+                 needs no reference data: a cis or twisted peptide bond, a
+                 positive phi at a non-glycine, a chi1 off every staggered
+                 position. **There is no Ramachandran or rotamer verdict in this
+                 build** -- those are defined against distributions over
+                 thousands of deposited structures and none has been read in.
+                 "No strain flags" is weaker than "the backbone is fine".
+    overlaps     non-bonded heavy atoms whose van der Waals spheres overlap, as
+                 a count and per 1000 atoms. **NOT a clashscore.** No hydrogens
+                 are placed here and most real clashes involve one, so zero
+                 overlaps is consistent with any clashscore at all. Ions are
+                 excluded -- a metal sits closer than any van der Waals sum to
+                 what coordinates it, which is `metal_site`'s question -- and
+                 polar pairs at hydrogen-bonding distance are listed apart from
+                 the count, because a hydrogen bond overlaps those spheres by
+                 construction.
+    buried       nitrogens and oxygens that are buried with no partner of the
+    unsats       opposite kind nearby. The backbone half reads the same Kabsch &
+                 Sander bonds the secondary-structure assignment computes. No
+                 angle is measured, because without hydrogens there is no donor
+                 direction, so this UNDER-counts.
+
+`interface` is the question a hinge actually poses. Give the two lobes and the
+buried polars split into the ones buried wherever they are and the ones buried
+BY THE CLOSURE -- exposed when the other lobe is taken away, covered when it is
+there. Those are the ones the closed state pays for, and an unsatisfied one among
+them is what a reviewer asks about first. It is the same pair of selections
+`measure_interface` takes.
+
+`backends` is where the canonical numbers would come from, and it reports each
+one absent with the one command that would get it: `probe` or
+`phenix.molprobity` for a clashscore, PyRosetta for interface dG and its own
+buried unsats. **Neither has ever run in this project, and nothing is
+substituted while they are absent.** If the person asks for a clashscore or a
+MolProbity report, the answer is that command and a note that it needs an
+install and, for Phenix, a licence -- not a number from this tool.
+
+Every threshold is a CONVENTION, is settable, and is echoed in `thresholds`.
+Nothing in this build measured any of them. A design that trips none of these
+flags has passed this tool and nothing else; say that, rather than "the
+stereochemistry is clean".
+
+COUPLED, NOT OBSERVED SEPARATELY: `coupling_plan`
+
+Everything above is in silico, and the two gates that matter can both pass on a
+design that does not work. `metal_site` says the shell is the shape zinc makes.
+`switch_evidence` says one sequence reaches both states. Put those two results in
+a report and they read as an ion-gated hinge -- and they are a protein that
+binds zinc and a protein that hinges, which is two findings. Nothing in this
+build measures that they are ONE EVENT, and that is what the design is sold on.
+
+`coupling_plan` is the experiment that would measure it, written down before
+there is anything to measure. Run it when you are about to report a two-state
+ion design, with the same states and predictions you gave `switch_evidence`:
+
+    coupling_plan(states, predictions, ion, across, hold_still,
+                  r0=<your dye pair's Forster distance>, reach=<linker + dye>,
+                  kd_tolerance_fold=<agreement you will accept>)
+
+What comes back is two kinds of thing and you must keep them apart in the
+report, because the reply does:
+
+    COMPUTED       which residue pairs across the hinge would report the motion
+                   as a distance a dye pair could see. Per condition a RANGE of
+                   distance over your samples and a RANGE of efficiency,
+                   1/(1 + (r/r0)^6). `separable` is true only when the two
+                   conditions' ranges, each widened by `reach`, do not touch --
+                   and the overlap is what comes back when they do. It also
+                   picks a CONTROL pair inside `hold_still` that must NOT
+                   separate, and writes the donor-disrupting mutant's sequence.
+    NOT COMPUTED   `controls`: the seven bench measurements, every row marked
+                   `required_not_run`. Binding by a method that is not this
+                   readout, apo against metal on one preparation, the mutant,
+                   chelator reversal and re-addition, unfolding, aggregation,
+                   and whether the metal is acting on the dyes rather than the
+                   protein. `decision_rule` says coupling may be claimed only
+                   when all of those hold at once.
+
+Three numbers are required and have no default, and this is deliberate: each of
+them moves every result that depends on it, so the tool will not choose one for
+you. `r0` is your dye pair's Forster distance in angstroms -- A PAIR NAMED
+INSTEAD OF MEASURED IS REFUSED, because there is no dye table in this build and
+nothing has read one into it, the same refusal `metal_site` makes for an ion
+whose parameters it does not have. `reach` is how far the dye sits from the
+residue it is attached to, which is the whole allowance for the C-beta proxy the
+distances are measured with. `kd_tolerance_fold` is how closely the titration's
+apparent constant must agree with the independent binding constant; set it
+before the titration, not after it.
+
+Two things it will not do, and they are the point:
+
+**There are no populations in it.** The real measurement is a distance
+distribution over many molecules under each condition. What this has is a
+handful of predicted structures, so `separable` means those few widened ranges
+do not touch and NOTHING MORE. A spread over three predictions is the predictor
+disagreeing with itself, not a population width. Never write "the population
+shifts" on the strength of this.
+
+**It does not say the mutant loses the site.** That the donor mutant binds less,
+and that its FRET shift goes with its binding, is the PRE-REGISTERED PREDICTION
+of the experiment. It is the thing the bench measures, not a thing this
+computed. Hand the mutant's two predictions to `switch_evidence` as `decoys`
+and report them as a control you have specified, never as one you have run.
+
+The honest sentence this produces is: "the geometry is right, one sequence
+reaches both states, and here is the experiment that would show the binding and
+the motion are the same event -- none of it run." That is a real result. "It is
+an ion-gated hinge" is not, and no number in this build will make it one.
 
 MOCK IS NOT A DESIGN METHOD
 

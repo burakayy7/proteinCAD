@@ -106,6 +106,78 @@ export function url(path) {
 }
 
 /**
+ * The browser said the request did not get an answer.
+ *
+ * `fetch` rejects -- `TypeError: Failed to fetch`, and nothing more -- when there
+ * is no response to read at all: the connection dropped, a reused connection had
+ * already been closed, the network blinked. It is the same word for a server
+ * that is down and for one that answered with an error carrying no CORS headers,
+ * and nothing in it says whether the server ever saw the request. An agent that
+ * was handed only that string had nothing to act on, and the one thing it needs
+ * to know -- whether sending the same thing again is safe -- is exactly the
+ * thing it does not say.
+ */
+export class NetworkError extends Error {
+  constructor(message, { retried = false, wrote = false } = {}) {
+    super(message);
+    this.name = 'NetworkError';
+    this.retried = retried;
+    this.wrote = wrote;
+  }
+}
+
+/** How long before the one second try of a read. Long enough for a connection
+ *  to be opened afresh; short enough that nobody is waiting on it. */
+const RETRY_PAUSE = 700;
+
+/**
+ * `fetch`, with one second try for a read and none for a write.
+ *
+ * A read can be asked twice and mean the same thing, and the failure it is
+ * guarding against is the commonest one a browser has: a connection that was
+ * open and is not. A write cannot. If the server took the request and the
+ * answer was lost, a second POST is a second job on the GPU, billed twice --
+ * so a write that gets no answer is reported as exactly that, with the
+ * instruction to look before sending it again, and not tried a second time.
+ *
+ * Anything that did get an answer -- a 401, a 404, a 500 -- is not this: it
+ * comes back as the Response it is. And a request somebody cancelled on
+ * purpose is theirs to handle, so an abort passes through untouched.
+ */
+async function send(path, options) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const read = method === 'GET' || method === 'HEAD';
+  let failure;
+  try {
+    return await fetch(url(path), options);
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw error;
+    failure = error;
+  }
+  const where = settings.api ? new URL(settings.api).host : 'the server';
+  const said = failure && failure.message ? failure.message : 'no answer';
+  if (!read) {
+    throw new NetworkError(
+      `no answer came back from ${where} (the browser said "${said}"). The request was `
+      + 'sent, so the server may have taken it and only the reply been lost: check before '
+      + 'sending it again (`list_jobs` for a submission), because a second one would be a '
+      + 'second job and a second bill.',
+      { wrote: true });
+  }
+  await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE));
+  try {
+    return await fetch(url(path), options);
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw error;
+    throw new NetworkError(
+      `could not reach ${where}: the browser said "${said}", and a second try ${RETRY_PAUSE} ms `
+      + 'later said the same. That is the connection between this page and the API, not the '
+      + 'request -- nothing was changed by it, and asking again in a moment is safe.',
+      { retried: true });
+  }
+}
+
+/**
  * One fetch, with the token attached if there is one.
  *
  * Returns the Response rather than the parsed body, because the callers in
@@ -118,7 +190,7 @@ export async function request(path, options = {}) {
   const token = settings.auth ? await auth.token() : '';
   if (token) headers.set('Authorization', `Bearer ${token}`);
 
-  const response = await fetch(url(path), { ...options, headers });
+  const response = await send(path, { ...options, headers });
 
   if (response.status === 401 && settings.auth) {
     // The token expired or was never there. Nothing else in the app can tell

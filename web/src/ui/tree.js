@@ -102,6 +102,21 @@ export function createTree(app, container) {
     );
   }
 
+  const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+
+  // How big the molecule is, on the row itself so it can be read without opening
+  // it. Nucleotides only take the slot when there is no protein: the row is too
+  // narrow for both, and the tooltip and the open block give the full count.
+  function sizeBadge(structure) {
+    const { protein, nucleic } = structure.polymerCounts();
+    if (!protein && !nucleic) return null;
+    const full = [];
+    if (protein) full.push(plural(protein, 'residue'));
+    if (nucleic) full.push(plural(nucleic, 'nucleotide'));
+    return el('span.tree-size', { title: full.join(' · ') },
+      protein ? `${protein.toLocaleString()} res` : `${nucleic.toLocaleString()} nt`);
+  }
+
   function structureBlock(view) {
     const structure = view.structure;
     const open = expanded.has(view);
@@ -122,6 +137,7 @@ export function createTree(app, container) {
         },
       }, '▶'),
       el('span.tree-name', null, view.label),
+      sizeBadge(structure),
       el('button.eye', {
         title: 'Move this structure',
         onclick: (event) => { event.stopPropagation(); app.moveStructure(view, 'translate'); },
@@ -150,7 +166,10 @@ export function createTree(app, container) {
     if (open) {
       if (structure.title) children.push(el('div.tree-sub.title', null, structure.title));
       const stats = structure.stats();
-      const bits = [`${structure.atomCount.toLocaleString()} atoms`, `${structure.chainCount} chains`];
+      const bits = [plural(structure.chainCount, 'chain')];
+      if (stats.protein) bits.push(plural(stats.protein, 'residue'));
+      if (stats.nucleic) bits.push(plural(stats.nucleic, 'nucleotide'));
+      bits.push(`${structure.atomCount.toLocaleString()} atoms`);
       if (stats.ligand) bits.push(`${stats.ligand} ligands`);
       if (stats.water) bits.push(`${stats.water} waters`);
       if (structure.modelCount > 1) bits.push(`${structure.modelCount} models (first shown)`);

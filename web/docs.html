@@ -5,19 +5,51 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>proteinCAD — how to use it</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='11' fill='none' stroke='%234f9dff' stroke-width='3'/><circle cx='16' cy='5' r='4' fill='%23ff7a5c'/></svg>">
+<script>
+// Matches index.html: the same key, read before the first paint. See the note
+// in src/ui/theme.js, which owns it.
+try {
+  var saved = localStorage.getItem('proteincad.theme');
+  if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved;
+} catch (e) {}
+</script>
 <style>
 /* Self-contained on purpose: this page shares the app's palette but none of its
-   layout, so nothing here can be broken by a change to styles.css. */
+   layout, so nothing here can be broken by a change to styles.css. That makes
+   the theme tokens a deliberate second copy of the viewer's -- keep the values
+   in step with styles.css by hand, which is the price of this page surviving
+   any edit to the app's stylesheet. The choice itself is shared: both pages
+   read and write the same 'proteincad.theme' key, so the docs open in the
+   theme the viewer was left in. */
 :root {
+  color-scheme: dark;
   --bg: #0e1116;
   --panel: #151a21;
+  --raised: #1d242e;
   --line: #262e39;
   --text: #dfe6ee;
   --muted: #8b97a6;
   --accent: #4f9dff;
+  --accent-wash: rgba(79, 157, 255, 0.05);
   --warn: #ffd54a;
+  --warn-wash: rgba(255, 213, 74, 0.05);
+  --bar: rgba(14, 17, 22, 0.92);
   --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --panel: #f3f6fa;
+  --raised: #e9eef5;
+  --line: #d2d9e3;
+  --text: #16202c;
+  --muted: #5a6675;
+  --accent: #0f62cc;
+  --accent-wash: rgba(15, 98, 204, 0.06);
+  --warn: #8a5d00;
+  --warn-wash: rgba(138, 93, 0, 0.07);
+  --bar: rgba(255, 255, 255, 0.92);
 }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; scroll-padding-top: 70px; }
@@ -32,7 +64,7 @@ header.bar {
   position: sticky; top: 0; z-index: 10;
   display: flex; align-items: center; gap: 14px;
   padding: 10px 20px;
-  background: rgba(14, 17, 22, 0.92);
+  background: var(--bar);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line);
 }
@@ -47,6 +79,9 @@ main a:hover, footer a:hover { text-decoration: underline; }
   padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
   color: var(--text); font-size: 13px;
 }
+/* The theme control borrows .back, so it has to shed the button defaults the
+   anchor never had. */
+button.back { background: none; font-family: inherit; cursor: pointer; }
 .back:hover { border-color: var(--accent); text-decoration: none; }
 
 .wrap { max-width: 1140px; margin: 0 auto; padding: 0 20px 100px; display: flex; gap: 44px; }
@@ -83,7 +118,7 @@ pre {
 pre code { background: none; border: 0; padding: 0; font-size: inherit; }
 kbd {
   font-family: var(--font); font-size: 11.5px; font-weight: 600;
-  background: #1d242e; border: 1px solid var(--line); border-bottom-width: 2px;
+  background: var(--raised); border: 1px solid var(--line); border-bottom-width: 2px;
   border-radius: 4px; padding: 1.5px 6px; white-space: nowrap;
 }
 table { width: 100%; border-collapse: collapse; margin: 0 0 18px; font-size: 14px; display: block; overflow-x: auto; }
@@ -92,10 +127,10 @@ th { color: var(--muted); font-weight: 600; font-size: 12.5px; text-transform: u
 td:first-child { white-space: nowrap; }
 td code { white-space: nowrap; }
 .note {
-  border-left: 2px solid var(--accent); background: rgba(79, 157, 255, 0.05);
+  border-left: 2px solid var(--accent); background: var(--accent-wash);
   padding: 11px 15px; margin: 0 0 16px; border-radius: 0 5px 5px 0;
 }
-.warn { border-left-color: var(--warn); background: rgba(255, 213, 74, 0.05); }
+.warn { border-left-color: var(--warn); background: var(--warn-wash); }
 .note p:last-child { margin-bottom: 0; }
 .muted { color: var(--muted); }
 footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px; color: var(--muted); font-size: 13px; }
@@ -126,6 +161,8 @@ footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px;
     <span>protein<b>CAD</b> <span class="muted">docs</span></span>
   </span>
   <span class="spacer"></span>
+  <button class="back" id="theme" type="button"
+          title="Switch between light and dark">Light</button>
   <a class="back" href="./index.html">Open the viewer →</a>
 </header>
 
@@ -145,6 +182,11 @@ footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px;
   <a href="#measure">Measuring</a>
   <a href="#transform">Moving parts around</a>
   <a href="#export">Saving your work</a>
+  <a href="#agent">Bob and the agent</a>
+  <a href="#agent-key" class="sub">Your key</a>
+  <a href="#agent-run" class="sub">Starting one</a>
+  <a href="#agent-money" class="sub">What it may spend</a>
+  <a href="#agent-keep" class="sub">Where it is kept</a>
   <a href="#unfolding">Which parts come apart</a>
   <a href="#unfold-run" class="sub">Running it</a>
   <a href="#unfold-models" class="sub">The two models</a>
@@ -155,18 +197,27 @@ footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px;
   <a href="#scrub" class="sub">3. Drag the curve</a>
   <a href="#readout" class="sub">Reading the numbers</a>
   <a href="#score" class="sub">What the score is</a>
+  <a href="#twostates">Two states</a>
   <a href="#design">Designing proteins</a>
   <a href="#site" class="sub">1. Pick a site</a>
   <a href="#shape" class="sub">2. Shape and size</a>
-  <a href="#protocols" class="sub">3. Protocol</a>
-  <a href="#contigs" class="sub">4. Contigs</a>
-  <a href="#advanced" class="sub">5. Advanced</a>
-  <a href="#run" class="sub">6. Run it</a>
-  <a href="#sequence" class="sub">7. Sequence and fold</a>
+  <a href="#engines" class="sub">3. Model</a>
+  <a href="#protocols" class="sub">4. Protocol</a>
+  <a href="#rfd3" class="sub">RFdiffusion3</a>
+  <a href="#aroundligand" class="sub">Around a ligand</a>
+  <a href="#contigs" class="sub">5. Contigs</a>
+  <a href="#advanced" class="sub">6. Advanced</a>
+  <a href="#run" class="sub">7. Run it</a>
+  <a href="#sequence" class="sub">8. Sequence and fold</a>
+  <a href="#predict" class="sub">9. Predict a complex</a>
+  <a href="#scoresite" class="sub">10. Score a site</a>
+  <a href="#dock" class="sub">11. Dock</a>
   <a href="#gpu">Where the GPU is</a>
   <a href="#machine" class="sub">The shared machine</a>
+  <a href="#whichgpu" class="sub">Which GPU</a>
   <a href="#account">Signing in</a>
   <a href="#keys">Keyboard shortcuts</a>
+  <a href="#works">What has been tried</a>
   <a href="#trouble">When something breaks</a>
 </nav>
 
@@ -176,15 +227,16 @@ footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px;
 <p class="lede">A protein viewer you can design in. Load a structure or a cryo-EM
 map, pick a patch on a surface and ask a model to build something that binds
 there — or turn one part of an assembly against another and see what the
-interface does.</p>
+interface does. Or say what you want built, and let the agent drive.</p>
 
-<p>Three parts, and only one of them needs anything behind it. The
+<p>Four parts, and only one of them needs anything behind it. The
 <b>viewer</b> runs entirely in your browser: structures, density maps, styles,
 selections, measuring, export. So does the <b>Motion</b> tab, which scans how a
 rotor packs against its axle through a full turn. Both work right here on the
 website, with nothing installed and no account. <b>Design</b> is the part that
 sends jobs to a GPU, so it needs a server behind it and, on the website, a
-sign-in. If you only want to look at things, start at
+sign-in. The <b>agent</b> uses all three on your behalf, with an API key you
+bring. If you only want to look at things, start at
 <a href="#load">loading structures</a> and stop at
 <a href="#design">Designing proteins</a>.</p>
 
@@ -195,8 +247,10 @@ crambin, 46 residues, small enough to see all at once. Drag to rotate it,
 scroll to zoom, click a residue to select it. That is most of the interface.</p>
 
 <p>The window has three parts: the structures list on the left, the viewport in
-the middle, and a panel on the right with three tabs — <b>Inspect</b>,
-<b>Design</b> and <b>Motion</b>. Either side panel collapses with <kbd>[</kbd>
+the middle, and a panel on the right with four tabs — <b>Inspect</b>,
+<b>Design</b>, <b>Motion</b> and <b>Agent</b>. The round button in the corner of
+the viewport is <b>Bob</b>, who is the same <a href="#agent">agent</a> as the
+tab. Either side panel collapses with <kbd>[</kbd>
 and <kbd>]</kbd>, which is worth knowing on a laptop.</p>
 
 <h2 id="load">Loading structures</h2>
@@ -502,6 +556,150 @@ cannot hold one. And it does not undo a turn made in the Motion tab: a rotor
 left at 140° is written at 140°. Press <b>Reset</b> on the landscape first if
 you want the pose as loaded.</p>
 
+<h2 id="agent">Bob and the agent</h2>
+
+<p>Instead of clicking, say what you want. The agent searches the Protein Data
+Bank, opens and measures structures, builds and runs design jobs, checks what came
+back, scans landscapes and hands you a PDB file. It works through the same doors
+the panels do, so it cannot send a job you could not send yourself.</p>
+
+<p>There are two ways to talk to it, and they are one agent with one conversation:</p>
+
+<ul>
+  <li><b>Bob</b>, the round button in the corner of the viewport. A chat: what you
+  said, what it said, and a thin trail of what it did. He opens himself when he
+  needs an answer.</li>
+  <li><b>The Agent tab</b>, on the right. Everything: the key, the model, the
+  budget, every tool call with its arguments, the workspace, the results and
+  earlier campaigns.</li>
+</ul>
+
+<h3 id="agent-key">Your key</h3>
+
+<p>On the website the agent runs in your browser and needs an API key of your own.
+In the Agent tab, choose <b>OpenAI</b> or <b>Claude (Anthropic)</b> under
+<b>Provider</b>, then paste that provider's key in the box below it. It is sent to
+that provider and nowhere else: no proteinCAD server sits between the page and the model. By default the key is kept for this tab only.
+If you are signed in, tick <b>Keep it with my account</b> and proteinCAD stores it
+&mdash; encrypted, readable only by your account &mdash; so it is waiting on any laptop you sign in
+on, and survives a restart. <b>Forget it</b> removes it from the account as well. A key kept only in a tab
+or a browser is not encrypted, and the account copy has to be decrypted for
+this page to use it, so use a key with a spending limit that you can revoke.</p>
+
+<p>API use is billed separately from a ChatGPT or claude.ai subscription. You can
+keep a key for each provider and switch between them; a campaign carries on
+under whichever is chosen when its next turn starts.</p>
+
+<p><b>Model</b> and <b>Effort</b> are under <b>Provider</b>, with a box for a model
+id the menu does not have yet. <b>Test the connection</b> asks whether your key can
+use it.</p>
+
+<p>The model bill is yours, and is typically cents to a few dollars a campaign. GPU
+jobs are the site's, and count against the same <a href="#account">daily
+allowance</a> as jobs you send by hand. You need to be signed in for those; looking
+things up and measuring needs only the key.</p>
+
+<h3 id="agent-run">Starting one</h3>
+
+<p>Type a goal and press <b>Start</b>, or just tell Bob. Be specific about what you
+want and how you would judge it:</p>
+
+<pre><code>Design a binder against the exposed face of 1UBQ, check it folds back,
+and give me the best one as a PDB.</code></pre>
+
+<p><b>Hand over what is loaded</b> gives it whatever is in the viewer, where you
+left it. Bob always does that. Some things only the agent can reach, because there
+is no panel for them:</p>
+
+<table>
+  <tr><td>Where it hinges</td><td>Elastic-network modes, and whether a joint slides, turns or does neither.</td></tr>
+  <tr><td>Where a part goes</td><td>A search over radius, turn and rise about an axis, ranked by packing.</td></tr>
+  <tr><td>Whether it switches</td><td>Whether a key competes with a latch for one groove, and whether one sequence reaches <em>both</em> states of a two-state design. It reports the worse of the two.</td></tr>
+  <tr><td>Membranes</td><td>Where a bilayer would sit, and a sequence designed for it.</td></tr>
+  <tr><td>Several states, one sequence</td><td>Stage two over two conformations at once, or several different chains each with its own symmetry.</td></tr>
+</table>
+
+<h3 id="agent-earlier">Building on earlier work</h3>
+
+<p>Every earlier campaign in this browser is on record, and the agent can read it:
+what it was asked, what it wrote down along the way (findings, decisions and the
+dead ends not to repeat), how it ended, and each result with the note its author
+left on it. So you can say it the way you would to a colleague:</p>
+
+<pre><code>Take the rotor from the EMD-25575 attempt and widen its pore. Read what that
+run concluded first.</code></pre>
+
+<p>Under <b>Earlier campaigns</b> in the Agent tab, <b>Build on this</b> starts that
+sentence for you, by campaign id, so there is no doubt which run is meant. Naming
+a file works the same way ("use <code>rotor_c4.pdb</code> from last time"), and
+<em>job 7</em> opens that job's design directly. The earlier campaign is only read:
+nothing in it changes, and a file it made is copied into the new campaign before
+anything is done to it.</p>
+
+<p>The note on a result travels with the file. A design published as "diagnostic
+backbone, no sequence, not a motor" is built on as exactly that. Only campaigns
+kept in this browser or with your account are reachable; one run on another machine, and
+not saved to your account, is not.</p>
+
+<p>While you are signed in, campaigns are also saved to your account &mdash; transcript,
+notes, files, results and the saved conversation &mdash; so that another laptop can open
+them and carry on. That means what you asked and what the agent answered is stored in your
+proteinCAD account; your API key is a separate sealed record and is never part of a
+campaign. Two laptops cannot drive the same campaign at once: the second is told it is
+running elsewhere. If two both changed it while apart, the later save wins, and the panel
+says so. Deleting a campaign removes it from this browser and from your account. The
+limit is 5&nbsp;GB for an account and 250&nbsp;MB for a guest; one file over 25&nbsp;MB
+stays on the laptop that made it, and the panel names it.</p>
+
+<h3 id="agent-delete">Deleting a chat</h3>
+
+<p>Any earlier campaign can be deleted: <b>Delete</b> on its row under <b>Earlier
+campaigns</b>, <b>Delete</b> beside Stop on the one that is open, or the small
+<b>×</b> on Bob's <b>Earlier</b> list. It asks first, in place, and what goes is
+the transcript, the notes, the files in its workspace and the results it saved.
+That cannot be undone. Save anything you want to keep from a result first
+(<b>Download</b>), or build on it so a copy is in a newer campaign.</p>
+
+<p>A campaign that is still working cannot be deleted: press <b>Stop</b>, then
+delete it. The agent has no way to delete a campaign itself, and once one is gone
+it is no longer offered when you ask the agent to build on earlier work. GPU jobs
+a campaign started are not part of it and are not cancelled by deleting it.</p>
+
+<h3 id="agent-money">What it may spend</h3>
+
+<p>Anything that costs GPU time stops and asks. You see the job, and press approve
+or decline; a yes is to that job and not to a bigger one. <b>Do not ask before
+spending</b> in the Agent tab turns that off for one campaign. Bob never does.</p>
+
+<p>Under it is a budget: <b>Turns</b>, 40 to begin with, and <b>GPU jobs</b>, 4. A
+design and the check on it are two jobs. When it runs out it stops and offers a
+button for more. Failed attempts count. If your account's own allowance is smaller
+than the budget, the budget is cut to fit before it starts.</p>
+
+<div class="note">
+<p>It will not hand you a placeholder as a protein. If a real model cannot make what
+you asked for, it says so, with what it tried and what failed. That is a real
+answer.</p>
+</div>
+
+<h3 id="agent-keep">Where it is kept</h3>
+
+<p>On the website the agent works in this browser, and while you are signed in every
+campaign is also saved to your account, so a campaign started on one laptop is there when
+you sign in on another and clearing this browser's data does not lose it. Signed out, a
+campaign is in this browser only, and clearing site data deletes it. The panel's
+<b>Your work</b> line says which it is, and says so loudly if a save failed. It is not a
+backup of everything: a file over 25&nbsp;MB stays on the laptop that made it, results
+that cloud GPU jobs return are kept for 30 days on the server whatever the campaign
+says, and <b>Download</b> is still the way to keep a result for good. Closing the tab
+stops the agent between steps, and reopening the campaign carries on; GPU jobs already
+sent keep running.</p>
+
+<p>Running proteinCAD yourself moves the agent into the server: it carries on with
+the tab closed, keeps its campaigns as files, reads its key from a file, and can
+score landscapes with PyRosetta. <b>Copy token for the local agent</b>, in the
+Agent tab here, lets that copy use this site's GPU.</p>
+
 <h2 id="unfolding">Which parts come apart</h2>
 
 <p>A folded protein is not a rigid object. It spends some of its time partly
@@ -619,8 +817,9 @@ on the website or anywhere else.</p>
 
 <ul>
   <li><b>Guess from molecules</b> takes the two largest molecules in the active
-  structure and makes the one with more copies the rotor. For a deposited
-  two-component assembly that is usually right, and it is one click.</li>
+  structure and makes the one with more copies the rotor. Where there is only one
+  kind of molecule it takes one subunit against the rest of its own ring. For a
+  deposited assembly that is usually right, and it is one click.</li>
   <li><b>From selection</b>, on the Rotor row or the Axle row, uses the chains
   you have selected. <b>Alt + click</b> selects a chain; clicking a molecule
   under <b>Inspect → Components</b> selects every copy of it at once.</li>
@@ -632,16 +831,18 @@ one part and it leaves the other — and both parts have to be chains of the sam
 structure. Changing either one discards the current curve, since it was measured
 for different parts.</p>
 
-<p>You do not set the axis. It is measured from each part's own symmetry, by
-superposing a chain onto its symmetry mates, so an assembly that was not
-deposited along z still scans about the right line.</p>
+<p>You rarely need to set the axis. By default it is measured from each part's own
+symmetry, by superposing a chain onto its symmetry mates, so an assembly that was
+not deposited along z still scans about the right line. Where there is no symmetry
+to measure, the scan uses the line through the two centres and says so.</p>
 
 <h3 id="scan">2. Scan</h3>
 
 <table>
+  <tr><td><b>axis</b></td><td><b>Measured</b> is the default. <b>Between centres</b>, <b>Rotor's long axis</b>, <b>X</b>, <b>Y</b> and <b>Z</b> choose one instead. A chosen axis gives a real curve, but symmetry then forces no period and there is nothing to check it against.</td></tr>
   <tr><td><b>step</b></td><td>How finely the turn is sampled, from 45° (8 points) down to 2° (180 points). The default is 5°, which is 72.</td></tr>
   <tr><td><b>score by</b></td><td>What scores each angle. <b>packing score — here</b> is the one that runs, "here" meaning this browser.</td></tr>
-  <tr><td><b>rise ±</b></td><td>Greyed out. It would also slide the rotor along the axis for a two-dimensional scan, which the in-browser scorer does not do.</td></tr>
+  <tr><td><b>rise ±</b></td><td>Also slides the rotor along the axis by up to this many ångströms each way. Every height is another whole turn, so start at zero. The curve then shows the best height at each angle, and a strip under it draws every height at every angle, bright where the packing is good.</td></tr>
 </table>
 
 <p>Press <b>Scan</b>. A whole turn usually takes about a second, and the curve
@@ -690,8 +891,23 @@ Hover any line for what it means.</p>
   <tr><td><b>barrier</b></td><td>The mean height to climb out of a well, going forwards.</td></tr>
   <tr><td><b>depth range</b></td><td>Highest point minus lowest.</td></tr>
   <tr><td><b>asymmetry</b></td><td>Forward barrier against reverse, from −1 to 1. Zero is a rotor equally happy to turn either way. A dash means it cannot be measured: with one well per period, both directions cross the same peak.</td></tr>
-  <tr><td><b>as loaded</b></td><td>Where the orientation you loaded ranks among those scanned, such as <code>rank 1 of 72, in a well</code>. For an experimental structure it should be at or near the bottom.</td></tr>
+  <tr><td><b>as loaded</b></td><td>Where the orientation you loaded ranks among those scanned, such as <code>rank 1 of 72, in a well</code>. For an experimental structure it should be at or near the bottom, and a poor rank is a result about the scorer. It is stated as a sentence at the top as well.</td></tr>
 </table>
+
+<p>Under those come the mechanics, which are the same curve differentiated:</p>
+
+<table>
+  <tr><td><b>torque</b></td><td>Minus the steepest slope, and the angle it is at. What pushes the rotor back towards a well.</td></tr>
+  <tr><td><b>step</b></td><td>Degrees from one deep well to the next, and how many there are in a turn.</td></tr>
+  <tr><td><b>work / step</b></td><td>What it costs to leave a deep well. Whatever drives the thing has to supply at least this, every step.</td></tr>
+  <tr><td><b>stiffness</b></td><td>The curvature at the bottom of a well.</td></tr>
+  <tr><td><b>axial force</b>, <b>travel</b>, <b>axial stiffness</b></td><td>The same three <em>along</em> the axis, when the scan had a rise. The numbers for a piston.</td></tr>
+</table>
+
+<p>Angles and lengths here are real. The rest are in the scorer's units, so they
+compare within one design and mean nothing on their own, unless the scan was
+scored in kcal/mol. Nothing repacks as the part turns, so every stiffness and
+every barrier is an upper bound.</p>
 
 <div class="note">
 <p><b>Pick a step that divides the period.</b> Symmetry fixes the period before
@@ -723,22 +939,48 @@ are interdigitated: they mesh rather than rotate, and most of the curve is a
 steric wall. That is a finding about the assembly, not a fault in the scan.</p>
 
 <p>Running proteinCAD from its own Python server adds a second entry to the
-<b>score by</b> menu, <b>interface ddG</b>, reserved for a Rosetta energy
-function. It is a placeholder in this build and shows as unavailable.</p>
+<b>score by</b> menu: <b>interface ddG</b> from PyRosetta, which does answer in
+kcal/mol. It is greyed out until PyRosetta is installed there
+(<code>pip install 'proteincad[rosetta]'</code>, then
+<code>python3 -m proteincad.landscape setup-rosetta</code>; 1.5 GB, free, and
+licensed for non-commercial use). The website has no Python behind it, so it
+offers the packing score only.</p>
+
+<h2 id="twostates">Two states</h2>
+
+<p>The third entry in the Motion tab's menu. A rotor turns as a rigid piece; a
+hinge or a latch changes shape <em>within</em> a chain, and this is how to look at
+that. Load both states, choose them under <b>from</b> and <b>to</b>, name the part
+that should not move under <b>hold still</b> (<code>chain A and resi 1-95</code>),
+press <b>Pair them</b> and drag the slider.</p>
+
+<table>
+  <tr><td><b>rmsd there</b></td><td>How well the part you said holds still does. Near zero is what you want. If it is large, everything else is measured against a frame that does not fit.</td></tr>
+  <tr><td><b>moves most</b></td><td>The residue that travels furthest, after superposition.</td></tr>
+  <tr><td><b>path strain</b></td><td>How far the worst backbone bond is from 3.8 Å halfway across.</td></tr>
+</table>
+
+<p>Read the pairing line first. Two states numbered differently pair almost nothing
+and report a tiny motion, which looks like "it barely moves". And the frames in
+between are a straight line from one structure to the other, not a path the
+protein takes. <b>Reset</b> puts the coordinates back.</p>
 
 <h2 id="design">Designing proteins</h2>
 
 <p>This is the part that needs the Python server and a GPU. The Design tab will
 tell you plainly if it can't reach one.</p>
 
-<p>The idea: you pick a patch on a protein, and RFdiffusion draws a new protein
-backbone against it. That backbone has no sequence — every residue comes back as
-glycine, because it's a shape and nothing more. So there's a second step, where
-ProteinMPNN chooses amino acids for it and ESMFold folds that sequence on its
-own to see whether it comes back to the shape it was designed for.</p>
+<p>The idea: you pick a patch on a protein, and a model draws a new protein
+backbone against it. From RFdiffusion, the default, that backbone has no sequence —
+every residue comes back as glycine, because it's a shape and nothing more. So
+there's a second step, where ProteinMPNN chooses amino acids for it and another
+model folds that sequence on its own to see whether it comes back to the shape it
+was designed for. Then two questions you can ask of the result: does it
+<a href="#predict">go together</a> with its target, and is its
+<a href="#scoresite">site</a> really a site.</p>
 
-<p>The two steps are deliberately separate. The first takes minutes and is worth
-looking at before you pay for the second.</p>
+<p>The steps are deliberately separate. The first takes minutes and is worth
+looking at before you pay for the next.</p>
 
 <h3 id="site">1. Pick a site</h3>
 
@@ -761,10 +1003,27 @@ per residue — and fills in the length range for you.</p>
 hotspots. If you skip the volume entirely, nothing is lost — just set the length
 yourself.</p>
 
-<h3 id="protocols">3. Choose a protocol</h3>
+<h3 id="engines">3. Choose a model</h3>
 
-<p>The <b>make</b> menu at the top of Run. Six of them, and they want different
-things from you:</p>
+<p>The <b>with</b> menu at the top of Run. Five of them, and they are not
+interchangeable:</p>
+
+<table>
+  <tr><th>Model</th><th>Reach for it when</th><th>What comes back</th></tr>
+  <tr><td><b>RFdiffusion</b></td><td>You want a binder against a patch, or a symmetric assembly from nothing. The default. Six protocols.</td><td>A backbone with no sequence</td></tr>
+  <tr><td><b>RFdiffusion3</b></td><td>The question is about atoms: a ligand, an ion, an active site, DNA or RNA. Or you want a <a href="#rfd3">ring around an axle</a>. Eleven protocols.</td><td>Every atom, with a sequence</td></tr>
+  <tr><td><b>ESM3-open</b></td><td>You want sequence and structure together, or you have one and want the other. Five protocols: de novo, motif scaffolding, inverse folding, structure prediction, partial resample. Trained on single chains, so it has no binder protocol.</td><td>A sequence and a structure, with its own pTM and pLDDT</td></tr>
+  <tr><td><b>Proteina-Complexa</b></td><td>You want a binder from a model trained on interfaces. Three protocols: a protein, a small molecule, an active site. Needs the newer <a href="#whichgpu">card</a>.</td><td>A sequence and every atom</td></tr>
+  <tr><td><b>RFdiffusionAA</b></td><td><a href="#aroundligand">One ligand, one chain.</a> RFdiffusion3 now covers most of this; try that first.</td><td>A backbone with a placeholder sequence</td></tr>
+</table>
+
+<p>Not all of them have produced something on this site yet. See
+<a href="#works">What has been tried</a>.</p>
+
+<h3 id="protocols">4. Choose a protocol</h3>
+
+<p>The <b>make</b> menu, underneath. It offers the protocols of the model you
+picked, and they want different things from you. RFdiffusion's six:</p>
 
 <table>
   <tr><th>Protocol</th><th>What it does</th><th>Needs</th></tr>
@@ -787,7 +1046,89 @@ GPU machine by RFdiffusion's own
 doesn't make the files.</p>
 </div>
 
-<h3 id="contigs">4. Contigs</h3>
+<h3 id="rfd3">RFdiffusion3: conditions on atoms</h3>
+
+<p>The broadest model in the <b>with</b> menu. It designs every atom, side
+chains included, and takes its conditions one atom at a time. Eleven protocols
+under <b>make</b>: protein binder, ligand or ion binder, active site, motif
+scaffolding, unconditional, symmetric assembly, ring around an axle, DNA or RNA
+binder, cyclic peptide, partial diffusion and fixed-backbone redesign.</p>
+
+<p><b>Saying which atoms.</b> Cmd-click single atoms in the viewport, choose a
+condition next to <b>atoms</b> — hotspot, bury, leave exposed, hydrogen bond,
+fixed — and press <b>Add selection</b>. A whole residue goes in as
+<code>A56</code>; two atoms of it as <code>A56: CG,OH</code>. What was added is
+under Advanced, as text you can edit.</p>
+
+<p><b>The ligand box</b> takes names (<code>HEM</code>), several
+(<code>NAI,ACT</code>), one copy by chain and number (<code>B301</code>), or
+every copy (<code>ZN*</code>). Two ions are two molecules here.</p>
+
+<p><b>A ring around an axle.</b> Pick a residue of each chain that makes up the
+axle, set <b>symmetry</b> to C3, C5 or whatever the ring should be, and the
+length of one subunit. The axle is held exactly, its axis is measured, and the
+ring comes back around it. Open the Motion tab afterwards and turn it.</p>
+
+<p><b>Preview spec</b> shows the document the model would actually read, with
+every condition resolved — or says what is wrong with it, for nothing.</p>
+
+<div class="note warn">
+<p>For <b>Symmetric assembly</b> and <b>Ring around an axle</b> the length is
+<b>one subunit</b>. RFdiffusion's symmetric protocol takes the whole assembly,
+so the same number means a much smaller ring there.</p>
+<p>A design arrives with its own sequence, which belongs to its side chains and
+is not the last word: press <b>sequence</b> on it. Residues kept from your
+structure — an active site, a scaffolded motif — keep their identity through
+that step. None of its numbers says a design folds or binds.</p>
+</div>
+
+<p>The whole manual, which is also what the agent reads, is
+<a href="./rfd3-guide.md">rfd3-guide.md</a>.</p>
+
+<h3 id="aroundligand">Designing around a ligand or an ion</h3>
+
+<p>The <b>with</b> menu picks which model draws the backbone, and one of them
+works differently from the rest. <b>RFdiffusionAA</b>, like RFdiffusion3 above,
+conditions on something that is <em>not</em> a protein: it draws a chain
+around a ligand that is already in the file — a cofactor, a nucleotide, a metal
+ion — with that ligand's own atoms in the denoising at every step.</p>
+
+<p>The others can be <em>aimed</em> at a pocket; these two can see what is in it.
+RFdiffusion3 takes several molecules and conditions on their atoms, and is the
+one to reach for first: a Ca<sup>2+</sup> site, a haem pocket, a nucleotide
+switch.</p>
+
+<p>Pick it and the panel grows one row: <b>around</b>, listing the ligands and
+ions in the structure on screen. Ions are in that list even though every other
+ligand menu in the app leaves them out. Two protocols: <b>Ligand binder</b>
+builds a protein of the length you set around the molecule, and <b>Ligand with
+a protein motif</b> keeps the residues you picked and rebuilds the protein
+around the same molecule.</p>
+
+<div class="note warn">
+<p><b>Three things this engine does not do.</b></p>
+<p>The sequence it returns is a <b>placeholder</b> — upstream say so in as many
+words — so step 8 below is not optional here. And the sequence step is
+LigandMPNN where the machine has it, which sees the ligand, and ProteinMPNN,
+which does not, where it does not. Each design says which ran. Worth saying out
+loud whenever you report a result.</p>
+<p>It <b>says nothing about binding</b>. It is a generative model, not a scorer:
+a design that looks like a site is not evidence of one. Step 10 says whether the
+site is <em>determined</em>, which is a different question from what it is
+worth.</p>
+<p>It has <b>no symmetric protocol</b>, because the model takes one protein
+chain and one ligand. A ring comes from RFdiffusion's symmetric oligomer, which
+has no ligand.</p>
+</div>
+
+<p>If the structure holds several copies of the same ligand — four haems, two
+calciums — only the copy nearest the residues you picked is sent, and the panel
+says so. That is not tidiness: the model matches a ligand by residue
+<em>name</em> and treats every copy of that name as one molecule, so sending two
+would design around a two-part ligand that does not exist. With nothing picked
+and more than one candidate, the run is refused rather than guessed at.</p>
+
+<h3 id="contigs">5. Contigs</h3>
 
 <p>The <b>contigs</b> box is the string RFdiffusion actually gets. Leave it
 empty and one is built for you from what you picked — that's right almost every
@@ -801,12 +1142,15 @@ one into the box so you can change it rather than write it from scratch;
 <p>Roughly, <code>A1-46/0 60-70</code> means "keep chain A residues 1–46, chain
 break, then build 60 to 70 new residues".</p>
 
-<h3 id="advanced">5. Advanced settings</h3>
+<h3 id="advanced">6. Advanced settings</h3>
 
-<p>Everything RFdiffusion can be told, 44 settings in six groups: motif,
-sampling, model, symmetry, potentials, scaffold. The panel only shows the ones
+<p>Everything the chosen model can be told. For RFdiffusion that is 44 settings in
+six groups: motif, sampling, model, symmetry, potentials, scaffold; RFdiffusion3
+has 40 of its own, and a setting that belongs to another model is refused by name.
+The panel only shows the ones
 your protocol normally uses — <b>Show all</b> reveals the rest, <b>Reset</b>
-puts everything back to RFdiffusion's own defaults.</p>
+puts everything back to the model's own defaults. The contig box and the two
+settings below are RFdiffusion's.</p>
 
 <p>Two live out in the open because they're the ones people actually turn:</p>
 
@@ -821,7 +1165,8 @@ puts everything back to RFdiffusion's own defaults.</p>
 use RFdiffusion's default", which is different from explicitly sending
 <b>off</b>. The overrides box at the bottom passes anything you type straight to
 <code>run_inference.py</code>, one per line, for the rare thing the panel
-doesn't know about.</p>
+doesn't know about. The website refuses those, since they are the one thing it
+cannot check.</p>
 
 <div class="note">
 <p>If you're not sure whether a setting took effect, run the job and click
@@ -830,10 +1175,10 @@ was run with. It's the only way to tell a setting that was applied from one the
 GPU worker was too old to have heard of.</p>
 </div>
 
-<h3 id="run">6. Run it</h3>
+<h3 id="run">7. Run it</h3>
 
 <p>Set <b>designs</b> (how many backbones to generate — 4 to 8 is a sensible
-first go), a <b>seed</b> if you want the run repeatable, and press <b>Run
+first go, and 8 is the most the website takes in one job), a <b>seed</b> if you want the run repeatable, and press <b>Run
 design</b>. <b>Preview spec</b> shows exactly what would be sent, if you want to
 look before committing.</p>
 
@@ -845,7 +1190,7 @@ other. You can measure it, colour it, export it.</p>
 <p>Jobs keep running if you close the tab. They're on the server, not in the
 browser.</p>
 
-<h3 id="sequence">7. Sequence and fold</h3>
+<h3 id="sequence">8. Sequence and fold</h3>
 
 <p>A backbone isn't a protein yet. Set the numbers under <b>Sequence and
 fold</b> — how many sequences to design (<b>seqs</b>, 8 is fine), how many of
@@ -853,11 +1198,31 @@ those to actually fold (<b>fold</b>, 2 by default because folding is the slow
 part), and the sampling temperature. Then find the finished job in the Jobs
 list and press a design's number in its <b>sequence</b> row.</p>
 
+<p><b>check with</b> picks what folds it. <b>ESMFold</b> folds one chain.
+<b>Boltz-1</b> folds every designed chain together, so it is the one for a ring or
+a binder of several chains. <b>whichever is there</b> uses Boltz-1 when the machine
+has it, which on this website it does. The two models' numbers are not comparable.
+<b>against the target</b> predicts the design with what it was designed for.</p>
+
+<p><b>sequence with</b> picks what chooses the amino acids. <b>ProteinMPNN</b> sees
+the backbone and the protein beside it. <b>LigandMPNN</b> also sees the ligands,
+metal ions and DNA around it, which is what a pocket, a metal site or a DNA
+binder needs. <b>whichever is there</b> uses LigandMPNN when the structure holds
+one of those and the machine has it, and ProteinMPNN otherwise; each design says
+which ran. Choosing LigandMPNN shows <b>noise</b>, the coordinate noise its
+checkpoint was trained with (0.1 Å is the default; higher suits a backbone a
+model drew rather than a crystal), and <b>side chains of held residues</b>, which
+lets it see the side chains of the residues you kept. A residue you hold must be
+held in every chain of a ring, or the job is refused, because LigandMPNN would
+quietly redesign it. On a laptop with RFdiffusion3 installed the LigandMPNN
+runner chooses sequences for free and does not fold them: the fold check is a
+second job on a machine with a GPU.</p>
+
 <p>When it finishes you get a line like:</p>
 
 <pre><code>✓ 2 of 8 folded · best 1.34 Å from the backbone, pLDDT 87</code></pre>
 
-<p>That's the number that matters. ESMFold saw only the sequence — no
+<p>That's the number that matters. The predictor saw only the sequence — no
 coordinates, no backbone. If it comes back within <b>2 Å</b> of the shape you
 designed, with <b>pLDDT above 80</b>, the sequence really does encode that
 shape. That's the standard self-consistency filter and it kills most bad
@@ -875,21 +1240,210 @@ result for its numbers, or switch to sticks: a real prediction has side chains,
 a backbone doesn't.</p>
 </div>
 
-<p>What this does <em>not</em> tell you is whether your design binds. It folds
-the new chain on its own, so it measures self-consistency, not affinity. A
-design that passes this is worth taking further; it isn't a binder yet.</p>
+<p>What this does <em>not</em> tell you is whether your design binds. It measures
+self-consistency, not affinity. A design that passes this is worth taking further;
+it isn't a binder yet.</p>
+
+<h3 id="predict">9. Predict a complex</h3>
+
+<p>Boltz-1 predicts a structure from sequences — protein, DNA, RNA and small
+molecules together — with a confidence for every interface. It is the only check
+here that looks at whether two things go together.</p>
+
+<p>The usual way in is the <b>predict</b> row under a finished job: it predicts that
+design with the target it was made for. The <b>Predict a complex</b> section does
+anything else. Tick <b>the structure on screen</b>, or type chains, or both:</p>
+
+<pre><code>&gt;protein copies=2
+MKVLIS…
+&gt;ligand ccd
+ATP</code></pre>
+
+<p><b>binder</b> says which chains are the binder, so that the numbers are about
+that side. <b>samples</b> draws several structures; several that disagree are the
+model not knowing. Every result carries one sentence saying what decided it, and
+they are worth reading in this order:</p>
+
+<ol>
+  <li><b>Did the target come back?</b> If it is more than 4 Å from itself, the
+  answer is <em>no evidence either way</em>, and nothing about the interface
+  counts. This usually means a natural protein was predicted with no
+  alignment.</li>
+  <li><b>ipTM.</b> 0.8 and over is a confident interface. Under 0.6 is probably not
+  one. Between them is not evidence for or against, however close to 0.8.</li>
+  <li><b>Where it landed</b>, in ångströms from where it was designed to be.</li>
+</ol>
+
+<div class="note warn">
+<p>None of it is an affinity. No alignments are fetched: right for a designed
+protein, which has no relatives, and weak for a natural one. You can give an
+<code>a3m</code> file. A <b>pocket</b> is an instruction, so a prediction that
+obeys it is not evidence that the pocket is right.</p>
+</div>
+
+<h3 id="scoresite">10. Score a site</h3>
+
+<p>The fold check looks at where the backbone goes. It never judges a
+<b>side chain</b>, and it never looks at a ligand at all — so a designed pocket
+can pass stage two with nothing said about whether it holds anything. "The fold
+check passed" means the chain is a protein. It doesn't mean the hole in the
+middle of it is a site.</p>
+
+<p><b>Score a site</b> answers that, using
+<a href="https://github.com/baker-laboratory/PLACER">PLACER</a> — a network that
+works atom by atom rather than residue by residue. It rebuilds a small
+neighbourhood of your structure many times over, and <b>the spread across those
+models is the measurement</b>: a pocket whose side chains come back fifty
+different ways isn't a pocket.</p>
+
+<p>Two protocols:</p>
+
+<ul>
+<li><b>side chains at a site</b> — give it a residue at the middle of the site.
+Click one in the viewport and press <b>from selection</b>, or type it as
+<code>A-149</code>. Needs no ligand, so this is the one to use on a design.</li>
+<li><b>a ligand's pose</b> — pick a ligand that's <em>already in the
+structure</em> from the menu. It's taken out, put back, and scored, with
+everything else held where it is.</li>
+</ul>
+
+<p>Then press <b>Score the site</b> to run it on what's on screen, or press a
+design's number in the <b>score site</b> row of a finished sequence job. When it
+finishes you get a line like:</p>
+
+<pre><code>✓ A-149: determined — best prmsd 1.41 Å, under 2 · 78% of the ensemble under 2 Å</code></pre>
+
+<p><b>prmsd</b> is the model's own guess at how far off it is, in ångströms.
+Under <b>2.0</b> is trustworthy. Up to <b>4.0</b> is still usable if the plddt
+numbers are above 0.8 and that's as good as it gets. Above that, the model is
+telling you it doesn't know where those atoms go — which is a real answer about
+your design, not a tool that failed.</p>
+
+<div class="note">
+<p>Every model carries its per-atom prmsd in the <b>B-factor</b> column, so
+colouring by B-factor shows you <em>which</em> atoms the ensemble disagreed
+about. That's usually more useful than the summary: a pocket can be nailed down
+everywhere except the one loop you care about.</p>
+</div>
+
+<div class="note warn">
+<p><b>It can't dock a new molecule.</b> There's no SMILES box, and no way to
+hand it a ligand file. The ligand has to be in the structure already, roughly
+where you think it goes — then this tells you whether that guess holds up. For
+an empty pocket, score the side chains instead, or <a href="#predict">predict the
+pair</a>.</p>
+<p><b>It can't judge a single ion.</b> A lone atom is only nudged, so it comes back
+confident wherever it lands. Score the side chains around it instead. And a name
+that fits several ligands is refused: pick one by chain and number,
+<code>A-HEM-142</code>.</p>
+<p><b>DNA and RNA can't be part of the site.</b></p>
+<p><b>It won't run on a bare backbone.</b> A backbone is all glycine, and
+glycine has no side chain, so there'd be nothing to be uncertain about and the
+number would look confident and mean nothing. Do step 8 first, then score what
+comes out of it.</p>
+</div>
+
+<p>Unlike everything else on this page, this one doesn't need a GPU — it's a
+second or two per model on a graphics card and about a minute on a laptop's
+processor, so a small run works anywhere.</p>
+
+<h4>Scoring as the sequences are designed</h4>
+
+<p>Doing it in two jobs leaves you joining a score back up to the design it was
+about, by name, out of a list. So you don't have to: tick <b>score the site of
+each design</b> in <b>Sequence and fold</b> before you press a design's
+<b>sequence</b> button, and each sequence comes back with its site number
+already on it, next to its own fold number. A job that does this uses ESMFold for
+the fold check.</p>
+
+<p>You don't have to say where, either. With nothing picked it scores the side
+chains at <b>the residues you picked for the design</b> — which is where the
+pocket is, since that's what the backbone was built against. Pick a residue or a
+ligand in <b>Score a site</b> and it uses that instead; the line under the
+tickbox always tells you which it will be before you run anything.</p>
+
+<p>The design is scored <em>with its target</em>, not on its own: half an
+interface would be a number about a different structure. Each design gets 20
+models rather than 50, because what matters when you're comparing eight designs
+is that all eight were asked the same question the same number of times — and on
+the website the total is held down, so asking for more designs gives each of
+them fewer models rather than a bigger bill.</p>
+
+<div class="note">
+<p>Both stages report a confidence and they are <em>not</em> the same number.
+PLACER's arrive prefixed — <code>site_prmsd</code>, <code>site_plddt</code> —
+beside the fold's own <code>plddt</code> and <code>rmsd_to_backbone</code>. The
+<b>FASTA</b> button writes them into the header lines too, so a sequence you
+paste somewhere else carries what judged it.</p>
+</div>
+
+<h3 id="dock">11. Dock</h3>
+
+<p>When you have the parts and not the assembly: a ring from one protein, a ring
+onto an axle, an axle packed into a ring's hole, a cage, a sheet, or one protein
+against another. RPXDock tries every way of putting them together and scores each
+by whether the residue pairs across the new interface are ones seen in real
+structures. It moves rigid bodies and does not look at the sequence, so what comes
+back is a <em>shape</em>.</p>
+
+<ol>
+<li>Load the parts. A component that has to be a ring must be the <b>whole ring</b> —
+every chain — because its axis is found from its copies. Where it sits on screen
+doesn't matter.</li>
+<li>In <b>Dock</b>, choose what to make. The <b>architecture</b> box says exactly which:
+<code>C5</code> is a ring of five, <code>T32</code> a tetrahedral cage from a trimer and a
+dimer, <code>AXLE_1_3_8</code> a C8 ring on a C3 axle.</li>
+<li>Pick a structure for each component. <b>site</b> limits which residues may be in
+the interface: select some and press <b>From selection</b>.</li>
+<li>Press <b>Check</b>. It tells you which ring was found in each one, or why none was.
+Nothing is run.</li>
+<li>Press <b>Dock</b>, then load the results from <b>Jobs</b>. Each protein gets its own
+colour.</li>
+<li>Press a number in the <b>sequence</b> row. Only the residues that now face each other
+are redesigned; the rest are held, and copies share one sequence.</li>
+</ol>
+
+<table>
+  <tr><td><b>Ring from one protein</b></td><td><code>C2</code>–<code>C60</code></td></tr>
+  <tr><td><b>Ring on an axle</b></td><td><code>AXLE_3</code>, or <code>AXLE_1_3_8</code> for different symmetries. The axle stays where it is.</td></tr>
+  <tr><td><b>Build a plug in a hole</b></td><td><code>PLUG_C3</code>: copies of the first, packed inside the second.</td></tr>
+  <tr><td><b>Dihedral</b></td><td><code>D3_3</code>, <code>D3_2</code>, <code>D32</code></td></tr>
+  <tr><td><b>Cage</b></td><td><code>T3</code>, <code>O43</code>, <code>I53</code>, <code>O432</code>… the digits are the symmetry each part arrives with, in order.</td></tr>
+  <tr><td><b>Two-dimensional layer</b></td><td><code>P6_32</code>, <code>P4_42</code>… one patch of the sheet comes back.</td></tr>
+  <tr><td><b>Two proteins together</b></td><td><code>ASYM</code>. The first stays where it is.</td></tr>
+  <tr><td><b>Score as it stands</b></td><td><code>SCORE</code>: no search. What to hold a dock's score against.</td></tr>
+</table>
+
+<p><b>Reading it.</b> The score is not an energy and no value of it means the assembly
+will form. It compares docks of the same parts and nothing else. If the second best is
+within a tenth of the best, several arrangements fit and that is the answer. Docks
+whose backbones come within 3 Å are set aside and counted.</p>
+
+<div class="note warn">
+<p><b>The tables here see helices only.</b> A protein made of strands has nothing to
+score with, and the search will say so or come back with docks that are contact and
+nothing more. That isn't a verdict on your protein.</p>
+</div>
+
+<p>A cage of sixty or more copies is too many chains for a PDB file. You get one unit
+and everything touching it, and the rest as records that PyMOL and ChimeraX turn into
+the whole cage.</p>
 
 <h2 id="gpu">Where the GPU is</h2>
 
-<p>The <b>on</b> menu beside Run picks which one. Three possibilities:</p>
+<p>The <b>on</b> menu beside Run picks which one. What is in it depends on what is
+set up:</p>
 
 <table>
   <tr><td><b>mock</b></td><td>No GPU at all. Builds a real helical bundle and puts it where the volume was drawn, so you can exercise the whole workflow offline. <b>It is not a design method</b> — nothing it produces means anything biologically. It exists for testing.</td></tr>
+  <tr><td><b>rfd3</b>, <b>placer</b></td><td>This computer, when you run proteinCAD yourself and have set them up: RFdiffusion3 on a Mac's own graphics, and site scoring on anything.</td></tr>
+  <tr><td><b>forge</b></td><td>ESM3 over its makers' API, with a token and no GPU anywhere. ESM3 only, and no sequence-and-fold step.</td></tr>
   <tr><td><b>remote</b></td><td>A GPU you started yourself, usually a Colab notebook with a tunnel. Set the address under <b>Compute endpoint</b>. A Colab tunnel gets a new address every session, and that box is where you follow it without restarting anything.</td></tr>
   <tr><td><b>ec2</b></td><td>A machine on AWS that's created when somebody needs it and destroyed when nobody does. On the version at adumbra.burakayy.com this is the only option, and it's already selected.</td></tr>
+  <tr><td><b>cloud</b></td><td>The website's GPU, used from a copy you run yourself, under your own sign-in and allowance.</td></tr>
 </table>
 
-<p>With <b>ec2</b> you get a <b>GPU</b> section showing the state. The instance
+<p>With <b>ec2</b> on your own copy you get a <b>GPU</b> section showing the state. The instance
 is kept stopped, because a GPU bills by the second whether or not it's
 computing. The first job that needs it starts it — about a minute or two — and
 it stops itself once nothing has needed it for fifteen minutes. The countdown is
@@ -913,26 +1467,32 @@ destroyed fifteen minutes after the last job.</p>
 the <b>GPU machine</b> section shows them happening rather than hiding them:</p>
 
 <table>
-  <tr><td><b>Start GPU machine</b></td><td>Asks AWS for one. Four or five minutes to exist, boot, and pull the model software — the panel says which stage it's on.</td></tr>
-  <tr><td><b>Download</b> beside each model</td><td>Fetches that model's weights onto it — RFdiffusion is 3.9 GB, ESMFold 8.5 GB, ProteinMPNN a tenth of that. Half a minute each. The bar shows the megabytes.</td></tr>
+  <tr><td><b>Start GPU machine</b></td><td>Asks AWS for one. About three minutes to exist, boot, and pull the software — the panel says which stage it's on.</td></tr>
+  <tr><td><b>Download</b> beside each model</td><td>Fetches that model's weights onto it — RFdiffusion is 3.9 GB, RFdiffusion3 2.7 GB, Boltz-1 3.9 GB, ESMFold 8.4 GB, ProteinMPNN 27 MB, LigandMPNN 42 MB. Well under a minute each. The bar shows the megabytes.</td></tr>
 </table>
+
+<p>What the machine pulls as it boots is a small image holding <b>RFdiffusion3,
+ProteinMPNN and Boltz-1</b>. Every other model is in a much larger one, fetched when
+the first job that needs it arrives. So an RFdiffusion job on a fresh machine waits
+several minutes longer than an RFdiffusion3 one, once.</p>
 
 <p><b>Run design</b> lights up when the machine is ready and the models that
 protocol needs are there. Until then it tells you what's left — "Start the GPU
 machine, then download RFdiffusion."</p>
 
-<p>The <b>sequence</b> buttons need different weights, ProteinMPNN and ESMFold,
-and there's no point making you fetch eight gigabytes before you've drawn a
-backbone. So they are never greyed out. Press one before those models are on
+<p>The <b>sequence</b> buttons need different weights, ProteinMPNN (or LigandMPNN, if
+that's what you chose) and Boltz-1 (or
+ESMFold, if that's what you chose), and there's no point making you fetch gigabytes
+before you've drawn a backbone. So they are never greyed out. Press one before those models are on
 the machine and it tells you what is missing and starts downloading it, with
 the progress showing in the GPU machine section. It does not then run on its
 own: press it again once the models show ready. If the machine itself is not
 running, it says that instead.</p>
 
-<p>You don't have to press any of it. Pressing <b>Run</b> with nothing
-downloaded works fine — the job just spends that time first instead, and says
-"fetching the models this job needs" while it does. The buttons exist so you can
-get the waiting out of the way while you're still setting a design up.</p>
+<p>The buttons are there so you can get the waiting out of the way while you're
+still setting a design up. The <a href="#agent">agent</a> doesn't need them: a job
+it sends starts a machine and fetches its own weights, and says "fetching the
+models this job needs" while it does.</p>
 
 <p>Three things follow from the machine being shared:</p>
 
@@ -947,13 +1507,47 @@ get the waiting out of the way while you're still setting a design up.</p>
   because everyone shares the machine. It also goes on its own after fifteen idle
   minutes.</li>
   <li><b>Starting it again is a fresh download.</b> Nothing survives, because
-  nothing exists. That's the trade for it costing about a dollar a month rather
-  than seventeen.</li>
+  nothing exists. That's the trade for it costing next to nothing
+  while nobody is using it.</li>
 </ul>
+
+<p>There is a second kind of machine under it, <b>Machine with no GPU</b>, which
+runs site scoring and nothing else. It is slower and not cheaper; it is for when no
+card is to be had, or the card is busy.</p>
 
 <p>Occasionally you'll see "AWS has no g4dn.xlarge to spare in any of the three
 zones". That one is exactly what it says — the region is full — and it usually
-clears in a few minutes. Press Start again.</p>
+clears in a few minutes. Press Start again, or pick the other card, which is a
+different pool and may well have room.</p>
+
+<h3 id="whichgpu">Which GPU</h3>
+
+<p>Next to <b>Start GPU machine</b> is a menu of the cards this deployment can
+start. It only appears when there is no machine, because the machine is shared
+— swapping the card under somebody else's running design is not something the
+button will do. To change it, retire the machine and start another.</p>
+
+<table>
+  <tr><th>Card</th><th>Roughly</th><th>Good for</th></tr>
+  <tr><td><code>g4dn.xlarge</code> — NVIDIA T4, 16 GB</td><td>$0.53/h</td>
+      <td>The default, and the cheapest. Everything except Proteina-Complexa
+      runs on it.</td></tr>
+  <tr><td><code>g6.xlarge</code> — NVIDIA L4, 24 GB</td><td>$0.80/h</td>
+      <td>Newer and about half as much again. The only one that can run
+      <b>Proteina-Complexa</b>, which needs an Ampere-or-newer card — on a T4
+      that job cannot start at all.</td></tr>
+</table>
+
+<p class="muted">Prices are the us-east-1 on-demand rate at the time of
+writing, and are there to compare rather than to budget from.</p>
+
+<p>From the panel, pick the card before you press Start. When the agent sends a
+design with nothing running, a machine that can run it is started: the L4 for
+Proteina-Complexa, the T4 for the rest.</p>
+
+<p>If an engine can't run on the machine that <i>is</i> running, the line under
+the <b>with</b> menu says so before you press Run, rather than four minutes of
+boot and a container start later.</p>
 
 <h2 id="account">Signing in</h2>
 
@@ -979,17 +1573,22 @@ fifty cents an hour and somebody is paying for it. So:</p>
 </ul>
 
 <p>Once you're in, the Account section shows how many jobs you've used today.
-There are three limits, and they exist because every one of those jobs is GPU
-time:</p>
+The limits exist because every one of those jobs is GPU time somebody else is
+paying for:</p>
 
 <table>
-  <tr><td><b>20 a day</b></td><td>per person. Resets at midnight UTC — the panel says how long that is.</td></tr>
+  <tr><td><b>2 a day</b></td><td>per account. Resets at midnight UTC — the panel says how long that is.</td></tr>
+  <tr><td><b>10 a day</b></td><td>across everybody's accounts together. When that runs out, it's out for today even if you have used none of yours. The panel shows both.</td></tr>
   <tr><td><b>2 at once</b></td><td>queued or running. Wait for one, or cancel it.</td></tr>
-  <tr><td><b>100 a day</b></td><td>across everybody together.</td></tr>
+  <tr><td><b>8 designs</b></td><td>in one job.</td></tr>
 </table>
 
-<p>A sequence-and-fold run counts the same as a backbone run, because it uses
-the same card for about as long.</p>
+<p>The people who run the site have a larger allowance, 20 a day, inside a ceiling
+of 100 for everything together. Two jobs is one design and its sequence step, so
+plan for that. If you want more, run proteinCAD yourself against a GPU of your own.</p>
+
+<p>Every job counts the same: a backbone, a sequence-and-fold run, a prediction, a
+site score. A job that fails still counts. Jobs the agent sends are your jobs.</p>
 
 <p>Starting the GPU machine is counted too — five a day each, twenty across
 everyone. A machine that starts and runs nothing still bills for its idle
@@ -997,7 +1596,7 @@ minutes, which is what that limit is for.</p>
 
 <p>Two smaller differences on the shared copy. Structures come straight from the
 RCSB, and maps straight from EMDB, rather than through the server, so
-<b>Fetch</b> works exactly the same but nothing is cached for you. And finished designs download through a link that's
+<b>Fetch</b> works exactly the same but nothing is cached for you. Finished designs download through a link that's
 good for five minutes — if you leave a job list open for an hour and click
 <b>Load</b>, refresh the list first.</p>
 
@@ -1021,10 +1620,40 @@ thing on its own.</p>
   <tr><td><kbd>Backspace</kbd></td><td>Hide the selection's chains</td></tr>
   <tr><td><kbd>Cmd/Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything</td></tr>
   <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Collapse the left / right panel</td></tr>
+  <tr><td><kbd>L</kbd></td><td>Switch between the light and dark theme</td></tr>
 </table>
+
+<p>The theme is also a button in the toolbar, and it is remembered — this page
+follows the viewer's choice, and the viewer opens in whatever you left it in.
+Dark is what you get until you change it. The viewport changes with everything
+else; the molecule colours do not, since they are chosen to tell chains and
+secondary structure apart rather than to match the furniture.</p>
 
 <p>The <b>?</b> button in the toolbar shows the short version of this without
 leaving the viewer.</p>
+
+<h2 id="works">What has been tried</h2>
+
+<p>Everything above is built. Not everything has been seen to work on this site's
+GPU, and you should know which before you spend a job on it. As of 29 November
+2026:</p>
+
+<table>
+  <tr><th>Model</th><th>On this site</th></tr>
+  <tr><td><b>RFdiffusion</b></td><td>Produces designs.</td></tr>
+  <tr><td><b>RFdiffusion3</b></td><td>Produces designs. Only motif scaffolding has been run here; all eleven protocols have been run on a Mac.</td></tr>
+  <tr><td><b>ESM3-open</b></td><td>Produces designs.</td></tr>
+  <tr><td><b>ProteinMPNN</b>, <b>ESMFold</b></td><td>Work.</td></tr>
+  <tr><td><b>LigandMPNN</b></td><td>Works on a Mac, with no GPU, where it chooses a sequence for a haem-bound protein, for a ring of copies, with residues held and in a bilayer. Added 30 November; it is not on this website yet. Its weights have to be published and the machine rebuilt first.</td></tr>
+  <tr><td><b>RPXDock</b></td><td>Works on a Mac, every kind of assembly in the list. On this website it has not been tried yet. The tables it has here see helices only.</td></tr>
+  <tr><td><b>Boltz-1</b></td><td>Works. It has predicted proteins and a protein with a metal ion; it has not yet been given two proteins.</td></tr>
+  <tr><td><b>PLACER</b></td><td>Not working here yet. Its first job failed for libraries missing from the machine; the fix runs on a Mac and has not been tried here.</td></tr>
+  <tr><td><b>RFdiffusionAA</b></td><td>Has not produced a design yet. The fault that stopped it has been fixed and not retried.</td></tr>
+  <tr><td><b>Proteina-Complexa</b></td><td>Has not produced a design yet. The same. Only its protein-target protocol is installed.</td></tr>
+</table>
+
+<p>Nothing on this site has been made in a lab. No number here is an affinity, and
+none of them says a design will work in a tube.</p>
 
 <h2 id="trouble">When something breaks</h2>
 
@@ -1044,6 +1673,10 @@ leaving the viewer.</p>
   <tr><td><b>Scan</b> is greyed out</td><td>Hover it for the reason. Usually no rotor or no axle has been chosen yet.</td></tr>
   <tr><td>"…does not have two distinct molecules"</td><td><b>Guess from molecules</b> needs two different molecules to tell apart. Select the chains of each part yourself and use <b>From selection</b>.</td></tr>
   <tr><td>"a landscape is measured within one structure"</td><td>The rotor and the axle are in two different loaded files. <b>Export</b> the scene, which writes both into one PDB file, load that back in and pick the parts again.</td></tr>
+  <tr><td>A "daily" refusal when you have run nothing today</td><td>The allowance shared by everybody's accounts is used up. The Account section shows it. It resets at midnight UTC.</td></tr>
+  <tr><td>Bob or the Agent tab is asking for a key</td><td>The agent needs an API key of your own. Choose your provider under <b>Provider</b> and paste its key. If it says the key has no credit, add some with the provider.</td></tr>
+  <tr><td>The agent says "waiting for you"</td><td>It wants an approval, or its budget has run out. Both are a button, in Bob and in the Agent tab.</td></tr>
+  <tr><td>A prediction says "no evidence either way"</td><td>The target did not come back as itself, so nothing about the interface counts. Give it an alignment, or predict fewer chains.</td></tr>
   <tr><td>"too coarse to check" beside the period</td><td>This step size cannot test the period symmetry predicts. The note underneath names a step that can.</td></tr>
   <tr><td>"This machine is running an older build"</td><td>The shared GPU machine started before the site was last updated and keeps the code it booted with. <b>Retire</b> it; the next design starts a current one.</td></tr>
   <tr><td>"Asked to retire … and still running"</td><td>The machine is too old to act on a retire. Only whoever runs the deployment can clear it, by terminating the instance in the AWS console.</td></tr>
@@ -1054,13 +1687,36 @@ leaving the viewer.</p>
   <p>proteinCAD is a viewer with a design loop attached. It shows the asymmetric
   unit as deposited — mmCIF assembly operators aren't applied — and surfaces are
   Gaussian rather than solvent-excluded. Large density maps are block-averaged
-  to fit in memory, and the landscape score is a geometric packing measure, not
-  an energy.</p>
+  to fit in memory, and the landscape score on the website is a geometric packing
+  measure, not an energy.</p>
   <p><a href="./index.html">Back to the viewer</a></p>
 </footer>
 
 </main>
 </div>
+
+<script>
+// Small enough to live here: this page has no module graph of its own, and
+// importing one for a two-line toggle would mean shipping src/ to a static
+// page that otherwise depends on nothing.
+(function () {
+  var root = document.documentElement;
+  var button = document.getElementById('theme');
+  if (!root.dataset.theme) root.dataset.theme = 'dark';
+  function label() {
+    var next = root.dataset.theme === 'light' ? 'dark' : 'light';
+    // Named for what pressing it does, like the viewer's.
+    button.textContent = next === 'light' ? 'Light' : 'Dark';
+    button.title = 'Switch to ' + next + ' mode';
+  }
+  button.addEventListener('click', function () {
+    root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light';
+    try { localStorage.setItem('proteincad.theme', root.dataset.theme); } catch (e) {}
+    label();
+  });
+  label();
+})();
+</script>
 
 </body>
 </html>

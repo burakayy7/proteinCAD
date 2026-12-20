@@ -213,24 +213,59 @@ export class Component {
  * throughout.
  */
 export function splitComponents(structure, rotorChains, axleChains, matrices = null) {
+  for (const id of rotorChains) {
+    if (axleChains.includes(id)) {
+      throw new LandscapeError(`chain ${id} is in both the rotor and the axle`);
+    }
+  }
+  return gatherComponents(structure,
+    { rotor: [...rotorChains], axle: [...axleChains] }, matrices);
+}
+
+/**
+ * One part of a structure, on its own.
+ *
+ * A ring measured against nothing is a real question -- what is the symmetry
+ * axis of this C4 oligomer, how wide is its pore -- and `splitComponents` could
+ * not be asked it: everything here came in pairs, so measuring one part meant
+ * inventing a second, and naming the same chains twice is how that attempt
+ * ended ("chain A is in both the rotor and the axle"). One part is the general
+ * case and two is a pair of them.
+ */
+export function singleComponent(structure, chains, matrices = null, name = 'part') {
+  return gatherComponents(structure, { [name]: [...chains] }, matrices)[name];
+}
+
+/**
+ * Pull named groups of chains out of a loaded structure, as rigid parts.
+ *
+ * `matrices` is the per-chain world transform, so a structure the user has
+ * moved is measured where it sits rather than where the file put it -- the same
+ * thing `chainMatrices()` feeds the PDB writer.
+ *
+ * Hydrogens and waters are dropped: deposited structures mostly have no
+ * hydrogens and predicted ones mostly do, and a landscape that changes
+ * depending on which you fed it is worse than one computed on heavy atoms
+ * throughout.
+ */
+function gatherComponents(structure, groups, matrices = null) {
   const wanted = new Map();
-  for (const id of rotorChains) wanted.set(id, 'rotor');
-  for (const id of axleChains) {
-    if (wanted.get(id) === 'rotor') throw new LandscapeError(`chain ${id} is in both the rotor and the axle`);
-    wanted.set(id, 'axle');
+  for (const [name, chains] of Object.entries(groups)) {
+    for (const id of chains) wanted.set(id, name);
   }
 
-  const parts = {
-    rotor: new Component('rotor', [...rotorChains]),
-    axle: new Component('axle', [...axleChains]),
-  };
-  const gathered = { rotor: [], axle: [] };
+  const parts = {};
+  const gathered = {};
+  for (const [name, chains] of Object.entries(groups)) {
+    parts[name] = new Component(name, [...chains]);
+    gathered[name] = [];
+  }
 
   const point = [0, 0, 0];
   for (const residue of structure.residues) {
     const chain = structure.chains[residue.chainIndex];
     const which = chain ? wanted.get(chain.id) : undefined;
-    if (!which || residue.kind === Kind.WATER) continue;
+    if (which === undefined || residue.kind === Kind.WATER) continue;
     const matrix = matrices ? matrices[residue.chainIndex] : null;
 
     for (let i = residue.start; i <= residue.end; i++) {
@@ -249,10 +284,9 @@ export function splitComponents(structure, rotorChains, axleChains, matrices = n
     }
   }
 
-  for (const which of ['rotor', 'axle']) {
+  for (const [which, part] of Object.entries(parts)) {
     const flat = gathered[which];
     const count = flat.length / 4;
-    const part = parts[which];
     if (!count) {
       throw new LandscapeError(`the ${which} has no heavy atoms in chains `
         + `${part.chains.join(', ') || '(none given)'}`);
@@ -329,6 +363,33 @@ export function foldFrom(angles, count) {
   return 0;
 }
 
+/** The atoms two chains have in common, as two parallel lists. */
+function pairAtoms(reference, other) {
+  const moving = [];
+  const fixed = [];
+  for (const [key, position] of reference) {
+    const match = other.get(key);
+    if (match) { moving.push(position); fixed.push(match); }
+  }
+  return { moving, fixed };
+}
+
+/** The same atoms, numbered from this chain's own first residue. */
+function rebase(atoms) {
+  let first = Infinity;
+  for (const key of atoms.keys()) {
+    const seq = Number(key.slice(0, key.indexOf('|')));
+    if (seq < first) first = seq;
+  }
+  if (!Number.isFinite(first)) return atoms;
+  const out = new Map();
+  for (const [key, position] of atoms) {
+    const cut = key.indexOf('|');
+    out.set(`${Number(key.slice(0, cut)) - first}${key.slice(cut)}`, position);
+  }
+  return out;
+}
+
 /** The symmetry axis of one component, from its own chains. */
 export function componentAxis(component) {
   const chains = component.chains.filter((c) => (component.byChain.get(c) || new Map()).size >= 4);
@@ -344,11 +405,17 @@ export function componentAxis(component) {
   for (const chain of chains) {
     if (chain === reference) continue;
     const other = component.byChain.get(chain);
-    const moving = [];
-    const fixed = [];
-    for (const [key, position] of referenceAtoms) {
-      const match = other.get(key);
-      if (match) { moving.push(position); fixed.push(match); }
+    let { moving, fixed } = pairAtoms(referenceAtoms, other);
+    if (moving.length < 4) {
+      // Nothing paired on absolute residue number. A symmetric assembly out of
+      // RFdiffusion numbers straight through its chains -- A is 1-120, B is
+      // 121-240 -- so a copy shares no residue number with its own mate and the
+      // superposition that would recover the symmetry has nothing to superpose.
+      // Every de novo ring this pipeline makes arrives that way, and the fold
+      // came back 0 for all of them. Counting from each chain's own first
+      // residue pairs them; it is tried second so an experimental entry with
+      // genuinely matching numbering keeps pairing the way it always has.
+      ({ moving, fixed } = pairAtoms(rebase(referenceAtoms), rebase(other)));
     }
     if (moving.length < 4) continue;
     const { angle, axis } = kabschRotation(moving, fixed);
@@ -927,7 +994,7 @@ export function scan(rotor, axle, axis, angles, rises = [0], onPoint = null) {
   return points;
 }
 
-export { descriptors } from './landscape-descriptors.js';
+export { descriptors, mechanics } from './landscape-descriptors.js';
 
 /* ------------------------------------------- which landscape a structure has */
 

@@ -167,6 +167,248 @@ export function descriptors(points, expected = 0) {
   };
 }
 
+/* ------------------------------------------------------------- the mechanics */
+
+// 1 kcal/mol is 4184 / 6.02214076e23 = 6.9477e-21 J. Read over an angle that is
+// a torque and over a length a force, so these two constants are one number
+// twice -- see `mechanics()` in proteincad/landscape.py, which this mirrors.
+export const KCAL_IN_PN_NM = 6.9477;
+export const KCAL_PER_A_IN_PN = 69.477;
+
+// The share of the whole depth range a part may slide through and still count
+// as travel rather than as climbing. The same tenth deep wells are cut at.
+export const TRAVEL_SHARE = 0.1;
+
+/**
+ * Torque, stiffness, step and travel, differentiated off a finished scan.
+ *
+ * The curve `descriptors()` reads is a potential, and a potential's derivatives
+ * are the mechanics: the slope is a torque, the curvature at the bottom of a
+ * well is a torsional spring constant, the spacing of the wells is a step, the
+ * depth of one is the work it costs to leave it. Along the rise the same three
+ * are an axial force, an axial stiffness and a travel -- which is the
+ * vocabulary a piston is specified in rather than a rotor.
+ *
+ * Nothing here is a new measurement; it is arithmetic on a scan that has
+ * already run. Two honesties carried in the reply rather than left to the
+ * reader: the unit is whichever scorer ran, and with the geometric one it is
+ * arbitrary, so `physical` is null unless the scores were kcal/mol; and these
+ * are rigid-body derivatives, so every stiffness and barrier is an upper bound
+ * on one that could repack.
+ *
+ * Mirrors `mechanics()` in proteincad/landscape.py exactly -- same reduction,
+ * same differences, same keys. tools/check.mjs asserts this side against
+ * tools/fixtures/landscape-d8c4.json and tools/check_server.py asserts that one.
+ *
+ * @param {Array<{angle: number, score: number, rise?: number}>} points
+ * @param {string} unit  the scorer's unit, from the scan's `backend`
+ */
+export function mechanics(points, unit = '') {
+  // The same reduction `descriptors()` makes, so both describe one curve.
+  const byAngle = new Map();
+  for (const row of points) {
+    const current = byAngle.get(row.angle);
+    if (!current || row.score < current.score) byAngle.set(row.angle, row);
+  }
+  const ordered = [...byAngle.values()].sort((a, b) => a.angle - b.angle);
+  const n = ordered.length;
+  if (n < 4) {
+    return { complete: false, why: 'fewer than four angles: there is no slope to take yet' };
+  }
+
+  // A central difference is only a derivative on an even grid, and a partial
+  // scan does not have one -- so it is told so rather than differentiated
+  // across its gaps.
+  const step = 360 / n;
+  const angles = ordered.map((row) => row.angle);
+  for (let i = 0; i < n; i++) {
+    if (Math.abs(angles[i] - i * step) > 1e-6) {
+      return {
+        complete: false,
+        why: `the ${n} angles scanned are not an even grid, so a slope along them would be `
+          + 'taken across gaps -- let the scan finish',
+      };
+    }
+  }
+
+  const scores = ordered.map((row) => row.score);
+
+  // Deep wells are not re-defined here: `descriptors()` owns what counts as
+  // one, and asking it is how the two cannot disagree about which wells a
+  // stroke is measured between.
+  const read = descriptors(points, 0);
+  const span = read.range;
+  const deep = read.minima.filter((m) => m.deep);
+
+  // Torque is minus the slope: the curve pushes downhill. Circular, because the
+  // last angle is adjacent to the first.
+  const torque = [];
+  for (let i = 0; i < n; i++) {
+    torque.push(-(scores[(i + 1) % n] - scores[(i - 1 + n) % n]) / (2 * step));
+  }
+  let peak = 0;
+  for (let i = 0; i < n; i++) if (Math.abs(torque[i]) > Math.abs(torque[peak])) peak = i;
+
+  const indexOf = new Map(angles.map((angle, i) => [angle, i]));
+  const wells = [];
+  for (const well of deep) {
+    const i = indexOf.get(well.angle);
+    if (i === undefined) continue;
+    wells.push({
+      angle: well.angle,
+      // d2G/dtheta2 at the bottom: the torsional spring constant of the well.
+      stiffness: round((scores[(i + 1) % n] - 2 * scores[i] + scores[(i - 1 + n) % n])
+        / (step * step), 6),
+      work_to_leave: well.prominence,
+    });
+  }
+
+  // The step: how far round it is from one deep well to the next. One well a
+  // turn is a stroke of the whole turn, which is why a zero gap reads as 360.
+  let stroke = null;
+  if (deep.length) {
+    let sum = 0;
+    for (let position = 0; position < deep.length; position++) {
+      const ahead = deep[(position + 1) % deep.length];
+      const gap = modulo(ahead.angle - deep[position].angle, 360);
+      sum += gap || 360;
+    }
+    stroke = round(sum / deep.length, 3);
+  }
+
+  const work = wells.length
+    ? round(wells.reduce((sum, w) => sum + w.work_to_leave, 0) / wells.length, 4) : null;
+  const stiffnesses = wells.map((w) => w.stiffness);
+  const axial = axialOf(points, span);
+
+  return {
+    complete: true,
+    unit: unit || 'a.u.',
+    torque_unit: `${unit || 'a.u.'}/deg`,
+    stiffness_unit: `${unit || 'a.u.'}/deg²`,
+    peak_torque: round(Math.abs(torque[peak]), 6),
+    peak_torque_angle: angles[peak],
+    wells,
+    mean_stiffness: stiffnesses.length
+      ? round(stiffnesses.reduce((a, b) => a + b, 0) / stiffnesses.length, 6) : null,
+    stroke,
+    steps_per_turn: deep.length,
+    work_per_step: work,
+    axial,
+    physical: physicalOf(unit, Math.abs(torque[peak]), work, axial),
+    note: unit === 'kcal/mol'
+      ? 'in kcal/mol off a rigid scan: nothing repacked, so every barrier and stiffness '
+        + 'here is an upper bound on the real one'
+      : `in ${unit || 'arbitrary units'}, so only the shape means anything -- ratios between `
+        + 'orientations of one design are real, the absolute numbers are not, and none of it '
+        + 'compares with a measured torque. The rosetta backend is what puts kcal/mol on this.',
+  };
+}
+
+/**
+ * The same three derivatives along the rise, which is a piston's coordinate.
+ *
+ * Read down one angle rather than averaged over all of them, because a slide
+ * happens at an orientation: a part free to move axially only where it is also
+ * turned correctly is the interesting case, and a mean over angles hides
+ * exactly that. Null for a scan with no rise in it.
+ */
+function axialOf(points, span) {
+  const rises = [...new Set(points.map((row) => row.rise ?? 0))].sort((a, b) => a - b);
+  if (rises.length < 2) return null;
+
+  let best = points[0];
+  for (const row of points) if (row.score < best.score) best = row;
+  const at = best.angle;
+  const column = points.filter((row) => row.angle === at)
+    .sort((a, b) => (a.rise ?? 0) - (b.rise ?? 0));
+  const heights = column.map((row) => row.rise ?? 0);
+  if (heights.length < 2) return null;
+  const dz = heights[1] - heights[0];
+  for (let i = 0; i < heights.length; i++) {
+    if (!(dz > 0) || Math.abs(heights[i] - (heights[0] + i * dz)) > 1e-6) {
+      return { at_angle: at, complete: false,
+        why: 'the heights scanned at this angle are not an even grid' };
+    }
+  }
+
+  const values = column.map((row) => row.score);
+  const count = values.length;
+  let lowest = 0;
+  for (let i = 0; i < count; i++) if (values[i] < values[lowest]) lowest = i;
+
+  // Interior central differences only. A one-sided difference at the end of a
+  // scanned range is a different quantity with the same name.
+  let force = null;
+  let forceAt = null;
+  for (let i = 1; i < count - 1; i++) {
+    const value = -(values[i + 1] - values[i - 1]) / (2 * dz);
+    if (force === null || Math.abs(value) > Math.abs(force)) { force = value; forceAt = heights[i]; }
+  }
+
+  let stiffness = null;
+  if (lowest > 0 && lowest < count - 1) {
+    stiffness = round((values[lowest + 1] - 2 * values[lowest] + values[lowest - 1]) / (dz * dz), 6);
+  }
+
+  // Travel: how far it slides from the bottom before it has paid a tenth of the
+  // whole depth range. The contiguous run around the minimum, so a second well
+  // further up the axis is not counted as somewhere this one can reach.
+  const threshold = values[lowest] + TRAVEL_SHARE * span;
+  let low = lowest;
+  let high = lowest;
+  while (low > 0 && values[low - 1] <= threshold) low--;
+  while (high < count - 1 && values[high + 1] <= threshold) high++;
+  const clipped = low === 0 || high === count - 1;
+
+  return {
+    complete: true,
+    at_angle: at,
+    rise_span: [heights[0], heights[heights.length - 1]],
+    rise_step: round(dz, 4),
+    rise_at_minimum: heights[lowest],
+    force_peak: force === null ? null : round(Math.abs(force), 6),
+    force_peak_at_rise: forceAt,
+    stiffness,
+    travel: round(heights[high] - heights[low], 4),
+    travel_threshold: round(TRAVEL_SHARE * span, 4),
+    clipped,
+    note: 'read down the best angle, not averaged over them: a slide happens at an orientation'
+      + (clipped
+        ? ', and this one runs to the end of the heights scanned, so the travel is a lower '
+          + 'bound -- widen the rise range'
+        : (high === low
+          // A travel of zero is a statement about the scan as much as about the
+          // assembly: the neighbouring height already costs more than the
+          // threshold, so whatever it can slide is finer than one step.
+          ? `. The travel is under one ${trim(dz)} A step, which is as fine as this scan can `
+            + 'say -- scan a smaller rise step to resolve it'
+          : '')),
+  };
+}
+
+/**
+ * The same numbers in pN nm, when the scorer produced kcal/mol.
+ *
+ * Null otherwise, and that is the whole reason this is a separate field: a
+ * packing score converted into piconewtons would look exactly like a
+ * measurement and be nothing of the kind.
+ */
+function physicalOf(unit, peakTorque, work, axial) {
+  if (unit !== 'kcal/mol') return null;
+  const force = axial ? axial.force_peak : null;
+  return {
+    torque_peak_pn_nm: round(peakTorque * (180 / Math.PI) * KCAL_IN_PN_NM, 4),
+    work_per_step_pn_nm: work === null ? null : round(work * KCAL_IN_PN_NM, 4),
+    axial_force_peak_pn: force === null || force === undefined
+      ? null : round(force * KCAL_PER_A_IN_PN, 4),
+    note: '1 kcal/mol is 6.9477 pN nm; over an Angstrom, 69.477 pN',
+  };
+}
+
+/** Positive remainder, which `%` is not for a negative left-hand side. */
+function modulo(value, by) { return ((value % by) + by) % by; }
+
 /** The highest point on the way from one index to another, circularly. */
 function peakBetween(scores, start, stop, direction) {
   const n = scores.length;

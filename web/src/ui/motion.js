@@ -38,11 +38,20 @@ const KINDS = [
     blurb: 'One part turned through a whole revolution against another. Needs an assembly '
       + 'that can be split in two — a rotor and an axle.',
   },
+  {
+    id: 'twostate',
+    label: 'Two states',
+    needs: 'two structures',
+    blurb: 'Drag between a closed state and an open one and watch what moves. For a switch '
+      + 'this is the picture: the latch swings and the core holds still. Needs both states '
+      + 'loaded.',
+  },
 ];
 
 export function createMotion(app, container, strip) {
   container.append(
     kindSection(app),
+    twoStatePanel(app),
     openingPanel(app),
     rotationPanel(app),
     readoutSection(app),
@@ -93,6 +102,167 @@ function kindSection(app) {
     }
   };
   app.on('motion', draw);
+  draw();
+  return node;
+}
+
+/* ----------------------------------------------------------- two states */
+
+/**
+ * Drag between two loaded structures.
+ *
+ * The rotation landscape turns whole chains with scene-graph transforms, which
+ * is all a rotor needs and no use at all here: a latch opening is a change
+ * *within* a chain, so this one writes coordinates and rebuilds. Everything it
+ * does is non-destructive -- the structure as loaded is snapshotted once and
+ * `Reset` puts it back.
+ */
+function twoStatePanel(app) {
+  return forKind(app, 'twostate', el('div', null, pairSection(app), sliderSection(app)));
+}
+
+function pairSection(app) {
+  const from = el('select.rep-select.wide', { title: 'The state to drag away from' });
+  const to = el('select.rep-select.wide', { title: 'The state to drag towards' });
+  const hold = el('input.sel-input', {
+    type: 'text',
+    placeholder: 'chain A and resi 1-95',
+    title: 'The part that is supposed not to move. Everything is superposed on it first.',
+  });
+  const status = el('div.hint');
+
+  const pair = el('button.wide', {
+    onclick: () => {
+      try {
+        app.setMorph(app.views[Number(from.value)], app.views[Number(to.value)], hold.value);
+      } catch (error) {
+        clear(status);
+        status.append(el('div.bad', null, error.message));
+      }
+    },
+  }, 'Pair them');
+
+  const node = section('Two states',
+    el('div.row.tight', null, el('span.muted', null, 'from'), from),
+    el('div.row.tight', null, el('span.muted', null, 'to'), to),
+    el('div.row.tight', null, el('span.muted', null, 'hold still'), hold),
+    el('div.row.tight', null, pair),
+    status);
+
+  const draw = () => {
+    const chosen = { from: from.value, to: to.value };
+    clear(from);
+    clear(to);
+    app.views.forEach((view, index) => {
+      from.append(el('option', { value: String(index) }, view.label));
+      to.append(el('option', { value: String(index) }, view.label));
+    });
+    // A previous choice is kept only while it still names a view, and `to` is
+    // never allowed to be `from`: "0" is a truthy string, so the obvious
+    // `chosen.to || fallback` kept a default picked while only one structure
+    // was open and left both pickers on it.
+    const valid = (value) => value !== '' && Number(value) >= 0
+      && Number(value) < app.views.length;
+    from.value = valid(chosen.from) ? chosen.from : '0';
+    to.value = valid(chosen.to) && chosen.to !== from.value
+      ? chosen.to
+      : String(app.views.findIndex((_, index) => String(index) !== from.value));
+    pair.disabled = app.views.length < 2;
+
+    clear(status);
+    if (app.views.length < 2) {
+      status.append(el('div', null, 'Load both states to drag between them. A designed open '
+        + 'state and the closed one it came from are two files; open them both.'));
+      return;
+    }
+    const morph = app.morph;
+    if (!morph) {
+      status.append(el('div', null, 'Name the part that should hold still — the core, for a '
+        + 'latch. Without it the two states are superposed on everything, and a designed '
+        + 'state that came back in the model’s own frame will look as though all of it '
+        + 'moved.'));
+      return;
+    }
+    const { pairing } = morph;
+    status.append(el('div', null, `${pairing.paired_residues} residues paired`
+      + `${pairing.unpaired.from_count || pairing.unpaired.to_count
+        ? `, ${pairing.unpaired.from_count} and ${pairing.unpaired.to_count} unpaired`
+        : ''}.`));
+    if (pairing.renamed) {
+      status.append(el('div.muted', null, `${pairing.renamed} paired residues have different `
+        + 'names in the two states, so these are two sequences on one backbone rather than '
+        + 'one molecule in two shapes. That is normal for a design and worth knowing.'));
+    }
+    if (pairing.unpaired.from_count > pairing.paired_residues / 4) {
+      status.append(el('div.bad', null, 'More than a quarter of one state did not pair. '
+        + 'Check the chain ids and residue numbering before reading anything below: two '
+        + 'states numbered differently pair almost nothing and report a tiny motion, which '
+        + 'reads as “it barely moves”.'));
+    }
+  };
+  app.on('structures', draw);
+  app.on('motion', draw);
+  draw();
+  return node;
+}
+
+function sliderSection(app) {
+  const list = el('dl.kv');
+  const slider = el('input.plot-slider', {
+    type: 'range', min: '0', max: '100', step: '1', value: '0',
+    oninput: (event) => app.setMorphFraction(Number(event.target.value) / 100),
+  });
+  const reset = el('button', {
+    onclick: () => { slider.value = '0'; app.clearMorph(); },
+  }, 'Reset');
+  const note = el('div.hint');
+
+  const node = section('Drag between them',
+    el('div.row.tight', null, slider),
+    el('div.row.tight', null, reset),
+    list, note);
+
+  const draw = () => {
+    const morph = app.morph;
+    node.hidden = app.landscapeKind !== 'twostate' || !morph;
+    if (node.hidden) return;
+    const { pairing } = morph;
+    // The slider follows the fraction rather than owning it. Anything else can
+    // move the morph -- Reset, a fresh pairing, a script -- and a thumb left
+    // where it was last dragged would be reporting a position the structure is
+    // not in.
+    const want = String(Math.round((morph.fraction || 0) * 100));
+    if (slider.value !== want) slider.value = want;
+    clear(list);
+    clear(note);
+    const add = (key, value, title) => list.append(
+      el('dt', { title: title || '' }, key), el('dd', { title: title || '' }, value));
+
+    add('at', `${Math.round((morph.fraction || 0) * 100)}%`,
+      'Drag the slider. 0 is the state on the left, 100 the one on the right.');
+    add('held still', pairing.superposed_on,
+      'What the two states were superposed on before anything was measured');
+    add('rmsd there', `${fixed(pairing.rmsd, 2)} Å`,
+      'How well the part you said would hold still actually does. Near zero means the two '
+      + 'states really do share it; a large number means they do not, and everything below '
+      + 'is measured against a frame that does not fit.');
+    add('moves most', `${pairing.max_displacement.label}, `
+      + `${fixed(pairing.max_displacement.distance, 1)} Å`,
+      'The residue that travels furthest between the two states, after superposition');
+    if (morph.strain && morph.strain.bonds_checked) {
+      add('path strain', `${fixed(morph.strain.worst_departure, 2)} Å`,
+        `Worst departure from a 3.8 Å Cα–Cα bond at the midpoint, at `
+        + `${morph.strain.worst_at}. The in-between frames are a picture of what moved, not `
+        + 'conformations the protein passes through.');
+    }
+
+    note.append(el('div', null, 'A straight-line interpolation, atom by atom. The two ends '
+      + 'are real structures; everything between them is a cartoon of the difference, and '
+      + '“path strain” says how much of one.'));
+  };
+  app.on('motion', draw);
+  app.on('morph', draw);
+  app.on('structures', draw);
   draw();
   return node;
 }
@@ -625,6 +795,61 @@ function readoutSection(app) {
       verdict.hidden = false;
     }
 
+    // The derivatives, after the shape of the curve and before the caveats
+    // about it. A torque and a stiffness are what a mechanism is specified in,
+    // and they are the same curve read one and two times differentiated -- so
+    // they belong beside it rather than in a tab of their own.
+    const moves = scan && scan.mechanics;
+    if (moves && moves.complete) {
+      // Always spelt out, including when it is `a.u.` -- a bare "176.49/°" is a
+      // number with no unit on it, which is the one thing nothing here prints.
+      const u = ` ${moves.unit}`;
+      add('torque', `${fixed(moves.peak_torque, 4)}${u}/°`,
+        `The steepest the curve gets — minus its slope, at ${fixed(moves.peak_torque_angle, 1)}°. `
+        + 'This is what pushes the rotor back towards a well, and in a rigid scan it is an '
+        + 'upper bound: nothing here can move a side chain out of the way.');
+      if (moves.stroke !== null) {
+        add('step', `${fixed(moves.stroke, 1)}° × ${moves.steps_per_turn}`,
+          'How far round it is from one deep well to the next, and how many of them there are '
+          + 'in a turn. For a stepper this is the step size.');
+      }
+      if (moves.work_per_step !== null) {
+        add('work / step', `${fixed(moves.work_per_step, 3)}${u}`,
+          'What it costs to leave a deep well — the mean prominence. Whatever drives this '
+          + 'mechanism has to deliver at least this much per step.');
+      }
+      if (moves.mean_stiffness !== null) {
+        add('stiffness', `${fixed(moves.mean_stiffness, 5)}${u}/°²`,
+          'Curvature at the bottom of a well: the torsional spring constant. A stiff well '
+          + 'holds its orientation; a soft one lets it rattle.');
+      }
+      const axial = moves.axial;
+      if (axial && axial.complete) {
+        add('axial force', `${fixed(axial.force_peak, 4)}${u}/Å`,
+          `Along the axis rather than about it, read at ${fixed(axial.at_angle, 1)}° — the best `
+          + 'angle in the scan. This is the piston coordinate: minus the slope of the score '
+          + 'against the slide.');
+        add('travel', `${fixed(axial.travel, 2)} Å`,
+          `How far it slides from the bottom before paying ${fixed(axial.travel_threshold, 3)}, `
+          + 'a tenth of the depth range. The stroke of a linear joint, as far as this scan '
+          + 'can resolve it.');
+        if (axial.stiffness !== null) {
+          add('axial stiffness', `${fixed(axial.stiffness, 4)}${u}/Å²`,
+            'Curvature along the axis: the spring constant of the slide.');
+        }
+      }
+      if (moves.physical) {
+        add('in pN nm', `${fixed(moves.physical.torque_peak_pn_nm, 2)} pN nm/rad`,
+          `${moves.physical.note}. Only available because this scan was scored in kcal/mol; `
+          + 'the geometric backend has no units to convert.');
+        if (moves.physical.axial_force_peak_pn !== null) {
+          add('in pN', `${fixed(moves.physical.axial_force_peak_pn, 1)} pN`,
+            'The axial force in piconewtons, which is the unit a single-molecule experiment '
+            + 'would report it in.');
+        }
+      }
+    }
+
     if (axis && axis.measured === false) {
       notes.append(el('div', null, 'This assembly has no symmetry to measure an axis from, '
         + `so the scan turned the rotor about ${axis.source}. That is a real degree of `
@@ -643,6 +868,13 @@ function readoutSection(app) {
         `Only ${Math.round(descriptors.clash_free_fraction * 100)}% of the turn is clash-free. `
         + 'This assembly is interdigitated rather than free to rotate, so most of the curve is '
         + 'a steric wall and the well depths below are not comparable to a design that turns.'));
+    }
+    if (moves && moves.complete && !moves.physical) {
+      notes.append(el('div', null, `Mechanics: ${moves.note} `
+        + 'The step and the travel are lengths and angles, so those are real either way.'));
+    }
+    if (moves && moves.axial && moves.axial.complete && moves.axial.clipped) {
+      notes.append(el('div', null, `Travel: ${moves.axial.note}.`));
     }
     if (scan.backend && scan.backend.id === 'geometric') {
       notes.append(el('div', null, 'Scored on geometry — buried area, overlap and gap, in '

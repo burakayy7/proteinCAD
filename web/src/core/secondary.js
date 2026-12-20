@@ -32,19 +32,37 @@ function distPoint(s, i, p) {
  * @param {{force?: boolean}} options force re-assignment even if the file had records
  * @returns {boolean} whether an assignment was computed
  */
-export function assignSecondaryStructure(structure, options = {}) {
-  if (structure.hasSecondaryStructure && !options.force) return false;
-
+/**
+ * The backbone hydrogen bonds themselves: Kabsch & Sander, with the amide H inferred.
+ *
+ * Lifted out of `assignSecondaryStructure` so that the strain check can ask
+ * which backbone amides and carbonyls are bonded WITHOUT a second hydrogen-bond
+ * criterion. Two criteria would be two answers to "is this amide satisfied",
+ * and they would disagree the first time either was tuned. The assignment below
+ * is unchanged by the extraction, which `tools/check.mjs` asserts against the
+ * structures it already reads.
+ *
+ * The Cα spatial grid comes back with them: the bridge search downstream walks
+ * the same neighbourhood, and building it twice would be two grids over one set
+ * of coordinates.
+ *
+ * `bonds` is keyed `donor * R + acceptor` over the index into `list`, where
+ * `list[i]` donates its carbonyl to `list[j]`'s amide -- the same direction
+ * and the same key the assignment used.
+ *
+ * @returns {{list: object[], bonds: Set<number>, R: number}|null} null when
+ *   there are fewer than four residues with a complete backbone.
+ */
+export function backboneHydrogenBonds(structure) {
   const s = structure;
   const list = [];
   for (const res of s.residues) {
     if (res.kind === Kind.PROTEIN && res.n >= 0 && res.ca >= 0 && res.c >= 0 && res.o >= 0) {
       list.push(res);
     }
-    res.ss = SS.COIL;
   }
   const R = list.length;
-  if (R < 4) return false;
+  if (R < 4) return null;
 
   // Amide hydrogen: 1 A from N, pointing opposite the preceding carbonyl.
   const hx = new Float32Array(R), hy = new Float32Array(R), hz = new Float32Array(R);
@@ -90,6 +108,19 @@ export function assignSecondaryStructure(structure, options = {}) {
       if (e < HB_ENERGY_CUTOFF) bonds.add(i * R + j);
     });
   }
+
+
+  return { list, bonds, R, grid, cax, cay, caz };
+}
+
+export function assignSecondaryStructure(structure, options = {}) {
+  if (structure.hasSecondaryStructure && !options.force) return false;
+
+  const s = structure;
+  for (const res of s.residues) res.ss = SS.COIL;
+  const found = backboneHydrogenBonds(structure);
+  if (!found) return false;
+  const { list, bonds, R, grid, cax, cay, caz } = found;
 
   const hbond = (a, b) => a >= 0 && b >= 0 && a < R && b < R && bonds.has(a * R + b);
   const contiguous = (a, b) => {

@@ -23,7 +23,7 @@
 // is meant to be shown to a person; anything else is this file's own bug.
 
 import { parseStructure } from '../io/load.js';
-import { Kind, KIND_NAMES, SS } from '../core/structure.js';
+import { Kind, KIND_NAMES, SS, residueLetter } from '../core/structure.js';
 import {
   SelectionError, describeSelection, expandToResidues, select,
 } from '../core/selection.js';
@@ -44,6 +44,13 @@ import { MorphError, lobes, pairStructures, rigidPart, strain, tmScore } from '.
 import { chainIdsFor, writePDB } from '../io/write.js';
 import { ELEMENT_H, elementSymbol } from '../core/elements.js';
 import { DensityMap } from '../core/density.js';
+import { SasaCalculator } from '../core/sasa.js';
+import {
+  // Aliased: this file has its own `overlaps`, for two components of an
+  // assembly, which is a different question from two atoms on top of each other.
+  STEREO_DEFAULTS, overlaps as vanDerWaalsOverlaps, torsions as backboneTorsions,
+  unsatisfiedPolars,
+} from '../core/stereo.js';
 
 /* ------------------------------------------------------------------ reading */
 
@@ -409,6 +416,369 @@ ACTIONS.crop = (request) => {
       residues: span.residues, runs: span.runs,
     })),
     site: labelsFor(structure, residues),
+  };
+};
+
+/**
+ * A copy of a structure with named ligands taken out, and nothing else touched.
+ *
+ * Not `crop` with the ligands switched off, which was tried first and is the
+ * wrong tool: it rewrites the file from the parsed structure, and the parser
+ * keeps one position of an alternate conformer. Cropping all of 1CLL that way
+ * lost three polymer atoms (the B position of Asp118) -- so a "holo" and an
+ * "apo" made by cropping would have differed by more than the ion, which is the
+ * one thing a pair like that exists to guarantee.
+ *
+ * So this works on the lines of the file. A ligand's atoms go, and so does
+ * whatever refers to exactly them (their ANISOU lines, a TER that closed them,
+ * a LINK that named them, the CONECT entries that point at them). Every other
+ * line is the byte string it was. Then the result is read back and the polymer
+ * is compared with the polymer of the source, residue by residue and
+ * coordinate by coordinate: a copy that fails that is not written, because the
+ * whole value of the file is that it passed.
+ *
+ * What is left alone on purpose: the header's own bookkeeping (HET, HETNAM,
+ * FORMUL, SITE, MASTER). They describe the deposited entry, and nothing here
+ * reads them -- the residues are classified from the coordinates.
+ */
+const STRIP_RECORDS = new Set(['ATOM  ', 'HETATM', 'ANISOU', 'SIGATM', 'SIGUIJ', 'TER   ']);
+
+/** `HEM`, `B-500` and `B-HEM-500` -- the spellings `score_site` takes for a ligand. */
+function ligandSpelling(text) {
+  const parts = String(text).trim().split('-');
+  const number = (value) => {
+    const found = /^(\d+)([A-Za-z]?)$/.exec(value);
+    return found ? { seq: Number(found[1]), ins: found[2] || ' ' } : null;
+  };
+  if (parts.length === 1 && /^[A-Za-z0-9]{1,3}$/.test(parts[0])) {
+    return { name: parts[0].toUpperCase() };
+  }
+  if (parts.length === 2 && /^[A-Za-z0-9]$/.test(parts[0]) && number(parts[1])) {
+    return { chain: parts[0], ...number(parts[1]) };
+  }
+  if (parts.length === 3 && /^[A-Za-z0-9]$/.test(parts[0])
+      && /^[A-Za-z0-9]{1,3}$/.test(parts[1]) && number(parts[2])) {
+    return { chain: parts[0], name: parts[1].toUpperCase(), ...number(parts[2]) };
+  }
+  throw new Fault(`\`${text}\` is not a ligand I can find. Use the name -- \`CA\` -- or `
+    + 'chain-number -- `A-149` -- or chain-name-number -- `A-CA-149`. Several residues '
+    + 'share a name, and the name removes all of them; the longer spellings remove one.');
+}
+
+/** The residue a coordinate line belongs to, written the way the parser keys it. */
+function lineKey(line) {
+  const chain = line.slice(20, 22).trim() || 'A';
+  const seq = (parseInt(line.slice(22, 26), 10) || 0) | 0;
+  const ins = line[26] || ' ';
+  const name = (line.slice(17, 20) || 'UNK').trim().toUpperCase();
+  return `${chain}|${seq}|${ins}|${name}`;
+}
+
+const residueKey = (structure, res) => {
+  const chain = structure.chains[res.chainIndex];
+  return `${chain ? chain.id : 'A'}|${res.seq}|${res.insCode}|${res.name}`;
+};
+
+const residueLabel = (structure, res) => {
+  const chain = structure.chains[res.chainIndex];
+  return `${chain ? chain.id : '?'}-${res.name}-${res.seq}${res.insCode.trim()}`;
+};
+
+ACTIONS.strip = (request) => {
+  const given = request.structure || {};
+  const text = String(given.text || '');
+  if (!text.trim()) throw new Fault('no structure text was sent');
+  const asked = [].concat(request.ligand === undefined || request.ligand === null
+    ? [] : request.ligand).map((value) => String(value).trim()).filter(Boolean);
+  if (!asked.length) {
+    throw new Fault('say which ligand to remove, by name -- `CA` -- or `chain-number` -- '
+      + '`A-149`. Nothing is removed that was not named.');
+  }
+
+  const structure = parseStructure(text, given.name || 'structure.pdb');
+  if (structure.format !== 'pdb') {
+    throw new Fault('this works on PDB files, and that one is not. Cropping it with '
+      + '`crop_structure` writes a PDB, but it drops alternate conformers -- so take the '
+      + 'PDB entry itself where there is one.');
+  }
+
+  const loose = structure.residues.filter((res) => res.kind === Kind.LIGAND
+    || res.kind === Kind.ION || res.kind === Kind.WATER);
+  const tally = () => {
+    const counts = new Map();
+    for (const res of loose) counts.set(res.name, (counts.get(res.name) || 0) + 1);
+    return [...counts].map(([name, n]) => (n > 1 ? `${name} x${n}` : name)).join(', ')
+      || 'nothing';
+  };
+
+  const doomed = new Map();
+  for (const said of asked) {
+    const wanted = ligandSpelling(said);
+    const matches = structure.residues.filter((res) => {
+      const chain = structure.chains[res.chainIndex];
+      return (!wanted.name || res.name === wanted.name)
+        && (!wanted.chain || (chain && chain.id === wanted.chain))
+        && (wanted.seq === undefined || (res.seq === wanted.seq && res.insCode === wanted.ins));
+    });
+    const removable = matches.filter((res) => loose.includes(res));
+    if (!removable.length) {
+      if (matches.length) {
+        throw new Fault(`\`${said}\` is part of the polymer here -- ${matches.length} `
+          + `residue(s) of a chain -- and this removes ligands only, so a copy can differ `
+          + 'from its source by what was named and by nothing else.');
+      }
+      throw new Fault(`this structure has no ligand \`${said}\`. What it has that is not `
+        + `polymer: ${tally()}.`);
+    }
+    for (const res of removable) doomed.set(residueKey(structure, res), res);
+  }
+
+  // Walk the file once. Everything is kept unless it is a coordinate record of
+  // a doomed residue, or something that exists only to point at one.
+  const lines = text.split('\n');
+  const gone = new Set();
+  const serialOf = (line) => parseInt(line.slice(6, 11), 10);
+  const removedSerials = new Set();
+  const dropped = { atoms: 0, anisou: 0, ter: 0, link: 0, conect: 0 };
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const record = line.slice(0, 6);
+    if (STRIP_RECORDS.has(record) && doomed.has(lineKey(line))) {
+      gone.add(i);
+      if (record === 'ATOM  ' || record === 'HETATM') {
+        dropped.atoms++;
+        removedSerials.add(serialOf(line));
+      } else if (record === 'TER   ') dropped.ter++;
+      else dropped.anisou++;
+    }
+  }
+  const mentions = (chain, name, seq, ins) => doomed.has(
+    `${chain.trim() || 'A'}|${(parseInt(seq, 10) || 0) | 0}|${ins || ' '}|${name.trim().toUpperCase()}`);
+  for (let i = 0; i < lines.length; i++) {
+    if (gone.has(i)) continue;
+    const line = lines[i];
+    const record = line.slice(0, 6);
+    if (record === 'LINK  '
+        && (mentions(line.slice(21, 22), line.slice(17, 20), line.slice(22, 26), line[26])
+            || mentions(line.slice(51, 52), line.slice(47, 50), line.slice(52, 56), line[56]))) {
+      dropped.link++;
+      continue;
+    }
+    if (record === 'CONECT') {
+      const first = parseInt(line.slice(6, 11), 10);
+      const rest = [];
+      for (let c = 11; c < 31; c += 5) {
+        const field = line.slice(c, c + 5);
+        if (field.trim()) rest.push(parseInt(field, 10));
+      }
+      if (removedSerials.has(first)) { dropped.conect++; continue; }
+      if (rest.some((serial) => removedSerials.has(serial))) {
+        const left = rest.filter((serial) => !removedSerials.has(serial));
+        dropped.conect++;
+        if (!left.length) continue;
+        kept.push(`CONECT${String(first).padStart(5)}${left.map((s) => String(s).padStart(5)).join('')}`);
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+  const out = kept.join('\n');
+
+  // The assertion. Read it back, and hold the polymer to the source's, atom for
+  // atom -- raw lines first, since that is the stronger claim, then the parsed
+  // coordinates, which is the one that would catch a line this file mis-sliced.
+  const linesOf = (body, prefix) => body.split('\n').filter((line) => line.startsWith(prefix));
+  const sameLines = (a, b) => a.length === b.length && a.every((line, k) => line === b[k]);
+  const polymerLines = linesOf(text, 'ATOM  ').filter((line) => !doomed.has(lineKey(line)));
+  if (!sameLines(polymerLines, linesOf(out, 'ATOM  '))) {
+    throw new Fault('the polymer changed while the ligand was taken out, so no file was written. '
+      + 'That is a fault in this tool, not in the structure.');
+  }
+  const stillThere = linesOf(out, 'HETATM').filter((line) => doomed.has(lineKey(line)));
+  if (stillThere.length) {
+    throw new Fault(`${stillThere.length} atom(s) of what was named are still in the copy, so no `
+      + 'file was written. That is a fault in this tool, not in the structure.');
+  }
+  const after = parseStructure(out, given.name || 'structure.pdb');
+  const polymer = (s) => s.residues.filter((res) => res.kind === Kind.PROTEIN
+    || res.kind === Kind.NUCLEIC);
+  const before = polymer(structure);
+  const afterPolymer = polymer(after);
+  let polymerAtoms = 0;
+  let same = before.length === afterPolymer.length;
+  for (let r = 0; same && r < before.length; r++) {
+    const one = before[r];
+    const two = afterPolymer[r];
+    same = one.name === two.name && one.seq === two.seq && one.insCode === two.insCode
+      && one.end - one.start === two.end - two.start;
+    for (let k = 0; same && k <= one.end - one.start; k++) {
+      const i = one.start + k;
+      const j = two.start + k;
+      same = structure.x[i] === after.x[j] && structure.y[i] === after.y[j]
+        && structure.z[i] === after.z[j] && structure.atomName[i] === after.atomName[j];
+      polymerAtoms++;
+    }
+  }
+  if (!same) {
+    throw new Fault('the polymer did not read back the same as the source, so no file was '
+      + 'written. That is a fault in this tool, not in the structure.');
+  }
+
+  const removed = [...doomed.values()].map((res) => {
+    const n = res.end - res.start + 1;
+    let sx = 0; let sy = 0; let sz = 0;
+    for (let i = res.start; i <= res.end; i++) {
+      sx += structure.x[i]; sy += structure.y[i]; sz += structure.z[i];
+    }
+    const chain = structure.chains[res.chainIndex];
+    return {
+      residue: residueLabel(structure, res),
+      chain: chain ? chain.id : '?', name: res.name,
+      number: res.seq, insertion: res.insCode.trim(),
+      kind: KIND_NAMES[res.kind], atoms: n,
+      at: [sx / n, sy / n, sz / n].map((v) => Math.round(v * 1000) / 1000),
+    };
+  });
+  const remaining = new Map();
+  for (const res of after.residues) {
+    if (res.kind === Kind.LIGAND || res.kind === Kind.ION || res.kind === Kind.WATER) {
+      remaining.set(res.name, (remaining.get(res.name) || 0) + 1);
+    }
+  }
+
+  return {
+    pdb: out,
+    removed,
+    atoms_removed: removed.reduce((sum, item) => sum + item.atoms, 0),
+    lines_dropped: dropped,
+    // `atoms` is what the parser keeps (one position of an alternate conformer);
+    // `atom_records` is every ATOM line in the file, which is what was compared.
+    polymer: {
+      residues: before.length, atoms: polymerAtoms, atom_records: polymerLines.length,
+      unchanged: true,
+    },
+    still_in_it: Object.fromEntries(remaining),
+  };
+};
+
+/**
+ * Matched-position identity between two structures' sequences.
+ *
+ * "Matched-position" is the whole definition: residues are paired by the number
+ * the file gives them -- chain A's 44 with chain A's 44 -- and the share that is
+ * the same amino acid is the answer. Nothing is aligned. A design made from a
+ * parent by sequence design or partial diffusion keeps its numbering, and for
+ * that case pairing by number is exact; a general alignment would be a second
+ * opinion about which residue is which, offered on exactly the case where there
+ * is none to give. Where the numbering does not overlap and the lengths agree it
+ * pairs by index and says so; where neither holds it refuses.
+ */
+ACTIONS.identity = (request) => {
+  const read = (given, label) => {
+    const text = String((given || {}).text || '');
+    if (!text.trim()) throw new Fault(`no structure text was sent for ${label}`);
+    return parseStructure(text, (given || {}).name || `${label}.pdb`);
+  };
+  const one = read(request.a, 'a');
+  const two = read(request.b, 'b');
+
+  const chainsOf = (structure) => {
+    const out = new Map();
+    for (const res of structure.residues) {
+      if (res.kind !== Kind.PROTEIN && res.kind !== Kind.NUCLEIC) continue;
+      const chain = structure.chains[res.chainIndex];
+      const id = chain ? chain.id : '?';
+      if (!out.has(id)) out.set(id, []);
+      out.get(id).push({
+        key: `${res.seq}${res.insCode.trim()}`, name: res.name,
+        letter: residueLetter(res.name), label: `${id}${res.seq}${res.insCode.trim()}`,
+      });
+    }
+    return out;
+  };
+  const left = chainsOf(one);
+  const right = chainsOf(two);
+  if (!left.size || !right.size) {
+    throw new Fault(`${left.size ? request.b.name : request.a.name} has no polymer chain in it, `
+      + 'so there is no sequence to compare.');
+  }
+
+  const chainA = request.chain_a ? String(request.chain_a).trim() : '';
+  const chainB = request.chain_b ? String(request.chain_b).trim() : '';
+  let pairs;
+  if (chainA || chainB) {
+    const a = chainA || chainB;
+    const b = chainB || chainA;
+    for (const [id, side, found] of [[a, 'first', left], [b, 'second', right]]) {
+      if (!found.has(id)) {
+        throw new Fault(`the ${side} structure has no polymer chain ${id}; it has `
+          + `${[...found.keys()].join(', ')}.`);
+      }
+    }
+    pairs = [[a, b]];
+  } else {
+    pairs = [...left.keys()].filter((id) => right.has(id)).map((id) => [id, id]);
+    if (!pairs.length) {
+      throw new Fault(`the two share no chain id (${[...left.keys()].join(', ')} against `
+        + `${[...right.keys()].join(', ')}). Say which chain is which with chain_a and chain_b.`);
+    }
+  }
+
+  const chains = [];
+  let aligned = 0;
+  let identical = 0;
+  for (const [idA, idB] of pairs) {
+    const a = left.get(idA);
+    const b = right.get(idB);
+    const byKey = new Map(b.map((res) => [res.key, res]));
+    const shared = a.filter((res) => byKey.has(res.key));
+    let how = 'residue number';
+    let matched;
+    if (shared.length >= Math.min(a.length, b.length) / 2) {
+      matched = shared.map((res) => [res, byKey.get(res.key)]);
+    } else if (a.length === b.length) {
+      how = 'index';
+      matched = a.map((res, k) => [res, b[k]]);
+    } else {
+      throw new Fault(`chain ${idA} (${a.length} residues) and chain ${idB} (${b.length}) are `
+        + 'neither numbered alike nor the same length, and this pairs position with position '
+        + 'rather than aligning. Crop one to the other\'s residues first, or compare the '
+        + 'sequences by hand.');
+    }
+    const differences = [];
+    let same = 0;
+    for (const [x, y] of matched) {
+      const hit = x.letter === 'X' || y.letter === 'X' ? x.name === y.name : x.letter === y.letter;
+      if (hit) same++;
+      else differences.push({ at: x.label, was: x.letter, now: y.letter });
+    }
+    aligned += matched.length;
+    identical += same;
+    chains.push({
+      chain_a: idA, chain_b: idB, paired_by: how,
+      length_a: a.length, length_b: b.length,
+      aligned: matched.length, identical: same,
+      identity: matched.length ? Math.round((same / matched.length) * 10000) / 10000 : null,
+      only_in_a: a.length - matched.length, only_in_b: b.length - matched.length,
+      differences: differences.slice(0, 40),
+      differences_not_shown: Math.max(0, differences.length - 40),
+    });
+  }
+  const unpaired = !chainA && !chainB
+    ? { only_in_a: [...left.keys()].filter((id) => !right.has(id)),
+      only_in_b: [...right.keys()].filter((id) => !left.has(id)) }
+    : {};
+
+  return {
+    identity: aligned ? Math.round((identical / aligned) * 10000) / 10000 : null,
+    identical, aligned, chains, ...unpaired,
+    how_to_read: 'identity is identical positions over positions paired, from the residue '
+      + 'numbers the files carry (or by index where those do not overlap and the lengths '
+      + 'agree: the `paired_by` of each chain says which). Residues present in only one '
+      + 'are counted in only_in_a and only_in_b and are not in the denominator. Nothing '
+      + 'was aligned, so this is a number about a design and its own parent, and about '
+      + 'nothing else.',
   };
 };
 
@@ -2551,6 +2921,9 @@ const BVS_BANDS = {
 /** Which elements count as donors to a metal in a protein. */
 const METAL_DONORS = new Set(['O', 'N', 'S']);
 
+/** Backbone atoms. A carbonyl oxygen here is a donor no mutation removes. */
+const MAIN_CHAIN_ATOMS = new Set(['N', 'CA', 'C', 'O', 'OXT']);
+
 /* --------------------------------------------- putting an ion in a file
 
    Everything above that wants an ion wants it to be in the coordinates
@@ -2699,6 +3072,7 @@ ACTIONS.place_ion = (request) => {
           + `else is allowed in to ${CLASH} A.`
         : `Every atom is held off to ${CLASH} A: this build has no bond-valence `
           + `parameters for ${given}, so it has no donor distance for it either.`)
+      + ionNudge(at, structure, floors)
       + ionHint(at));
   }
 
@@ -2917,6 +3291,111 @@ function ionFloors(name) {
   };
 }
 
+/**
+ * How close this element may come to the ion: its donor floor if it is a donor
+ * and the ion has one, the general overlap distance for everything else.
+ * One place, because `ionNeighbours` judges a placement with it and
+ * `ionNearestClear` searches for one with it, and two copies of a floor are how
+ * a suggested point comes to be refused by the very call it was suggested for.
+ */
+function ionFloorOf(element, floors) {
+  return METAL_DONORS.has(element) && floors && floors.per_donor[element] !== undefined
+    ? floors.per_donor[element] : CLASH;
+}
+
+/** How far `ionNearestClear` looks from the point it was given, and in what steps. */
+const NUDGE_REACH = 2.0;
+const NUDGE_STEP = 0.05;
+/** Directions tried at each radius: about 11 degrees apart, which is 0.4 A at the reach. */
+const NUDGE_DIRECTIONS = 252;
+/** Past this a suggestion says that the point was not near where it was meant. */
+const NUDGE_FAR = 1.0;
+
+/** Evenly spread unit vectors (a Fibonacci spiral), the same on every run. */
+const NUDGE_RAYS = (() => {
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  const rays = [];
+  for (let k = 0; k < NUDGE_DIRECTIONS; k++) {
+    const z = 1 - (2 * (k + 0.5)) / NUDGE_DIRECTIONS;
+    const r = Math.sqrt(1 - z * z);
+    rays.push([r * Math.cos(golden * k), r * Math.sin(golden * k), z]);
+  }
+  return rays;
+})();
+
+/**
+ * The nearest point to `point` that nothing is too close to, or null.
+ *
+ * What a refusal can say that it could not before. A coordinate typed by hand
+ * misses a real site by a fraction of an angstrom and the floors are about an
+ * angstrom wide on the donor side and 2.5 A on everything else, so the refusal
+ * said "no" with nothing about which way "yes" lay -- and the next call was a
+ * guess. Measured on 1CLL with its calciums taken out (240 points a row): a
+ * calcium put 0.25 A from a real site was never refused, 0.5 A 18% of the time,
+ * 0.75 A 52%, 1 A 73%. Of the points up to 1 A from a site that were refused,
+ * the nearest clear point was within 1 A of that site 18 times in 19, after a
+ * median move of 0.2 A, because a site is a cavity and the nearest room to a
+ * point beside it is that cavity. Farther out it stops meaning that: of the
+ * refused points up to 3 A away, 18 of 87 came back within 1 A of the site,
+ * and 63 of 87 had four or more donors anyway, because calmodulin has four
+ * acid-lined pockets and a lot of acid surface. So the donor count it reports
+ * does not say the site is the right one, and the reply does not say it does.
+ *
+ * It is the nearest point that is POSSIBLE, searched outward in steps of
+ * `NUDGE_STEP` along fixed directions and taken at the first radius where any
+ * is clear. Among the clear ones at that radius it takes the one with the most
+ * room to its tightest floor, which is a statement about overlap and nothing
+ * about coordination: it does not look at donors, because a search that picks
+ * the spot with the most donors and is then scored by a bond-valence sum is a
+ * measurement that chose its own input. The donors it has are counted after,
+ * and said.
+ *
+ * Rounded to two decimals before it is tested, because that is what the caller
+ * will send back, and a point that is clear at 3.14159 and refused at 3.14 is
+ * a suggestion that fails the call it was made for.
+ */
+function ionNearestClear(structure, point, floors) {
+  const near = [];
+  const horizon = NUDGE_REACH + CLASH;
+  for (let i = 0; i < structure.atomCount; i++) {
+    if (structure.element[i] === ELEMENT_H) continue;
+    const dx = structure.x[i] - point[0];
+    const dy = structure.y[i] - point[1];
+    const dz = structure.z[i] - point[2];
+    if (dx * dx + dy * dy + dz * dz > horizon * horizon) continue;
+    near.push([structure.x[i], structure.y[i], structure.z[i],
+               ionFloorOf(elementSymbol(structure.element[i]), floors)]);
+  }
+  const room = (q) => {
+    let least = Infinity;
+    for (const [x, y, z, floor] of near) {
+      const margin = Math.hypot(x - q[0], y - q[1], z - q[2]) - floor;
+      if (margin < least) least = margin;
+    }
+    return least;
+  };
+  const cut = (v) => Math.round(v * 100) / 100;
+  for (let step = 1; step * NUDGE_STEP <= NUDGE_REACH + 1e-9; step++) {
+    const radius = step * NUDGE_STEP;
+    let best = null;
+    for (const ray of NUDGE_RAYS) {
+      const q = [cut(point[0] + ray[0] * radius), cut(point[1] + ray[1] * radius),
+                 cut(point[2] + ray[2] * radius)];
+      const margin = room(q);
+      if (margin >= 0 && (!best || margin > best.margin)) best = { q, margin };
+    }
+    if (best) {
+      const moved = Math.hypot(best.q[0] - point[0], best.q[1] - point[1], best.q[2] - point[2]);
+      return {
+        point: best.q,
+        moved: round(moved, 2),
+        donors: ionNeighbours(structure, best.q, floors).donors.length,
+      };
+    }
+  }
+  return null;
+}
+
 /** What is around a point: the nearest atoms, the donors, and anything too close. */
 function ionNeighbours(structure, point, floors) {
   const nearest = [];
@@ -2933,8 +3412,7 @@ function ionNeighbours(structure, point, floors) {
     const chain = structure.chains[res.chainIndex];
     const element = elementSymbol(structure.element[i]);
     const donor = METAL_DONORS.has(element);
-    const floor = donor && floors && floors.per_donor[element] !== undefined
-      ? floors.per_donor[element] : CLASH;
+    const floor = ionFloorOf(element, floors);
     const hit = {
       residue: `${chain ? chain.id : '?'}${res.seq}`,
       residue_name: res.name,
@@ -3063,6 +3541,35 @@ function withAtomLine(text, line, chain) {
 }
 
 /**
+ * Where a refused `position` could go, as a sentence for the refusal.
+ *
+ * Only for coordinates somebody typed. A centroid is not a point anyone chose:
+ * it is what a selection averages to, and the fix for a bad one is a better
+ * selection, which `ionHint` says. Moving it would hand back an ion that is
+ * not at the centroid of the thing that was named, under a name that says it is.
+ */
+function ionNudge(at, structure, floors) {
+  if (at.how !== 'position') return '';
+  const found = ionNearestClear(structure, at.point, floors);
+  if (!found) {
+    return ` No point within ${NUDGE_REACH} A of it is clear of every atom, so this one is inside `
+      + 'the protein and not beside a site: take the coordinates from somewhere else.';
+  }
+  const where = `[${found.point.join(', ')}]`;
+  const donors = found.donors
+    ? `${found.donors} donor atom${found.donors === 1 ? '' : 's'} within ${DONOR_CUTOFF} A of it`
+    : `NO donor atom within ${DONOR_CUTOFF} A of it, so an ion there would sit in empty space `
+      + 'beside the protein and not in a site';
+  return ` The nearest clear point is ${where}, ${found.moved} A from the one you gave, with `
+    + `${donors}. That is the nearest point that nothing overlaps and not a better site: `
+    + 'pass it as `position` only if the ion belongs about there'
+    + (found.moved > NUDGE_FAR
+      ? `, and ${found.moved} A is far enough that the point you gave was probably not where `
+        + 'you meant -- take it again from the atoms that coordinate, with `at`.'
+      : '.');
+}
+
+/**
  * What to try instead, which depends on what `at` was read as.
  *
  * The centroid of whole residues is not the centroid of the atoms that
@@ -3117,37 +3624,17 @@ function ionVerdict(given, label, at, near, floors) {
 }
 
 /**
- * An ion's coordination shell: who donates to it, how well, and from which side.
+ * Every ion or ligand residue this file calls by that name.
  *
- * The brief has told the agent for a while that calcium wants six to eight
- * oxygens at about 2.4 A and that CheckMyMetal reads a site by bond-valence
- * sum, and nothing in this build computed a bond-valence sum, a coordination
- * number, or which side of a hinge the donors came from. So the agent reported
- * the distances that `fixedAtoms` had pinned and called the result intact
- * coordination geometry. That is the one documented failure this prevents.
- *
- * `across` is the argument that matters. An ion meant to staple a hinge shut
- * has to be held by BOTH sides of it: a shell with every donor on one side is
- * a perfectly good calcium site that cannot close anything, and it scores just
- * as well on every other number here. So the split is reported first and the
- * verdict leads with it.
+ * A residue name (`CA`), or one particular one as chain-name-number
+ * (`A-CA-301`). Lifted out of `donorShell` so that `coupling_plan` can ask
+ * WHICH of two states holds the ion using the same rule; deciding that with a
+ * second, looser match is how an apo state with a stray ion in it would come
+ * back as the holo one. Refusing an empty list, or a list of more than one, is
+ * the caller's to do and the wording differs between them.
  */
-ACTIONS.metal_site = (request) => {
-  const structure = parse(request);
-  const asked = String(request.ion || '').trim();
-  if (!asked) {
-    throw new Fault('`ion` names the metal: its residue name (`CA`), or a particular one '
-      + 'as chain-name-number (`A-CA-301`) when the file holds several');
-  }
-  const cutoff = request.cutoff === undefined || request.cutoff === null || request.cutoff === ''
-    ? DONOR_CUTOFF : Number(request.cutoff);
-  if (!Number.isFinite(cutoff) || cutoff <= 0) {
-    throw new Fault(`\`cutoff\` is a distance in angstroms, not ${JSON.stringify(request.cutoff)}`);
-  }
-
-  // Which ion. A file with two calciums and no way to say which is a file this
-  // cannot answer about, so it lists them rather than picking the first.
-  const wanted = asked.toUpperCase();
+function ionsCalled(structure, asked) {
+  const wanted = String(asked || '').trim().toUpperCase();
   const parts = wanted.split('-').filter(Boolean);
   const found = [];
   for (let i = 0; i < structure.residues.length; i++) {
@@ -3162,6 +3649,42 @@ ACTIONS.metal_site = (request) => {
       found.push({ index: i, label, name: res.name.toUpperCase(), res });
     }
   }
+  return found;
+}
+
+/**
+ * The shell itself: which atoms donate to one named ion, and from which side.
+ *
+ * Lifted out of `ACTIONS.metal_site` unchanged so that `coupling_plan` can ask
+ * the same question -- which residues hold the ion, and which of those a
+ * mutation could take away -- without a second donor search. A second one
+ * would be a second answer to "who coordinates this", and the two would drift
+ * the first time either was fixed; that is the same argument headless.py makes
+ * for running the browser's core in node rather than porting it.
+ *
+ * Every refusal here is `metal_site`'s, in its order: no `ion`, then a `cutoff`
+ * that is not a distance, then an ion this file does not hold, then one whose
+ * oxidation state the name does not say, then one with no parameters in this
+ * build, then a donor element with no R0 for that ion. The reply `metal_site`
+ * builds out of this is unchanged, which `tools/check.mjs` asserts against a
+ * snapshot taken before the extraction.
+ */
+function donorShell(structure, options) {
+  const asked = String(options.ion || '').trim();
+  if (!asked) {
+    throw new Fault('`ion` names the metal: its residue name (`CA`), or a particular one '
+      + 'as chain-name-number (`A-CA-301`) when the file holds several');
+  }
+  const cutoff = options.cutoff === undefined || options.cutoff === null || options.cutoff === ''
+    ? DONOR_CUTOFF : Number(options.cutoff);
+  if (!Number.isFinite(cutoff) || cutoff <= 0) {
+    throw new Fault(`\`cutoff\` is a distance in angstroms, not ${JSON.stringify(options.cutoff)}`);
+  }
+
+  // Which ion. A file with two calciums and no way to say which is a file this
+  // cannot answer about, so it lists them rather than picking the first.
+  const wanted = asked.toUpperCase();
+  const found = ionsCalled(structure, asked);
   if (!found.length) {
     const present = [...new Set(structure.residues
       .filter((r) => r.kind === Kind.ION)
@@ -3204,8 +3727,8 @@ ACTIONS.metal_site = (request) => {
   const iy = structure.y[at];
   const iz = structure.z[at];
 
-  const side = request.across === undefined || request.across === null || request.across === ''
-    ? null : partOf(structure, request.across, 'across');
+  const side = options.across === undefined || options.across === null || options.across === ''
+    ? null : partOf(structure, options.across, 'across');
 
   const donors = [];
   let waters = 0;
@@ -3240,12 +3763,43 @@ ACTIONS.metal_site = (request) => {
         valence: Math.exp((R0 - distance) / BOND_VALENCE_B),
         water: res.kind === Kind.WATER,
         side: side ? (side.residues.includes(i) ? 'in' : 'out') : null,
+        // Read by `coupling_plan`, which asks whether a donor can be mutated
+        // away, and never by `metal_site`, whose reply names its fields one by
+        // one. A backbone carbonyl is a donor no substitution removes.
+        main_chain: res.kind === Kind.PROTEIN
+          && MAIN_CHAIN_ATOMS.has(structure.atomName[a]),
+        residue_index: i,
       });
     }
   }
   donors.sort((a, b) => a.distance - b.distance);
 
   const sum = donors.reduce((total, donor) => total + donor.valence, 0);
+
+  return { ion, parameters, cutoff, side, donors, waters, sum, at: { x: ix, y: iy, z: iz } };
+}
+
+/**
+ * An ion's coordination shell: who donates to it, how well, and from which side.
+ *
+ * The brief has told the agent for a while that calcium wants six to eight
+ * oxygens at about 2.4 A and that CheckMyMetal reads a site by bond-valence
+ * sum, and nothing in this build computed a bond-valence sum, a coordination
+ * number, or which side of a hinge the donors came from. So the agent reported
+ * the distances that `fixedAtoms` had pinned and called the result intact
+ * coordination geometry. That is the one documented failure this prevents.
+ *
+ * `across` is the argument that matters. An ion meant to staple a hinge shut
+ * has to be held by BOTH sides of it: a shell with every donor on one side is
+ * a perfectly good calcium site that cannot close anything, and it scores just
+ * as well on every other number here. So the split is reported first and the
+ * verdict leads with it.
+ */
+ACTIONS.metal_site = (request) => {
+  const structure = parse(request);
+  const { ion, parameters, cutoff, side, donors, waters, sum } = donorShell(structure, {
+    ion: request.ion, cutoff: request.cutoff, across: request.across,
+  });
   const reply = {
     ion: { label: ion.label, name: ion.name, read_as: parameters.label,
            formal_charge: parameters.charge },
@@ -3797,6 +4351,1342 @@ function verdictForSwitch(reply, names, hasDecoy) {
     lines.push(`The design beats its decoy by ${reply.decoy.margin} Å on the worse state, `
       + 'which is the part of this that is evidence rather than arithmetic.');
   }
+  return lines.join(' ');
+}
+
+/* ------------------------------------- strain, clashes and buried unsats
+
+   Bob asked for this one by name: there is no MolProbity and no Phenix here,
+   so a design could not be checked for the things a reviewer checks first --
+   whether the backbone is strained, whether atoms sit on top of each other,
+   whether a buried polar has anything to bond to.
+
+   What this is NOT is the whole point. A clashscore is defined over explicit
+   hydrogens placed by `reduce` and the radii that come with `probe`; a
+   Ramachandran or rotamer outlier is defined against reference distributions
+   built from thousands of deposited structures. None of that is in this build,
+   so none of those numbers is computed and none of those words is used. The
+   geometry underneath them is computed, measured against thresholds the reply
+   echoes, and labelled as the different quantity it is.
+
+   Two kinds of answer again, as in `coupling_plan`:
+
+     computed here    torsions, van der Waals overlaps, buried unsatisfied
+                      nitrogens and oxygens -- from the coordinates, with every
+                      convention stated
+     a backend        the canonical numbers, from software that has to be
+                      installed: `probe` for a clashscore, PyRosetta for
+                      interface dG and its own buried unsats. Each is reported
+                      absent with the one command that would get it, and
+                      NOTHING is substituted while it is absent.
+
+   The trap this is written around: a backbone with no side chains cannot fail
+   a side-chain test. Every diffusion model here returns poly-glycine, so a
+   design before threading has no chi angles, no side-chain polars and almost
+   nothing to overlap -- and a reply full of zeros reads as a pass. It says
+   "nothing to check" instead, and the verdict leads with it.                 */
+
+/** What the page can say about backends it cannot reach from a tab. */
+function backendsNotAsked() {
+  return [
+    { id: 'probe', label: 'MolProbity clashscore (reduce + probe)', available: false,
+      why: 'not asked here: this reply was computed in the browser, which cannot run a '
+        + 'binary. The server agent asks the backends; in the page the overlaps above are '
+        + 'all there is.',
+      how_to_install: 'the Richardson lab\'s `reduce` and `probe`, on PATH, and then the '
+        + 'server agent rather than the page' },
+    { id: 'rosetta', label: 'Rosetta interface energy and buried unsats (PyRosetta)',
+      available: false,
+      why: 'not asked here, for the same reason. PyRosetta is a Python library and the page '
+        + 'has no Python.',
+      how_to_install: 'python3 -m proteincad.landscape setup-rosetta' },
+  ];
+}
+
+/**
+ * How strained this structure is, how much overlaps, and what is buried with
+ * nothing to bond to.
+ *
+ * `interface` is the question a hinge poses rather than a chain: give it two
+ * selections and the buried polars are split into the ones buried wherever
+ * they are and the ones buried BY THE CLOSURE -- exposed when the other lobe is
+ * taken away. Those are the ones a closed state pays for.
+ */
+ACTIONS.stereochemistry = (request) => {
+  const structure = parse(request);
+  const options = {};
+  for (const key of ['cis_limit', 'twist_limit', 'eclipsed_limit', 'min_overlap',
+    'bond_separation', 'buried_atom_sasa', 'hbond_distance', 'limit']) {
+    if (request[key] === undefined || request[key] === null || request[key] === '') continue;
+    const value = Number(request[key]);
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Fault(`\`${key}\` is a number, and not ${JSON.stringify(request[key])}. `
+        + 'Every threshold here is a convention this build states rather than a measured '
+        + 'value, which is why they are all settable and all echoed.');
+    }
+    options[key] = value;
+  }
+
+  let sides = null;
+  let facing = null;
+  if (request.interface !== undefined && request.interface !== null
+    && request.interface !== '') {
+    const given = request.interface;
+    if (typeof given !== 'object' || Array.isArray(given)
+      || given.between === undefined || given.and === undefined) {
+      throw new Fault('`interface` is the two halves, as `{between, and}` with a selection '
+        + 'on each side -- the same pair of arguments `measure_interface` takes. It is how '
+        + 'you ask which polars are buried by the CLOSURE rather than buried anywhere.');
+    }
+    const between = partOf(structure, given.between, 'interface.between');
+    const and = partOf(structure, given.and, 'interface.and');
+    const overlap = between.residues.filter((index) => and.residues.includes(index));
+    if (overlap.length) {
+      throw new Fault(`the two halves of \`interface\` share ${overlap.length} residues, so `
+        + 'they are not two halves. A residue cannot be buried by a closure it is on both '
+        + 'sides of.');
+    }
+    sides = { between: between.residues, and: and.residues };
+    facing = { between: between.label, and: and.label,
+               residues: [between.residues.length, and.residues.length] };
+  }
+
+  const torsionsOf = backboneTorsions(structure, options);
+  const overlapsOf = vanDerWaalsOverlaps(structure, options);
+  const polars = unsatisfiedPolars(structure, sides ? { ...options, sides } : options);
+
+  // Is there anything side-chain-shaped here at all? Asked before any count is
+  // reported, because the answer decides whether a zero means "clean" or
+  // "nothing was looked at".
+  const protein = structure.residues.filter((res) => res.kind === Kind.PROTEIN);
+  const names = new Set(protein.map((res) => res.name.toUpperCase()));
+  const threaded = torsionsOf.side_chain_atoms > 0;
+  const oneResidueType = names.size === 1 ? [...names][0] : '';
+
+  const reply = {
+    structure: {
+      protein_residues: protein.length,
+      heavy_atoms: overlapsOf.heavy_atoms,
+      hydrogens_in_file: overlapsOf.hydrogens_in_file,
+      waters: polars.waters_in_file,
+      ions_excluded_from_overlaps: overlapsOf.ions_excluded,
+      residue_types: names.size,
+    },
+    side_chains: {
+      present: threaded,
+      atoms_beyond_cb: torsionsOf.side_chain_atoms,
+      chi_angles_measured: torsionsOf.chi_measured,
+      note: threaded
+        ? 'There are side chains here, so the chi angles and the side-chain polars below '
+          + 'were measured on something.'
+        : 'NOTHING TO CHECK on the side chains: this structure has no atoms past C-beta, '
+          + `which is what every design engine here returns before it is threaded${
+            oneResidueType ? ` (every residue is ${oneResidueType})` : ''}. The chi count, `
+          + 'the side-chain polars and most of the overlaps are therefore empty BECAUSE '
+          + 'THERE IS NOTHING IN THEM, not because the structure is clean. Run this again '
+          + 'after `fold_design`.',
+    },
+    torsions: {
+      residues_measured: torsionsOf.residues_measured,
+      chi_measured: torsionsOf.chi_measured,
+      counts: torsionsOf.counts,
+      flagged: torsionsOf.flagged,
+      flagged_total: torsionsOf.flagged_total,
+      note: 'phi, psi, omega and chi are MEASURED here and not scored. The flags are the '
+        + 'ones that need no reference distribution: a cis or twisted peptide bond, a '
+        + 'positive phi at a non-glycine, a chi1 away from every staggered position. There '
+        + 'is no Ramachandran or rotamer verdict in this build, because those are defined '
+        + 'against distributions over thousands of deposited structures and this build has '
+        + 'read none of them.',
+    },
+    overlaps: {
+      count: overlapsOf.count,
+      per_1000_heavy_atoms: overlapsOf.per_1000_heavy_atoms,
+      worst: overlapsOf.worst,
+      polar_contacts: overlapsOf.polar_contacts,
+      note: 'Heavy-atom van der Waals overlaps, over this build\'s radii, with no hydrogens '
+        + 'placed. THIS IS NOT A CLASHSCORE: MolProbity\'s is defined over explicit '
+        + 'hydrogens that `reduce` adds and the radii that come with `probe`, and both are '
+        + 'absent here. It is a lower bound of a different quantity -- most real clashes '
+        + 'involve a hydrogen -- so a count of zero here does not mean a clashscore of zero. '
+        + 'Ions are excluded: a metal sits closer than any van der Waals sum to the atoms '
+        + 'that coordinate it, and `metal_site` is what reads that.',
+    },
+    buried_unsatisfied_polars: {
+      counts: polars.counts,
+      unsatisfied: polars.unsatisfied,
+      unsatisfied_total: polars.unsatisfied_total,
+      backbone_bonds_read: polars.backbone_bonds_read,
+      note: 'A buried nitrogen or oxygen with no partner of the opposite kind within '
+        + `${polars.thresholds.hbond_distance} A, in another residue. The backbone half `
+        + 'reads the Kabsch & Sander hydrogen bonds the secondary-structure assignment '
+        + 'already computes -- the same criterion, not a second one. No angle criterion is '
+        + 'applied, because without hydrogens there is no donor direction to measure, so '
+        + 'this UNDER-counts: a polar atom with a partner at the right distance and the '
+        + 'wrong geometry reads as satisfied here.',
+    },
+    interface: facing,
+    thresholds: {
+      ...STEREO_DEFAULTS,
+      ...options,
+      given: Object.keys(options),
+      note: 'Every threshold is here, defaults included, and every one of them is a '
+        + 'CONVENTION: nothing in this build measured them, no paper here supports them, '
+        + 'and each is a line somebody has to agree with before a count above means '
+        + 'anything. They are all settable for that reason.',
+    },
+    backends: Array.isArray(request.backends) && request.backends.length
+      ? request.backends : backendsNotAsked(),
+  };
+
+  if (sides) {
+    reply.buried_unsatisfied_polars.at_the_interface = {
+      buried_by_the_closure: polars.counts.buried_by_the_closure,
+      unsatisfied_there: polars.counts.unsatisfied_at_the_interface,
+      note: 'Polars that are exposed when the other half is taken away and covered when it '
+        + 'is there. These are the ones the closed state pays for, and an unsatisfied one '
+        + 'among them is the thing a reviewer asks about first.',
+    };
+  }
+
+  reply.verdict = verdictForStereochemistry(reply, threaded, oneResidueType);
+  reply.not_computed = [
+    'NO CLASHSCORE, no Ramachandran outlier percentage, no rotamer outlier percentage, and '
+      + 'no MolProbity score. Those are definitions that come with reference data and with '
+      + 'hydrogens, and this build has neither. What is above is the geometry they are '
+      + 'computed FROM, which is a different thing and is labelled as one.',
+    'No hydrogens. Nothing here places them, so every overlap is a heavy-atom overlap and '
+      + 'every hydrogen bond is a heavy-atom distance. The clashes a real clashscore is '
+      + 'mostly made of -- hydrogen against hydrogen -- cannot appear in this reply at all.',
+    'No energy, and so no strain in kcal/mol. A twisted peptide and an eclipsed chi1 are '
+      + 'geometry; what they cost is a force field, and there is none here unless PyRosetta '
+      + 'is installed, which `backends` reports.',
+    'No verdict on whether this structure is good enough to build. Every count above is '
+      + 'read against a threshold this build chose, the thresholds are conventions rather '
+      + 'than measurements, and a design that passes all of them has passed this tool and '
+      + 'nothing else.',
+  ];
+  return reply;
+};
+
+/** The reading, leading with the thing that makes the counts meaningless. */
+function verdictForStereochemistry(reply, threaded, oneResidueType) {
+  const lines = [];
+  if (!threaded) {
+    lines.push('NOTHING TO CHECK on the side chains: no atom here is past C-beta'
+      + `${oneResidueType ? `, and every residue is ${oneResidueType}` : ''}, so this is a `
+      + 'backbone before threading. The zeros below are empty buckets, not clean ones. The '
+      + 'backbone torsions and the backbone overlaps are real; everything side-chain is not '
+      + 'a result yet.');
+  }
+  const t = reply.torsions.counts;
+  const strained = t.cis_peptides + t.twisted_peptides + t.positive_phi;
+  if (strained) {
+    const parts = [];
+    if (t.cis_peptides) parts.push(`${t.cis_peptides} cis peptide bond(s) at a non-proline`);
+    if (t.twisted_peptides) parts.push(`${t.twisted_peptides} twisted peptide bond(s)`);
+    if (t.positive_phi) parts.push(`${t.positive_phi} non-glycine residue(s) at positive phi`);
+    lines.push(`Strained backbone geometry: ${parts.join(', ')}. Each is listed with its `
+      + 'angle in `flagged`. These are the strain flags that need no reference data; they '
+      + 'are not a Ramachandran analysis and a structure with none of them can still be '
+      + 'full of outliers a real one would find.');
+  } else if (reply.torsions.residues_measured) {
+    lines.push(`None of the ${reply.torsions.residues_measured} measured residues trips the `
+      + 'strain flags this build can make without reference data. That is weaker than "the '
+      + 'backbone is fine": there is no Ramachandran verdict here.');
+  }
+  if (t.cis_prolines) {
+    lines.push(`${t.cis_prolines} cis-proline(s), listed separately because cis-proline is `
+      + 'ordinary in deposited structures -- but a design that did not intend one has one.');
+  }
+  if (reply.overlaps.count) {
+    const worst = reply.overlaps.worst[0];
+    lines.push(`${reply.overlaps.count} heavy-atom overlap(s), the worst `
+      + `${worst.atoms.join(' against ')} overlapping by ${worst.overlap} A at `
+      + `${worst.distance} A. Not a clashscore, and with no hydrogens it is a lower bound.`);
+  } else {
+    lines.push('No heavy-atom overlap past the threshold. With no hydrogens placed, that is '
+      + 'consistent with a clashscore of anything: most clashes are hydrogen clashes.');
+  }
+  const unsat = reply.buried_unsatisfied_polars;
+  if (unsat.unsatisfied_total) {
+    lines.push(`${unsat.unsatisfied_total} buried polar atom(s) with no partner, of `
+      + `${unsat.counts.buried} buried. Check the distances in the list: a nearest partner `
+      + 'just outside the cutoff is a threshold question, not a finding.'
+      + (unsat.at_the_interface && unsat.at_the_interface.unsatisfied_there
+        ? ` ${unsat.at_the_interface.unsatisfied_there} of them are buried by the closure `
+          + 'itself, which is the half of this a reviewer asks about.'
+        : ''));
+  }
+  const asked = reply.backends.filter((row) => row.available).map((row) => row.id);
+  lines.push(asked.length
+    ? `Canonical numbers came from ${asked.join(', ')}; read those rather than the `
+      + 'approximations above where the two disagree.'
+    : 'No canonical backend answered: there is no clashscore and no Rosetta number in this '
+      + 'reply. `backends` says what each one needs, and nothing has been substituted for '
+      + 'them.');
+  return lines.join(' ');
+}
+
+/* ------------------------------------ how a coupled hinge would be tested
+
+   `metal_site` says whether the shell is the shape that ion makes.
+   `switch_evidence` says whether one sequence reaches both states. Neither
+   says that the binding and the motion are the SAME event -- a protein that
+   binds zinc and a protein that hinges are two findings, and an ion-gated
+   hinge is sold on their being one. Every gate in this build is in silico and
+   two of them passing separately is exactly the result that reads as coupling
+   and is not.
+
+   So this is the experiment, written down before there is anything to test.
+   Two kinds of thing in one reply, and the reply never lets them be read as
+   one kind:
+
+     computed       which residue pairs across the hinge would report the
+                    motion as a distance change, measured in the predictions
+                    that already exist, and which pairs would not; a control
+                    pair inside the lobe that must not move; and which donors
+                    a mutant could take away
+     NOT computed   the controls a bench scientist has to run. Every row of
+                    `controls` carries `status: "required_not_run"`, and the
+                    decision rule says coupling may be claimed only when all of
+                    them hold together.
+
+   Nothing in here is evidence of coupling. It is the protocol that could
+   produce some, with the arithmetic done on the part that is in the
+   coordinates -- and the arithmetic is deliberately pessimistic in the same
+   way `switch_evidence` is: the sample ranges are widened by the dye's own
+   reach before anything is called separable, and the overlap is reported when
+   it is not.
+
+   What is not here, and is not a detail: populations. A distance distribution
+   over a population under each condition is what the real measurement
+   produces, and what this has instead is a handful of predicted structures.
+   A spread over three or six samples is not a population width, every reply
+   says so, and `separable` means only that these samples' ranges, widened,
+   do not touch.                                                             */
+
+/** Clearance around the ion, in angstroms, outside which a label may sit. */
+const LABEL_SHELL_CLEARANCE = 8;
+
+/** Side-chain surface, square angstroms, below which a residue is buried. */
+const LABEL_MIN_SASA = 20;
+
+/** Samples per condition below which no range is read as a range. */
+const MIN_LABEL_SAMPLES = 3;
+
+/** Reporter pairs listed. The ranking is over every candidate either way. */
+const PAIR_LIMIT = 12;
+
+/**
+ * Where E can be read at all, as a CONVENTION read off the function itself.
+ *
+ * E = 1/(1 + (r/r0)^6) is flat at both ends: it crosses 0.9 at 0.69 r0 and 0.1
+ * at 1.44 r0, and outside that band a large change in distance is a change in
+ * the third decimal place of an efficiency. A pair whose two conditions both
+ * sit outside it is flagged -- two distances 30 A apart, both at twice r0,
+ * come back "separable" on a gap of 0.002 and would read as a result. Nothing
+ * measured these ends; they are the shape of the curve, and the band is echoed
+ * in `thresholds` so it can be argued with.
+ */
+const SENSITIVE_RANGE = [0.1, 0.9];
+
+/**
+ * What each donor residue is mutated to, as a CONVENTION and not a finding.
+ *
+ * One substitution per donor type, each keeping the fold's worth of side chain
+ * while removing the donor: the amide pair for the carboxylates, serine for
+ * cysteine, alanine for histidine because there is no isostere of an imidazole
+ * that does not coordinate. A donor type not in this table is listed with its
+ * name and no substitution rather than given a plausible one.
+ */
+const DONOR_SUBSTITUTION = { ASP: 'ASN', GLU: 'GLN', CYS: 'SER', HIS: 'ALA' };
+
+/** Förster's: E = 1 / (1 + (r/R0)^6). Monotone decreasing in r. */
+function transferEfficiency(r, r0) {
+  return 1 / (1 + (r / r0) ** 6);
+}
+
+/** The atom a dye is modelled at: C-beta, or C-alpha for a glycine. */
+function labelAtomOf(structure, index) {
+  const res = structure.residues[index];
+  if (!res || res.kind !== Kind.PROTEIN) return null;
+  if (res.cb >= 0) return { index: res.cb, atom: 'CB' };
+  if (res.name.toUpperCase() === 'GLY' && res.ca >= 0) return { index: res.ca, atom: 'CA' };
+  return null;
+}
+
+/** Distance between two atoms of one structure. */
+function atomDistance(structure, a, b) {
+  const dx = structure.x[a] - structure.x[b];
+  const dy = structure.y[a] - structure.y[b];
+  const dz = structure.z[a] - structure.z[b];
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+/**
+ * Side-chain solvent-accessible area per residue, square angstroms.
+ *
+ * Absolute area, not a relative exposure: a relative one needs a maximum area
+ * per residue type, those tables are published per paper, and none has been
+ * read into this build. So the threshold is in square angstroms and the reply
+ * says it is an assumption. Glycine has no side chain and is measured at its
+ * C-alpha, which is also the atom a label would be modelled at there.
+ */
+function sideChainExposure(structure) {
+  const sasa = new SasaCalculator(structure.x, structure.y, structure.z, structure.element);
+  const perAtom = new Float64Array(structure.x.length);
+  sasa.area(sasa.allAtoms(), perAtom);
+  const area = new Float64Array(structure.residues.length);
+  for (let i = 0; i < structure.residues.length; i++) {
+    const res = structure.residues[i];
+    if (res.kind !== Kind.PROTEIN) continue;
+    let total = 0;
+    let counted = 0;
+    for (let a = res.start; a <= res.end; a++) {
+      if (structure.element[a] === ELEMENT_H) continue;
+      if (MAIN_CHAIN_ATOMS.has(structure.atomName[a])) continue;
+      total += perAtom[a];
+      counted++;
+    }
+    if (!counted && res.ca >= 0) total = perAtom[res.ca];
+    area[i] = total;
+  }
+  return area;
+}
+
+/**
+ * The bench test of a coupled hinge: which pair reports it, and what else must hold.
+ *
+ * `states` are the two designed endpoints, as `switch_evidence` takes them, and
+ * `predictions` are structures predicted FROM THE DESIGNED SEQUENCE under each
+ * condition. The two designed backbones are reference geometry only: every
+ * range in the reply is over the predictions, because a second state somebody
+ * typed in carries no information the first did not, and this campaign has
+ * already scored one of those.
+ */
+ACTIONS.coupling_plan = (request) => {
+  const given = Array.isArray(request.states) ? request.states : [];
+  if (given.length !== 2) {
+    throw new Fault('`states` is the two designed endpoints, as a list of two '
+      + '{name, structure} -- the same shape `switch_evidence` takes. One of them has to '
+      + 'hold the ion and the other must not: that is the pair of conditions the whole '
+      + 'experiment compares.');
+  }
+  const states = given.map((entry, index) => ({
+    name: String((entry && entry.name) || `state ${index + 1}`),
+    structure: parse({ structure: entry && entry.structure }),
+  }));
+  if (states[0].name === states[1].name) {
+    throw new Fault('the two states have the same name, so no prediction could say which '
+      + 'one it was expected to reach');
+  }
+  const names = states.map((state) => state.name);
+
+  /* ---- the numbers the answer turns on, none of them defaulted ---- */
+
+  const required = (key, what) => {
+    const raw = request[key];
+    if (raw === undefined || raw === null || raw === '') throw new Fault(what);
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      throw new Fault(`\`${key}\` is a number, not ${JSON.stringify(raw)}. ${what}`);
+    }
+    return value;
+  };
+  const r0 = required('r0', '`r0` is the Förster distance of the dye pair you mean to use, '
+    + 'in angstroms, and it has NO DEFAULT here. Every efficiency in this reply is '
+    + '1/(1 + (r/r0)^6), so an r0 taken from the wrong pair moves every number in it and '
+    + 'nothing in the answer would look wrong. A dye pair BY NAME is refused rather than '
+    + 'looked up: this build ships no dye table, a table would have to come out of a paper, '
+    + 'and nothing has read one into it. That is the same refusal `metal_site` makes for an '
+    + 'ion it has no bond-valence parameters for, for the same reason -- a number '
+    + 'substituted from somewhere unread looks exactly like one that was measured. Give '
+    + 'the number from your own calibration or the supplier\'s data sheet, and say in the '
+    + 'report where you got it.');
+  if (r0 <= 0) throw new Fault(`\`r0\` is a distance in angstroms, so it is positive, not ${r0}`);
+  const reach = required('reach', '`reach` is how far the dye can sit from the residue it is '
+    + 'attached to, in angstroms: the linker plus the dye\'s own accessible volume, neither '
+    + 'of which is in these coordinates. It has NO DEFAULT because it is the entire '
+    + 'allowance for the C-beta proxy -- each condition\'s sample range is widened by it '
+    + 'before anything is called separable, so `reach: 0` is the claim that the dye sits on '
+    + 'the C-beta. Pick it from the linker you will actually use.');
+  if (reach < 0) throw new Fault('`reach` is a distance, so it is not negative');
+  const kdTolerance = required('kd_tolerance_fold', '`kd_tolerance_fold` is how far the '
+    + 'apparent constant from the FRET titration may sit from the independently measured '
+    + 'binding constant and still be the same event, as a fold difference -- 3 means within '
+    + 'threefold either way. It has NO DEFAULT: it is the threshold the coupling claim turns '
+    + 'on, and choosing it for you would be choosing the acceptance criterion of your own '
+    + 'result. Set it before the titration, not after it.');
+  if (kdTolerance < 1) {
+    throw new Fault('`kd_tolerance_fold` is a fold difference, so it is at least 1. A '
+      + 'tolerance of 1 demands the two constants agree exactly, which no titration does.');
+  }
+  const asked = String(request.ion || '').trim();
+  if (!asked) {
+    throw new Fault('`ion` names the metal, as `metal_site` takes it: a residue name (`ZN`) '
+      + 'or one particular ion as chain-name-number (`A-ZN-301`). It is what tells this '
+      + 'which of the two states is the bound one.');
+  }
+  if (request.across === undefined || request.across === null || request.across === '') {
+    throw new Fault('`across` names ONE SIDE of the hinge, in the selection language '
+      + '(`resi 1-75`, `chain A`), exactly as `metal_site` takes it. Without it there is no '
+      + 'boundary, and a reporter pair is a pair that spans the boundary: two residues on '
+      + 'the same lobe move together however far apart they are, and their distance would '
+      + 'be reported as a readout of nothing. This is not defaulted for the same reason '
+      + '`metal_site` does not default it.');
+  }
+  if (request.hold_still === undefined || request.hold_still === null
+    || request.hold_still === '') {
+    throw new Fault('`hold_still` names the lobe that does not move, as a selection. It is '
+      + 'required because the control pair comes out of it: a readout that moves for '
+      + 'non-hinge reasons -- a dye reporting on the metal, the protein unfolding, '
+      + 'anything -- moves a pair inside the rigid lobe too, and that is the one control '
+      + 'this tool can actually place for you.');
+  }
+
+  const clearance = request.shell_clearance === undefined || request.shell_clearance === null
+    || request.shell_clearance === '' ? LABEL_SHELL_CLEARANCE : Number(request.shell_clearance);
+  const buriedUnder = request.buried_sasa === undefined || request.buried_sasa === null
+    || request.buried_sasa === '' ? LABEL_MIN_SASA : Number(request.buried_sasa);
+  const minSamples = request.min_samples === undefined || request.min_samples === null
+    || request.min_samples === '' ? MIN_LABEL_SAMPLES : Number(request.min_samples);
+  const limit = request.limit === undefined || request.limit === null || request.limit === ''
+    ? PAIR_LIMIT : Number(request.limit);
+  for (const [key, value] of [['shell_clearance', clearance], ['buried_sasa', buriedUnder],
+    ['min_samples', minSamples], ['limit', limit]]) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Fault(`\`${key}\` is a number and not ${JSON.stringify(request[key])}`);
+    }
+  }
+
+  /* ---- the predictions, and which condition each was made under ---- */
+
+  const rows = Array.isArray(request.predictions) ? request.predictions : [];
+  const predictions = rows.map((entry, index) => {
+    const condition = String((entry && entry.condition) || '');
+    if (!condition) {
+      throw new Fault('every prediction needs a `condition` -- the thing that is supposed '
+        + 'to select a state, such as `holo` and `apo`. Which condition a structure was '
+        + 'predicted under is the whole comparison, here as in `switch_evidence`.');
+    }
+    const expect = String((entry && entry.expect) || '');
+    if (!expect || !names.includes(expect)) {
+      throw new Fault(`\`expect\` on the prediction under ${JSON.stringify(condition)} is `
+        + `${JSON.stringify(expect)}, which is not one of the states (${names.join(', ')}). `
+        + 'Say which state this condition is meant to produce BEFORE reading the numbers.');
+    }
+    return {
+      condition,
+      expect,
+      label: String((entry && entry.name) || `${condition}-${index + 1}`),
+      structure: parse({ structure: entry && entry.structure }),
+    };
+  });
+  if (!predictions.length) {
+    throw new Fault('`predictions` are the structures predicted FROM THE DESIGNED SEQUENCE '
+      + 'under each condition, and they are what every distance here is measured in. The '
+      + 'two designed backbones are reference geometry: ranges taken over them would be a '
+      + 'range of one, and if the second state was built by turning the first they would '
+      + 'be a range over an angle somebody typed.');
+  }
+  const byCondition = new Map();
+  for (let i = 0; i < predictions.length; i++) {
+    const row = predictions[i];
+    if (!byCondition.has(row.condition)) {
+      byCondition.set(row.condition, { expect: row.expect, members: [] });
+    }
+    const group = byCondition.get(row.condition);
+    if (group.expect !== row.expect) {
+      throw new Fault(`the samples under ${JSON.stringify(row.condition)} do not agree on `
+        + `which state that condition produces: ${JSON.stringify(group.expect)} and `
+        + `${JSON.stringify(row.expect)}. One condition selects one state.`);
+    }
+    group.members.push(i);
+  }
+  if (byCondition.size !== 2) {
+    throw new Fault(`this compares exactly two conditions -- the same protein with the ion `
+      + `and without it -- and ${byCondition.size === 1 ? 'one was given' : `${byCondition.size} were given`}`
+      + ` (${[...byCondition.keys()].map((c) => JSON.stringify(c)).join(', ')}). A readout `
+      + 'that was only ever recorded under one condition reports nothing about the ion, and '
+      + 'three conditions is a titration, which this does not read.');
+  }
+  const conditionNames = [...byCondition.keys()];
+  const expected = conditionNames.map((c) => byCondition.get(c).expect);
+  if (expected[0] === expected[1]) {
+    throw new Fault(`both conditions are expected to produce ${JSON.stringify(expected[0])}, `
+      + 'so nothing in this comparison is about the ion: a reporter pair would be asked to '
+      + 'separate two conditions that were designed to give the same state.');
+  }
+
+  /* ---- which state holds the ion, and therefore which condition is holo ---- */
+
+  const holding = states.map((state) => ionsCalled(state.structure, asked));
+  if (holding[0].length && holding[1].length) {
+    throw new Fault(`both states hold ${asked}, so neither of them is the apo state. The `
+      + 'comparison here is the same protein with the metal and without it, and an apo '
+      + 'state with the ion still in the file is the commonest way that comparison comes '
+      + 'back positive for nothing: `strip_ligand` makes the apo state from the holo one.');
+  }
+  if (!holding[0].length && !holding[1].length) {
+    const present = [...new Set(states.flatMap((state) => state.structure.residues
+      .filter((r) => r.kind === Kind.ION).map((r) => r.name.toUpperCase())))];
+    throw new Fault(`neither state holds an ion called ${JSON.stringify(asked)}. `
+      + (present.length ? `Between them they hold ${present.join(', ')}.`
+        : 'Neither holds any ion at all -- the bound state has to have the ion in the file '
+          + 'before anything here can read the site, and `place_ion` is what puts it there.'));
+  }
+  const holoIndex = holding[0].length ? 0 : 1;
+  const holo = states[holoIndex];
+  const apo = states[1 - holoIndex];
+  const holoCondition = conditionNames[expected.indexOf(holo.name)];
+  const apoCondition = conditionNames[expected.indexOf(apo.name)];
+  if (!holoCondition || !apoCondition) {
+    throw new Fault(`the ion is in ${JSON.stringify(holo.name)}, so one condition has to `
+      + `expect that state and the other ${JSON.stringify(apo.name)}; what was given `
+      + `expects ${expected.map((e) => JSON.stringify(e)).join(' and ')}.`);
+  }
+
+  /* ---- the shell, from the same donor search `metal_site` reads ---- */
+
+  const shell = donorShell(holo.structure, {
+    ion: asked, cutoff: request.cutoff, across: request.across,
+  });
+  const side = shell.side;
+  const protein = shell.donors.filter((d) => !d.water);
+  const inside = protein.filter((d) => d.side === 'in').length;
+  const donorResidues = new Set(protein.map((d) => d.residue_index));
+  const holdStill = partOf(holo.structure, request.hold_still, 'hold_still');
+  const holdStillSet = new Set(holdStill.residues);
+  const inSide = new Set(side.residues);
+
+  /* ---- every prediction, paired to the state that holds the ion ----
+
+     The reference is one structure for every sample, so a pair means the same
+     two residues in all of them. Paired rather than looked up by number:
+     `pairStructures` matches chain and residue number and reports what did not
+     match, and a prediction numbered differently from the reference would
+     otherwise have the right-looking distance measured between the wrong two
+     residues.                                                               */
+
+  const mapped = predictions.map((row) => {
+    let pairing;
+    try {
+      pairing = pairStructures(holo.structure, row.structure);
+    } catch (error) {
+      if (error instanceof MorphError) {
+        throw new Fault(`${row.label} cannot be paired to ${holo.name}: ${error.message}`);
+      }
+      throw error;
+    }
+    const to = new Map();
+    for (const entry of pairing.residues) to.set(entry.index, entry.partner);
+    return { to, unpaired: pairing.unpaired.from_count };
+  });
+
+  /* ---- candidate residues, and why each one was turned down ---- */
+
+  const exposure = sideChainExposure(holo.structure);
+  const rejected = {};
+  // Counted by reason for the reply, and remembered per residue for
+  // `label_sites`: a pair the caller chose themselves is refused by name, and
+  // "it is rejected for one of these reasons" is not an answer to which.
+  const whyRejected = new Map();
+  const turnDown = (reason, label, why) => {
+    rejected[reason] = (rejected[reason] || 0) + 1;
+    whyRejected.set(label, why);
+  };
+  const candidates = [];
+  const nativeCys = [];
+  for (let i = 0; i < holo.structure.residues.length; i++) {
+    const res = holo.structure.residues[i];
+    if (res.kind !== Kind.PROTEIN) continue;
+    const chain = holo.structure.chains[res.chainIndex];
+    const label = `${chain ? chain.id : '?'}${res.seq}`;
+    if (res.name.toUpperCase() === 'CYS') nativeCys.push(label);
+    const here = labelAtomOf(holo.structure, i);
+    if (!here) {
+      turnDown('no_label_atom', label, 'has no C-beta in the state that holds the ion, and '
+        + 'is not a glycine with a C-alpha, so there is no atom here to model a dye at');
+      continue;
+    }
+    if (donorResidues.has(i)) {
+      turnDown('donates_to_the_ion', label, `donates to ${shell.ion.label}: a dye there `
+        + 'reports on the site rather than on the hinge, and the label itself is a change '
+        + 'to the shell you are trying to measure. It is also the residue the donor mutant '
+        + 'would remove, so the mutant control and the readout would be the same mutation');
+      continue;
+    }
+    let nearest = Infinity;
+    for (let a = res.start; a <= res.end; a++) {
+      if (holo.structure.element[a] === ELEMENT_H) continue;
+      const dx = holo.structure.x[a] - shell.at.x;
+      const dy = holo.structure.y[a] - shell.at.y;
+      const dz = holo.structure.z[a] - shell.at.z;
+      nearest = Math.min(nearest, Math.sqrt(dx * dx + dy * dy + dz * dz));
+    }
+    if (nearest <= clearance) {
+      turnDown('inside_the_shell_clearance', label, `has an atom ${round(nearest, 1)} A from `
+        + `${shell.ion.label}, inside the \`shell_clearance\` of ${clearance} A. A dye is a `
+        + 'large molecule: that close, it sits on the site it is supposed to be reporting '
+        + 'at a distance from');
+      continue;
+    }
+    if (exposure[i] < buriedUnder) {
+      turnDown('buried', label, `has ${round(exposure[i], 1)} square angstroms of `
+        + `side-chain surface, under \`buried_sasa\` of ${buriedUnder}. There is no room `
+        + 'for a dye where there is no surface, and a label forced in reports on the core');
+      continue;
+    }
+    const at = [];
+    let dropped = '';
+    for (let p = 0; p < predictions.length; p++) {
+      const partner = mapped[p].to.get(i);
+      if (partner === undefined) { dropped = 'unpaired_in_a_prediction'; break; }
+      const atom = labelAtomOf(predictions[p].structure, partner);
+      if (!atom) { dropped = 'no_label_atom_in_a_prediction'; break; }
+      at.push(atom.index);
+    }
+    if (dropped) {
+      turnDown(dropped, label, dropped === 'unpaired_in_a_prediction'
+        ? 'is not paired into every prediction -- it is missing from at least one of them, '
+          + 'or numbered differently there -- so it cannot be measured in every sample'
+        : 'has no C-beta in at least one prediction, so the proxy cannot be applied to '
+          + 'every sample. A backbone-only model has none anywhere');
+      continue;
+    }
+    candidates.push({
+      index: i,
+      label,
+      residue_name: res.name,
+      letter: residueLetter(res.name),
+      proxy_atom: here.atom,
+      side: inSide.has(i) ? 'in' : 'out',
+      held_still: holdStillSet.has(i),
+      at,
+      nearest_ion_atom: round(nearest, 1),
+      side_chain_sasa: round(exposure[i], 1),
+    });
+  }
+
+  /* ---- what a pair would read, per condition ---- */
+
+  const rangeFor = (a, b, members) => {
+    let low = Infinity;
+    let high = -Infinity;
+    let total = 0;
+    for (const p of members) {
+      const d = atomDistance(predictions[p].structure, a.at[p], b.at[p]);
+      low = Math.min(low, d);
+      high = Math.max(high, d);
+      total += d;
+    }
+    const widened = [Math.max(0, low - reach), high + reach];
+    return {
+      samples: members.length,
+      r: { min: round(low, 2), max: round(high, 2), mean: round(total / members.length, 2) },
+      r_widened: [round(widened[0], 2), round(widened[1], 2)],
+      // E falls as r rises, so the widened range's ends swap over.
+      efficiency: [round(transferEfficiency(widened[1], r0), 3),
+                   round(transferEfficiency(widened[0], r0), 3)],
+      raw: widened,
+    };
+  };
+
+  /**
+   * The arithmetic of one pair, and only the arithmetic.
+   *
+   * Separate from the description below because the ranking runs over every
+   * candidate pair -- one residue each side of the boundary, so thousands of
+   * them on a real assembly -- and a reply object for each would be thousands
+   * of nested objects built to throw all but `limit` away. This returns
+   * numbers, the ranking sorts those, and the description is built for the few
+   * that are reported. One implementation of the gap either way: `judge` calls
+   * this rather than repeating it.
+   */
+  const gapsOf = (a, b) => {
+    const perCondition = {};
+    for (const condition of conditionNames) {
+      perCondition[condition] = rangeFor(a, b, byCondition.get(condition).members);
+    }
+    const first = perCondition[holoCondition];
+    const second = perCondition[apoCondition];
+    const thin = conditionNames.filter((c) => perCondition[c].samples < minSamples);
+    const lowerFirst = first.efficiency[1] <= second.efficiency[0];
+    const low = lowerFirst ? first : second;
+    const high = lowerFirst ? second : first;
+    const eGap = round(high.efficiency[0] - low.efficiency[1], 3);
+    const rGap = round(Math.max(low.raw[0], high.raw[0]) - Math.min(low.raw[1], high.raw[1]), 2);
+    const band = (entry) => entry.efficiency[1] >= SENSITIVE_RANGE[0]
+      && entry.efficiency[0] <= SENSITIVE_RANGE[1];
+    return {
+      perCondition,
+      first,
+      second,
+      thin,
+      eGap,
+      rGap,
+      in_sensitive_range: band(first) || band(second),
+      separable: thin.length ? null : eGap > 0,
+      overlap: eGap < 0 ? round(-eGap, 3) : 0,
+    };
+  };
+
+  const judge = (a, b) => {
+    const { perCondition, first, second, thin, eGap, rGap } = gapsOf(a, b);
+    const pair = {
+      pair: [a.label, b.label],
+      residues: [
+        { residue: a.label, residue_name: a.residue_name, side: a.side,
+          proxy_atom: a.proxy_atom, side_chain_sasa: a.side_chain_sasa,
+          nearest_ion_atom: a.nearest_ion_atom },
+        { residue: b.label, residue_name: b.residue_name, side: b.side,
+          proxy_atom: b.proxy_atom, side_chain_sasa: b.side_chain_sasa,
+          nearest_ion_atom: b.nearest_ion_atom },
+      ],
+      per_condition: Object.fromEntries(conditionNames.map((c) => {
+        const { raw, ...rest } = perCondition[c];
+        return [c, { expect: byCondition.get(c).expect, ...rest }];
+      })),
+      efficiency_gap: eGap > 0 ? eGap : 0,
+      efficiency_overlap: eGap < 0 ? round(-eGap, 3) : 0,
+      distance_gap: rGap > 0 ? rGap : 0,
+      distance_overlap: rGap < 0 ? round(-rGap, 2) : 0,
+    };
+    const flags = [];
+    pair.in_sensitive_range = gapsOf(a, b).in_sensitive_range;
+    if (!pair.in_sensitive_range) {
+      flags.push(`both conditions sit outside the range where E can be read: `
+        + `${JSON.stringify(first.efficiency)} and ${JSON.stringify(second.efficiency)}, `
+        + `against a band of ${SENSITIVE_RANGE[0]} to ${SENSITIVE_RANGE[1]}. The distances `
+        + `here (${first.r.mean} and ${second.r.mean} A) are too far from r0 = ${r0} A for `
+        + 'this dye pair: the efficiency barely moves, and a gap in the third decimal place '
+        + 'is arithmetic rather than a readout. A dye pair whose r0 is nearer those '
+        + 'distances is the fix, and that is a different pair of dyes and a different r0, '
+        + 'not a different number in this call.');
+    }
+    for (const end of [a, b]) {
+      if (end.residue_name.toUpperCase() === 'CYS') {
+        flags.push(`${end.label} is a cysteine: thiol-reactive labelling cannot tell it `
+          + 'from the one you introduce, so either label by another chemistry or mutate it '
+          + 'out -- and mutating a cysteine out is a change to the design, not to the '
+          + 'readout');
+      }
+      if (end.proxy_atom === 'CA') {
+        flags.push(`${end.label} is a glycine, measured at its C-alpha: labelling it means `
+          + 'mutating it, and a glycine in a hinge is often a glycine for a reason');
+      }
+    }
+    if (flags.length) pair.flags = flags;
+    if (thin.length) {
+      pair.separable = null;
+      pair.separable_withheld = `${thin.map((c) => `${JSON.stringify(c)} has `
+        + `${perCondition[c].samples}`).join(', ')}: under \`min_samples\` of ${minSamples}, `
+        + 'so these ranges are not read as ranges. A range over one or two predictions is '
+        + 'the two predictions, not a spread.';
+    } else {
+      pair.separable = eGap > 0;
+    }
+    return pair;
+  };
+
+  /* ---- do the predictions even select the states they were labelled with? ----
+
+     Asked before any pair is called separable. If the samples under the apo
+     condition sit nearer the holo state, then "apo" and "holo" are labels on
+     structures that did not come out that way, and a distance that differs
+     between the two groups is a distance that differs between two groups.    */
+
+  const selects = {};
+  let allSelect = true;
+  for (const condition of conditionNames) {
+    const group = byCondition.get(condition);
+    const rowsHere = group.members.map((p) => {
+      const row = predictions[p];
+      const per = {};
+      for (const state of states) per[state.name] = measureAgainst(row.structure, state.structure);
+      const nearest = names.slice().sort((x, y) => per[x].rmsd - per[y].rmsd)[0];
+      return { label: row.label, nearest, to: per };
+    });
+    const ok = rowsHere.every((row) => row.nearest === group.expect);
+    if (!ok) allSelect = false;
+    selects[condition] = {
+      expect: group.expect,
+      samples: rowsHere.length,
+      selects_expected: ok,
+      nearest_state: rowsHere.map((row) => ({ sample: row.label, nearest: row.nearest,
+        rmsd_to_expected: row.to[group.expect].rmsd })),
+    };
+  }
+
+  /* ---- the ranking, and the pair the caller asked for ---- */
+
+  const ins = candidates.filter((c) => c.side === 'in');
+  const outs = candidates.filter((c) => c.side === 'out');
+  const scored = [];
+  for (const a of ins) {
+    for (const b of outs) {
+      const gaps = gapsOf(a, b);
+      scored.push({ a, b, separable: gaps.separable, gap: gaps.eGap,
+                    overlap: gaps.overlap, in_sensitive_range: gaps.in_sensitive_range });
+    }
+  }
+  const score = (p) => {
+    if (p.separable === null) return -1e6;
+    if (!p.separable) return -p.overlap;
+    // Separable and readable first, separable but flat second: a pair ranked on
+    // its gap alone puts a 0.002 difference between two unreadable
+    // efficiencies above a 0.4 difference in the middle of the band.
+    return (p.in_sensitive_range ? 2e6 : 1e6) + p.gap;
+  };
+  scored.sort((x, y) => score(y) - score(x));
+  const separableCandidates = scored.filter((p) => p.separable === true).length;
+  // Described only down to the row that is reported, plus a little slack for a
+  // `label_sites` pair that is already among them.
+  const ranked = scored.slice(0, Math.max(0, limit) + 2).map((p) => judge(p.a, p.b));
+
+  let chosen = null;
+  if (request.label_sites !== undefined && request.label_sites !== null
+    && request.label_sites !== '') {
+    const wantedPair = (Array.isArray(request.label_sites)
+      ? request.label_sites : [request.label_sites]).map((v) => String(v).trim());
+    if (wantedPair.length !== 2) {
+      throw new Fault('`label_sites` is the pair you have already chosen, as two residue '
+        + 'labels the way this reply writes them -- ["A42", "A118"] -- and it was given '
+        + `${wantedPair.length}. A reporter is two ends.`);
+    }
+    const ends = wantedPair.map((want) => {
+      const found = candidates.find((c) => c.label === want);
+      if (found) return found;
+      // Why it is not a candidate, rather than "not found": the reason is the
+      // point of asking.
+      const why = whyRejected.get(want);
+      if (why) {
+        throw new Fault(`${want} ${why}. Ask without \`label_sites\` and read the ranking, `
+          + 'which lists what is left.');
+      }
+      throw new Fault(`${want} is not a residue of ${holo.name}. Labels are written as this `
+        + 'reply writes them: chain id then residue number, `A42`.');
+    });
+    if (ends[0].side === ends[1].side) {
+      throw new Fault(`${wantedPair.join(' and ')} are both on the same side of \`across\`, `
+        + 'so their distance does not span the hinge: two residues on one lobe move '
+        + 'together, and a readout between them reports the lobe\'s own breathing.');
+    }
+    chosen = judge(ends[0].side === 'in' ? ends[0] : ends[1],
+                   ends[0].side === 'in' ? ends[1] : ends[0]);
+    chosen.given = true;
+  }
+
+  /* ---- the pair that must NOT move ---- */
+
+  const held = candidates.filter((c) => c.held_still);
+  let control = null;
+  if (held.length >= 2) {
+    // Nearest to r0 of the pairs inside the lobe: that is where E changes
+    // fastest with r, so it is the pair most likely to show a change that has
+    // nothing to do with the hinge. A control picked where the readout is flat
+    // is a control that cannot fail.
+    let best = null;
+    for (let i = 0; i < held.length; i++) {
+      for (let j = i + 1; j < held.length; j++) {
+        let total = 0;
+        for (let p = 0; p < predictions.length; p++) {
+          total += atomDistance(predictions[p].structure, held[i].at[p], held[j].at[p]);
+        }
+        const mean = total / predictions.length;
+        const off = Math.abs(mean - r0);
+        if (!best || off < best.off) best = { off, a: held[i], b: held[j] };
+      }
+    }
+    control = judge(best.a, best.b);
+    control.chosen_by = `of the pairs inside \`hold_still\`, the one whose mean distance `
+      + `over every prediction is nearest r0 (${r0} A), where E changes fastest with r. A `
+      + 'control chosen where the readout is flat cannot fail.';
+    control.must_not_separate = true;
+    control.reads = control.separable === null
+      ? 'not read: too few samples, as above'
+      : (control.separable
+        ? 'THIS PAIR SEPARATES, and it is inside the lobe that is supposed to hold still. '
+          + 'Either `hold_still` is not rigid across these predictions or the readout moves '
+          + 'for a reason that is not the hinge. Either way the reporter pairs above cannot '
+          + 'be read as a hinge readout until this is understood.'
+        : 'does not separate in these predictions, which is what it has to do. That is the '
+          + 'in-silico half only: the bench version is the same pair, labelled, through the '
+          + 'whole titration.');
+  }
+
+  /* ---- nothing is separable while the labels are only labels ----
+
+     Applied to every pair before any of them is counted, so that
+     `separable_pairs` cannot report a pair the same reply then refuses to call
+     separable.                                                               */
+
+  if (!allSelect) {
+    for (const pair of [...ranked, ...(chosen ? [chosen] : []), ...(control ? [control] : [])]) {
+      if (pair.separable !== false) {
+        pair.separable = null;
+        pair.separable_withheld = 'the predictions do not select their own states -- see '
+          + '`predictions_select_states`. Until they do, a difference between the two '
+          + 'groups of samples is not a difference between the two conditions.';
+        if (pair.reads) {
+          pair.reads = 'not read: the predictions do not select their own states, so '
+            + 'whether this pair holds still cannot be read either.';
+        }
+      }
+    }
+  }
+
+  /* ---- the mutant that should lose the site ---- */
+
+  const byResidue = new Map();
+  for (const donor of protein) {
+    if (!byResidue.has(donor.residue_index)) byResidue.set(donor.residue_index, []);
+    byResidue.get(donor.residue_index).push(donor);
+  }
+  const donorEntries = [];
+  for (const [index, atoms] of byResidue) {
+    const res = holo.structure.residues[index];
+    const name = res.name.toUpperCase();
+    const sideChain = atoms.filter((d) => !d.main_chain);
+    const row = {
+      residue: atoms[0].residue,
+      residue_name: name,
+      atoms: atoms.map((d) => d.atom),
+      side: atoms[0].side,
+      main_chain_only: sideChain.length === 0,
+    };
+    if (sideChain.length === 0) {
+      row.not_removable = true;
+      row.why = 'every atom it donates is main chain, so no substitution takes this donor '
+        + 'away: the mutant keeps it. A site held partly by backbone carbonyls cannot be '
+        + 'disabled residue by residue, and a mutant that still binds is then not evidence '
+        + 'against the site.';
+    } else if (DONOR_SUBSTITUTION[name]) {
+      row.substitution = DONOR_SUBSTITUTION[name];
+      row.mutation = `${residueLetter(name)}${res.seq}${residueLetter(DONOR_SUBSTITUTION[name])}`;
+      const backbone = atoms.filter((d) => d.main_chain).map((d) => d.atom);
+      if (backbone.length) {
+        // Both kinds at once: the substitution takes the side chain away and
+        // the backbone donor stays exactly where it was. A mutant that still
+        // binds through its backbone is not a mutant that lost the site.
+        row.keeps_main_chain_donor = backbone;
+        row.why = `${backbone.join(' and ')} still donates after the substitution: it is `
+          + 'main chain, and the mutation only removes the side-chain atoms. Expect this '
+          + 'mutant to bind more weakly rather than not at all.';
+      }
+    } else {
+      row.substitution = null;
+      row.why = `no substitution rule here for a ${name} donor. The four this build names `
+        + `are ${Object.entries(DONOR_SUBSTITUTION).map(([k, v]) => `${k}->${v}`).join(', ')}; `
+        + 'anything else would be a convention invented on the spot, and the point of the '
+        + 'mutant is that it removes the donor and changes as little else as it can. Choose '
+        + 'it yourself and say why.';
+    }
+    donorEntries.push({ index, row });
+  }
+  const donorRows = donorEntries.map((entry) => entry.row);
+
+  const chainsOfHolo = new Map();
+  for (let i = 0; i < holo.structure.residues.length; i++) {
+    const res = holo.structure.residues[i];
+    if (res.kind !== Kind.PROTEIN) continue;
+    const chain = holo.structure.chains[res.chainIndex];
+    const id = chain ? chain.id : '?';
+    if (!chainsOfHolo.has(id)) chainsOfHolo.set(id, []);
+    chainsOfHolo.get(id).push(i);
+  }
+  const sequenceWith = (substitutions) => [...chainsOfHolo.entries()].map(([id, indices]) => ({
+    chain: id,
+    sequence: indices.map((i) => residueLetter(
+      substitutions.has(i) ? substitutions.get(i) : holo.structure.residues[i].name)).join(''),
+  }));
+  const substitutable = donorEntries.filter((entry) => entry.row.substitution);
+  const mutants = [];
+  if (substitutable.length) {
+    mutants.push({
+      name: 'all_side_chain_donors',
+      changes: substitutable.map((s) =>
+        `${s.row.residue} ${s.row.residue_name}->${s.row.substitution}`),
+      chains: sequenceWith(new Map(substitutable.map((s) => [s.index, s.row.substitution]))),
+    });
+    for (const s of substitutable.slice(0, limit)) {
+      mutants.push({
+        name: s.row.residue,
+        changes: [`${s.row.residue} ${s.row.residue_name}->${s.row.substitution}`],
+        chains: sequenceWith(new Map([[s.index, s.row.substitution]])),
+      });
+    }
+  }
+
+  /* ---- the reply ---- */
+
+  const reply = {
+    states: { holo: holo.name, apo: apo.name, ion: shell.ion.label },
+    conditions: { holo: holoCondition, apo: apoCondition },
+    thresholds: {
+      r0,
+      reach,
+      kd_tolerance_fold: kdTolerance,
+      shell_clearance: clearance,
+      buried_sasa: buriedUnder,
+      min_samples: minSamples,
+      limit,
+      donor_cutoff: shell.cutoff,
+      sensitive_range: SENSITIVE_RANGE,
+      required_of_you: ['r0', 'reach', 'kd_tolerance_fold'],
+      defaults_used: [
+        ...(request.shell_clearance ? [] : [`shell_clearance ${LABEL_SHELL_CLEARANCE} A`]),
+        ...(request.buried_sasa ? [] : [`buried_sasa ${LABEL_MIN_SASA} square A`]),
+        ...(request.min_samples ? [] : [`min_samples ${MIN_LABEL_SAMPLES}`]),
+        ...(request.limit ? [] : [`limit ${PAIR_LIMIT}`]),
+      ],
+      note: 'Every threshold this tool can be given is in this block, defaults included. '
+        + 'The defaults are ASSUMPTIONS, not findings: nothing measured them, no paper here '
+        + 'supports them, and each is a line somebody has to agree with before the pairs '
+        + 'below mean anything. `r0`, `reach` and `kd_tolerance_fold` have no defaults at '
+        + 'all, because each of them moves every number that depends on it.',
+    },
+    shell: {
+      coordination_number: shell.donors.length,
+      bond_valence_sum: round(shell.sum, 2),
+      across: side.label,
+      donors_inside: inside,
+      donors_elsewhere: protein.length - inside,
+      spans: inside > 0 && protein.length - inside > 0,
+      note: 'Read in passing, from the same donor search `metal_site` runs; `metal_site` is '
+        + 'what reads it properly, with the bond-valence band and the verdict. If `spans` is '
+        + 'false the ion is held by one lobe and there is no conditional crosslink to '
+        + 'report on, whatever a dye pair would show.',
+    },
+    predictions_select_states: {
+      per_condition: selects,
+      all: allSelect,
+      note: allSelect
+        ? 'Each condition\'s samples land nearer the state it was labelled with. That is the '
+          + 'precondition for reading any distance below as a readout of the designed motion.'
+        : 'AT LEAST ONE CONDITION DOES NOT LAND ON ITS OWN STATE, so no pair below is '
+          + 'reported as separable whatever its distances say. "Apo" and "holo" are then '
+          + 'labels on predictions that did not come out that way, and a distance that '
+          + 'differs between the two groups is a distance that differs between two groups.',
+    },
+    candidates: {
+      considered: holo.structure.residues.filter((r) => r.kind === Kind.PROTEIN).length,
+      usable: candidates.length,
+      across_the_boundary: ins.length,
+      elsewhere: outs.length,
+      inside_hold_still: held.length,
+      pairs_ranked: scored.length,
+      separable_pairs: allSelect ? separableCandidates : 0,
+    },
+    rejected,
+    rejected_note: 'Counts, by the first reason each residue failed, in this order: no '
+      + 'C-beta; donates to the ion; inside the shell clearance; buried; unpaired in a '
+      + 'prediction; no C-beta in a prediction. A backbone-only prediction -- which is what '
+      + 'a diffusion model returns before it is threaded -- has no C-beta anywhere, so '
+      + 'everything lands in that last bucket and the ranking is empty. That is the proxy '
+      + 'failing to apply, not a design failing.',
+    pairs: (chosen ? [chosen, ...ranked.filter((p) => p.pair.join() !== chosen.pair.join())]
+      : ranked).slice(0, limit),
+    control_pair: control,
+    native_cysteines: { count: nativeCys.length, residues: nativeCys.slice(0, 40) },
+    mutant: {
+      donors: donorRows,
+      not_removable: donorRows.filter((row) => row.main_chain_only).map((row) => row.residue),
+      substitution_rule: { ...DONOR_SUBSTITUTION },
+      substitution_rule_note: 'A CONVENTION, not a finding: one substitution per donor type, '
+        + 'chosen to remove the donor and change as little else as possible. Nothing here '
+        + 'measured that it works, and HIS->ALA in particular removes a whole imidazole.',
+      sequences: mutants,
+      predictions_needed: [
+        { condition: holoCondition, expect: holo.name,
+          what: 'the mutant sequence predicted WITH the ion', as: 'decoy' },
+        { condition: apoCondition, expect: apo.name,
+          what: 'the mutant sequence predicted without it', as: 'decoy' },
+      ],
+      how_to_use_them: 'Hand those two to `switch_evidence` as `decoys`, with the same '
+        + '`states`. That is what makes the mutant a control on the screen rather than '
+        + 'another design: a screen that cannot reject the mutant has not been shown to be '
+        + 'able to reject anything.',
+      claims_nothing: 'NOTHING HERE SAYS THE MUTANT LOSES THE SITE. That it binds less, and '
+        + 'that its FRET shift goes away with its binding, is the PRE-REGISTERED PREDICTION '
+        + 'of the experiment -- the thing the bench measurement is for. A mutant that still '
+        + 'binds is a result about the design, and this tool cannot tell you which you have.',
+    },
+    controls: [
+      { control: 'binding, by a method that is not this readout',
+        question: 'does the metal bind the protein at all, and with what constant',
+        method: 'ITC, a competitive chelator titration, or another binding measurement that '
+          + 'does not go through the donor-acceptor pair. It has to be independent: an '
+          + 'apparent constant fitted from the FRET titration alone is the readout agreeing '
+          + 'with itself.',
+        status: 'required_not_run' },
+      { control: 'the same protein, apo and with metal',
+        question: 'is the distance change the metal, or two preparations',
+        method: 'one preparation, split: the same labelled protein measured without metal '
+          + 'and with it, in the same buffer on the same day. A separate apo protein is a '
+          + 'second variable.',
+        status: 'required_not_run' },
+      { control: 'the donor-disrupting mutant',
+        question: 'does the readout follow the site, or something else about the protein',
+        method: `the mutant above, labelled at the same pair, through the same titration. `
+          + 'The prediction is that it loses the binding AND the shift together.',
+        status: 'required_not_run' },
+      { control: 'chelator reversal, and re-addition',
+        question: 'is the change the metal binding, reversibly, or the protein changing once',
+        method: 'EDTA or EGTA to strip the metal, then metal back. A shift that does not '
+          + 'reverse is aggregation, oxidation or a one-way rearrangement, not a gate.',
+        status: 'required_not_run' },
+      { control: 'is it still folded',
+        question: 'does the metal fold or unfold the protein rather than move it',
+        method: 'circular dichroism, or a thermal melt, apo and holo. A distance that '
+          + 'closes because the chain collapsed is not a hinge.',
+        status: 'required_not_run' },
+      { control: 'is it still a monomer',
+        question: 'does the metal bridge two molecules instead of two lobes',
+        method: 'size-exclusion chromatography with light scattering, or analytical '
+          + 'ultracentrifugation, apo and holo at the concentration used for the readout. '
+          + 'A metal-bridged dimer reports a distance change with no hinge in it.',
+        status: 'required_not_run' },
+      { control: 'is the metal acting on the dyes',
+        question: 'is the signal the reporter rather than the protein',
+        method: 'free dye plus metal, donor-only labelled protein, acceptor-only labelled '
+          + 'protein, and the control pair above inside the rigid lobe. Metals quench; a '
+          + 'quench read as a distance is the whole experiment lost.',
+        status: 'required_not_run' },
+    ],
+    decision_rule: {
+      claim: 'binding and motion are coupled',
+      all_of: [
+        'an independent binding constant exists, from a method that is not this readout',
+        `the apparent constant from the FRET titration agrees with it within `
+          + `${kdTolerance}-fold`,
+        'the donor-disrupting mutant loses BOTH the binding and the FRET shift',
+        'the chelator reverses the shift, and re-adding the metal restores it',
+        'no unfolding and no aggregation between the two conditions',
+        'the control pair inside the rigid lobe does not separate',
+      ],
+      otherwise: 'any one of these failing leaves you with binding and motion observed '
+        + 'separately, which is the result this tool exists to keep apart from coupling. '
+        + 'Report it as that.',
+      evaluated: false,
+      evaluated_note: 'Not evaluated, and cannot be: every clause above is a bench '
+        + 'measurement and none of them is in this build.',
+    },
+    proxy: {
+      distance: 'C-beta to C-beta, C-alpha at a glycine. A dye sits at the end of a linker '
+        + 'whose length and orientation are not in these coordinates, so the real '
+        + 'donor-acceptor distance differs from this one by something this build does not '
+        + 'know and does not estimate. `reach` is YOUR allowance for it and it is required '
+        + 'for exactly that reason. An accessible-volume dye model would replace this and '
+        + 'is not here.',
+      efficiency: 'E = 1 / (1 + (r/r0)^6), per sample, reported as the range over the '
+        + 'samples of a condition after widening by `reach`. Never a single value: a single '
+        + 'value is what a population measurement is not.',
+      sensitive_range: `E is reported and compared to three decimal places, and a pair `
+        + `whose two conditions both sit outside ${SENSITIVE_RANGE[0]} to `
+        + `${SENSITIVE_RANGE[1]} is flagged: outside that band the curve is flat, a wide `
+        + 'change in distance moves E in the third decimal place, and "separable" there is '
+        + 'arithmetic rather than a readout. The band is read off the function -- E is 0.9 '
+        + 'at 0.69 r0 and 0.1 at 1.44 r0 -- and not out of a paper.',
+      separability: 'the two conditions are called separable only when their widened E '
+        + 'intervals do not touch. Judged on E rather than on r because the readout is E: '
+        + 'two distances 15 A apart that both sit far above r0 give the same efficiency to '
+        + 'three places, and a pair ranked on distance alone would put that one first.',
+      exposure: 'side-chain solvent-accessible area in square angstroms, Shrake & Rupley, '
+        + 'read on the state that holds the ion. Absolute rather than relative: a relative '
+        + 'exposure needs a maximum area per residue type, and this build has no such table '
+        + 'it has read.',
+    },
+  };
+
+  reply.verdict = verdictForCoupling(reply, holo, apo, control, allSelect);
+  reply.not_computed = [
+    'NO POPULATIONS. The measurement this plans reports a distance distribution over many '
+      + 'molecules under each condition; what is in here is a handful of predicted '
+      + 'structures, and the spread between them is the predictor disagreeing with itself. '
+      + '`separable` means these widened ranges do not touch, and nothing more.',
+    'No free energies, and so no occupancy: not what fraction sits in either state, and not '
+      + 'how much the metal shifts that fraction. That shift is what an ion-gated hinge is '
+      + 'sold on and there is no energy function in this build to compute it.',
+    'No affinity. Whether the metal binds, how tightly, and whether it binds this site '
+      + 'rather than somewhere else is not here -- `metal_site` reads the geometry of a '
+      + 'shell and a bond-valence sum is not a dissociation constant. The first control '
+      + 'listed exists because nothing in this build can answer it.',
+    'No label perturbation. A dye is a large hydrophobic molecule on a flexible linker: it '
+      + 'can shift the equilibrium it is reporting on, and whether these two sites tolerate '
+      + 'one is not computable here. The usual check is a second pair that should read the '
+      + 'same motion, which this ranking can suggest and cannot validate.',
+    'None of the controls has been run. Every row of `controls` says `required_not_run`, '
+      + 'and that is the literal state of each of them: this tool has never been run beside '
+      + 'a bench measurement of anything.',
+    'This is a CHECKLIST FOR A BENCH SCIENTIST TO REVIEW, not a validated protocol. Nobody '
+      + 'has run this experiment on a design from this build, no number in it has been '
+      + 'compared with a measurement, and the labelling chemistry, the buffer, the '
+      + 'concentrations and the instrument are not in it at all. Hand it over as a proposal '
+      + 'and let somebody who runs these for a living tell you what is wrong with it.',
+  ];
+  return reply;
+};
+
+/** The reading, in the order that stops a separable pair being reported alone. */
+function verdictForCoupling(reply, holo, apo, control, allSelect) {
+  const lines = [];
+  if (!reply.shell.spans) {
+    lines.push(`The ion is held entirely by one side of ${reply.shell.across}: `
+      + `${reply.shell.donors_inside} protein donors inside it and `
+      + `${reply.shell.donors_elsewhere} outside. `
+      + 'There is no conditional crosslink here to report on, so a dye pair that separated '
+      + 'would be reporting a motion the ion does not gate. Fix the site before planning '
+      + 'the readout; `metal_site` with `across` is where that is read.');
+  }
+  if (!allSelect) {
+    lines.push('The predictions do not land on the states they were labelled with, so '
+      + 'nothing below is reported as separable. That is the first thing to fix, and '
+      + '`switch_evidence` is the tool that scores it properly -- the worse state\'s number, '
+      + 'against a decoy.');
+  }
+  const best = reply.pairs.find((pair) => pair.separable === true);
+  if (best) {
+    lines.push(`${best.pair.join(' and ')} is the best reporter pair here: efficiency `
+      + `${JSON.stringify(best.per_condition[reply.conditions.holo].efficiency)} with the `
+      + `ion against ${JSON.stringify(best.per_condition[reply.conditions.apo].efficiency)} `
+      + `without it, a gap of ${best.efficiency_gap} in E and ${best.distance_gap} A in `
+      + 'distance after both ranges were widened by the dye\'s reach. That is a prediction '
+      + 'about what a labelled protein would read, not a measurement of one.');
+    if (!best.in_sensitive_range) {
+      lines.push('It is also outside the range where that efficiency can be read, so the '
+        + 'gap is arithmetic rather than a readout -- see its flag. Every pair here may be: '
+        + 'read `in_sensitive_range` before carrying any of this into a report.');
+    }
+  } else if (reply.pairs.length) {
+    const closest = reply.pairs[0];
+    lines.push(`No pair separates. The closest is ${closest.pair.join(' and ')}, whose two `
+      + `conditions still overlap by ${closest.efficiency_overlap} in E `
+      + `(${closest.distance_overlap} A). Either the motion is too small for this r0, the `
+      + 'dye reach swallows it, or the two conditions are not predicted far enough apart; '
+      + 'an r0 nearer the distances these pairs actually sit at is the first thing to try, '
+      + 'and it is a different dye pair, not a different number in the same call.');
+  } else {
+    lines.push('No pair could be measured at all -- read `rejected`. If every residue '
+      + 'landed in `no_label_atom_in_a_prediction`, these predictions have no C-beta atoms '
+      + 'and the C-beta proxy cannot be applied to them: that is a property of the files, '
+      + 'not of the design.');
+  }
+  if (control && control.separable === true) {
+    lines.push(`The control pair ${control.pair.join(' and ')} is inside \`hold_still\` and `
+      + 'SEPARATES. A readout that moves inside the lobe that is supposed to be rigid is a '
+      + 'readout of something other than the hinge, and until that is understood the pairs '
+      + 'above cannot be read as a hinge readout.');
+  } else if (!control) {
+    lines.push('No control pair could be placed inside `hold_still`: fewer than two usable '
+      + 'residues there. The direct-effect-on-the-reporter control is then entirely a bench '
+      + 'control, with nothing from this tool behind it.');
+  }
+  lines.push(`Everything in \`controls\` is \`required_not_run\`, and the decision rule is `
+    + `not evaluated. Coupling may be claimed only when all six clauses hold together; what `
+    + `exists today is ${reply.states.ion} geometry and a predicted motion, which is binding `
+    + `and motion observed separately.`);
   return lines.join(' ');
 }
 

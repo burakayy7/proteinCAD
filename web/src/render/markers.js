@@ -37,6 +37,27 @@ export class Markers {
     viewer.afterRender.push(() => this.updateLabels());
   }
 
+  /**
+   * Keep the hover blob visible against the background it is drawn over.
+   *
+   * It is a translucent wash with depth testing off, which is exactly right
+   * over a near-black viewport and invisible over a pale one. Driven from the
+   * background colour rather than from a theme name so that any background --
+   * including one set by hand from the console -- gets a hover highlight that
+   * can be seen.
+   */
+  setContrast(backgroundHex) {
+    // Rec. 709 luma, on the sRGB values as written. Precise enough to answer
+    // "is this light or dark", which is the whole question.
+    const r = (backgroundHex >> 16) & 0xff;
+    const g = (backgroundHex >> 8) & 0xff;
+    const b = backgroundHex & 0xff;
+    const light = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140;
+    this.hover.material.color.setHex(light ? 0x15233a : 0xffffff);
+    this.hover.material.opacity = light ? 0.22 : 0.28;
+    this.viewer.requestRender();
+  }
+
   setHover(position, radius = 1.1) {
     if (!position) {
       if (this.hover.visible) { this.hover.visible = false; this.viewer.requestRender(); }

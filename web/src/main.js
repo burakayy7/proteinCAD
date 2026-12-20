@@ -5,9 +5,12 @@ import { createTree } from './ui/tree.js';
 import { createInspector } from './ui/inspector.js';
 import { createDesign } from './ui/design.js';
 import { createMotion } from './ui/motion.js';
+import { createAgent } from './ui/agent.js';
+import { createBob } from './ui/bob.js';
 import { REPRESENTATIONS } from './render/structureView.js';
 import { COLOR_SCHEMES } from './render/colors.js';
 import { $, options } from './ui/dom.js';
+import { storedTheme, applyTheme, otherTheme, viewportColor } from './ui/theme.js';
 
 const app = new App({
   viewport: $('#viewport'),
@@ -21,16 +24,32 @@ createTree(app, $('#tree'));
 createInspector(app, $('#inspector'));
 createDesign(app, $('#design'));
 createMotion(app, $('#motion'), $('#landscape'));
+createAgent(app, $('#agent'));
+
+/**
+ * Show one of the right-hand tabs.
+ *
+ * Here rather than in each panel because this is the only place that knows
+ * which tabs there are. Bob is handed it so that "see the Agent tab" can be a
+ * button instead of an instruction; the right panel is opened too, since a
+ * tab under a collapsed panel is not shown by being selected.
+ */
+function showTab(name) {
+  for (const other of document.querySelectorAll('.tab')) {
+    const on = other.dataset.tab === name;
+    other.classList.toggle('on', on);
+    $(`#${other.dataset.tab}`).hidden = !on;
+  }
+  if ($('.workspace').classList.contains('no-right')) togglePanel('right');
+}
 
 for (const tab of document.querySelectorAll('.tab')) {
-  tab.addEventListener('click', () => {
-    for (const other of document.querySelectorAll('.tab')) {
-      const on = other === tab;
-      other.classList.toggle('on', on);
-      $(`#${other.dataset.tab}`).hidden = !on;
-    }
-  });
+  tab.addEventListener('click', () => showTab(tab.dataset.tab));
 }
+
+// The near end of the agent: an avatar in the corner of the viewport that
+// drives the same campaign the Agent tab drives. See ui/bob.js.
+createBob(app, $('#bob'), { showTab });
 
 /* ---------------------------------------------------------------- toolbar */
 
@@ -87,6 +106,25 @@ spinButton.addEventListener('click', () => {
   spinButton.classList.toggle('on', app.settings.spin);
 });
 
+// Theme. The attribute is already set -- index.html does that before the first
+// paint -- so this run only labels the button and hands the viewport its
+// colour, which no inline script could have done before the app existed.
+const themeButton = $('#btn-theme');
+let theme = storedTheme();
+setTheme(theme);
+themeButton.addEventListener('click', () => setTheme(otherTheme(theme)));
+
+function setTheme(name) {
+  theme = applyTheme(name);
+  const next = otherTheme(theme);
+  // Named for what pressing it does, not for the state it is in: a button
+  // labelled with the theme you are already looking at reads as broken.
+  themeButton.textContent = next === 'light' ? 'Light' : 'Dark';
+  themeButton.title = `Switch to ${next} mode (L)`;
+  // The 3D viewport is the one part that cannot follow a CSS variable.
+  app.updateSettings({ background: viewportColor() });
+}
+
 $('#btn-help').addEventListener('click', () => { $('#help').hidden = false; });
 $('#help-close').addEventListener('click', () => { $('#help').hidden = true; });
 $('#help').addEventListener('click', (event) => {
@@ -127,14 +165,16 @@ app.on('structures', updateCounts);
 app.on('selection', updateCounts);
 
 function updateCounts() {
-  const { structures, maps, atoms, chains } = app.counts();
+  const { structures, maps, atoms, residues, nucleotides, chains } = app.counts();
   const selected = app.selectionCount;
   const bits = [];
   if (maps) bits.push(`${maps} map${maps === 1 ? '' : 's'}`);
   if (structures) {
     bits.push(`${structures} structure${structures === 1 ? '' : 's'}`);
+    bits.push(`${chains} chain${chains === 1 ? '' : 's'}`);
+    if (residues) bits.push(`${residues.toLocaleString()} residue${residues === 1 ? '' : 's'}`);
+    if (nucleotides) bits.push(`${nucleotides.toLocaleString()} nucleotide${nucleotides === 1 ? '' : 's'}`);
     bits.push(`${atoms.toLocaleString()} atoms`);
-    bits.push(`${chains} chains`);
   }
   if (selected) bits.push(`${selected.toLocaleString()} selected`);
   statusCounts.textContent = bits.join('  ·  ');
@@ -145,7 +185,7 @@ updateCounts();
 let errorTimer = null;
 function showError(message) {
   statusHover.textContent = message;
-  statusHover.style.color = '#ff8a80';
+  statusHover.style.color = 'var(--bad)';
   clearTimeout(errorTimer);
   errorTimer = setTimeout(() => {
     statusHover.style.color = '';
@@ -205,6 +245,7 @@ window.addEventListener('keydown', (event) => {
     // Shift forces the whole structure even when a chain is selected.
     case 'g': if (event.shiftKey) app.setTransformTarget('structure'); app.attachGizmo('translate'); break;
     case 't': if (event.shiftKey) app.setTransformTarget('structure'); app.attachGizmo('rotate'); break;
+    case 'l': setTheme(otherTheme(theme)); break;
     case 'm': app.setMode(app.mode === 'measure' ? 'select' : 'measure'); break;
     case 'i': app.isolateSelection(); break;
     case 'h': if (event.shiftKey) app.showAll(); break;
