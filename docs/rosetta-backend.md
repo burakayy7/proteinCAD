@@ -140,6 +140,17 @@ The one thing to get right is that `available()` must answer for the
 which meant installing PyRosetta made this backend report itself ready and then
 fail with an empty message.
 
+## The other thing that waits on this install
+
+`scan_landscape` is no longer the only caller. `stereochemistry` asks PyRosetta
+for interface dG, per-residue `fa_rep` and Rosetta's own buried unsatisfied
+hydrogen bonds, through `proteincad/stereo.py`, and reports them absent with the
+same one command while it is not installed. Both ask
+`landscape.pyrosetta_ready`, which is this file's availability test lifted out of
+`RosettaScorer.available` so that two callers cannot come to different answers
+about whether the library is usable. Neither path has ever run: nothing in this
+project has had PyRosetta installed.
+
 ## If you want physical numbers without the licence
 
 A middle option worth considering before reaching for Rosetta: a simplified

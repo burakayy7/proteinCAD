@@ -1,8 +1,9 @@
 # proteinCAD
 
-A 3D viewer and editor for protein structures — built to handle single proteins
-and large multi-chain nanostructures, and to be a place where computational
-design tools can plug in later.
+A 3D viewer and editor for protein structures, with a design pipeline attached:
+pick a place on a structure, have a model build a protein there, give it a
+sequence, check that it folds and what it binds, and measure how it moves — by
+hand, or by asking an agent to.
 
 ```
 python3 -m proteincad
@@ -10,6 +11,9 @@ python3 -m proteincad
 
 That serves the app at <http://127.0.0.1:8080/> and opens a browser. There is
 nothing to install: no npm, no build step, no Python dependencies.
+
+[docs/status.md](docs/status.md) is the short answer to *what can this do today*:
+every engine, stage and tool, and whether it has actually run.
 
 Try `?load=7CGO` for the 219-chain *Salmonella* flagellar motor–hook complex,
 `?load=4HHB` for haemoglobin with its haems, or `?load=1BNA` for B-DNA.
@@ -66,13 +70,59 @@ around an axis, keeping the original where it is — place one stator against th
 rotor, then array eleven of them. Duplicates share the parsed structure, so
 copies cost geometry only.
 
-**Designing.** Pick residues on a target, get a new backbone built against them,
-then give that backbone a sequence and check it folds back to the shape. See
-[Building new structures](#building-new-structures) below.
+**Designing.** Pick residues on a target, get a new backbone built against them by
+one of five models, then give that backbone a sequence and check it folds back to
+the shape. See [Building new structures](#building-new-structures) below.
+
+**Predicting a complex.** Boltz-1, over a design with its target, anything on
+screen, or chains you type: protein, DNA, RNA and small molecules, with a
+confidence for every interface. The one check here that looks at whether two
+things go together. See [docs/boltz.md](docs/boltz.md).
+
+**Docking.** Proteins you already have, fitted into a ring, a cage, a sheet, onto an
+axle, or against each other. RPXDock, on this machine, with no GPU; the best one then
+goes on to a sequence for the interface it made. See [docs/rpxdock.md](docs/rpxdock.md).
+
+**Sequencing around a ligand.** LigandMPNN chooses the amino acids for a backbone
+with the ligands, ions and nucleic acid around it in view, which ProteinMPNN
+cannot. It is stage two's other designer: `sequencer` left alone means it where
+the structure holds something to see and the machine has it, and it runs on a Mac
+with no GPU. See [docs/ligandmpnn.md](docs/ligandmpnn.md).
+
+**Scoring a site.** Whether the pocket is a pocket. PLACER rebuilds the side
+chains around a residue you pick — or the pose of a ligand already in the file —
+fifty times over, and the spread of that ensemble is the number. It is the only
+check here on a side chain, it needs no GPU, and it runs on anything
+on screen. See [Stage three](#stage-three-is-the-site-a-site) below.
 
 **Turning.** For an assembly built of a rotor and an axle, the Motion tab turns
 one against the other through a whole revolution and plots what the interface
-does. See [Rotational landscapes](#rotational-landscapes) below.
+does — and reads the curve's derivatives off it: torque, step size, work per
+step, stiffness, and along the axis a force and a travel. See
+[Rotational landscapes](#rotational-landscapes) below.
+
+**Bending.** Where a structure hinges, and whether a joint you built is
+prismatic, revolute or neither. An elastic network over the Cα atoms, seconds to
+run. Reachable through the agent rather than a panel — see
+[Where it bends](#where-it-bends) below.
+
+**Switching.** For a latch caged against a core and a key peptide meant to
+displace it: whether the latch is caged, whether it can open, and whether the
+key competes for the same groove. And for any two-state design, whether one
+sequence reaches *both* states. Through the agent — see
+[Two binders, one site](#two-binders-one-site) below.
+
+**Watching it move.** Load a closed state and an open one, say which part should
+hold still, and drag a slider between them. The Motion tab's third landscape —
+see [Dragging between two states](#dragging-between-two-states).
+
+**Asking for it.** The Agent tab takes the goal instead of the clicks: it
+researches, crops, builds a job, runs it, fold-checks what came back, scans the
+landscape and hands you a PDB. It drives the same API the panels do, anything
+that costs money stops for your approval, and a campaign is a record rather than
+a conversation. **Bob**, in the corner of the viewport, is the same agent as
+somebody to talk to. It needs an OpenAI or Anthropic key, and it runs both here
+and on the website; see [The design agent](#the-design-agent) below.
 
 **Measuring.** Press `M` and click two atoms. Distances follow the geometry when
 chains are moved.
@@ -89,22 +139,44 @@ proteincad/          Python: server, API, config, job queue, design runners
                      what the curve says. Also the subprocess that runs a scan
   scans.py           where scans are kept: hashed so one is never run twice,
                      resumable so a fine one can be stopped
-  colab_worker.py    standalone GPU-side worker (Colab, EC2, anywhere). Both
-                     backbone engines live here: RFdiffusion's option
-                     catalogue and ESM3's track catalogue, each next to the
-                     code that turns it into a run
+  colab_worker.py    standalone GPU-side worker (Colab, EC2, anywhere). Every
+                     model lives here: the five backbone engines, ProteinMPNN,
+                     LigandMPNN, ESMFold, Boltz-1, PLACER and RPXDock, each one's option
+                     catalogue next to the code that turns it into a run
   ec2.py             starting and stopping an on-demand GPU, from the app
+  agent.py           the design agent: a campaign on disk, and a loop that
+                     takes one step at a time. Resumable, budgeted, gated
+  agent_tools.py     what the agent can do, and the schemas it says it with.
+                     Every tool is a wrapper around a door that already
+                     existed, so it cannot ask for a job a person could not
+  llm.py             the model provider, over the Responses API. Standard
+                     library only; the key never leaves this side
+  headless.py        the viewer's own core, run in node (see tools/agent_core.mjs)
   cloud_api.py       the same API as a Lambda, behind Cognito and a queue
+  cognito.py         the sign-in a local copy borrows the hosted GPU with
   sqs_worker.py      the GPU side of that: drain the queue, fetch the weights
                      it needs, run a container, then turn the machine off
 notebooks/           Colab notebook that runs the worker
-docs/ai-agent.md     what an agent driving this would need, and which parts
-                     of it already exist. Design notes, nothing implemented
+docs/status.md       what works, what has run, and what has not
+docs/ai-agent.md     the design agent: setting up a key, what it can do,
+                     where a campaign lives, and what is deliberately not
+                     there yet
+docs/placer.md       stage three: scoring a site with PLACER, how to read a
+                     prmsd, and the two things it will not do
+docs/rfdiffusion3.md the fifth engine: how it is wired, what upstream do not
+                     say, and what has and has not been verified
+docs/rfdiffusion-aa.md  the fourth: designing around a ligand
+docs/boltz.md        predicting a complex, and the other fold check
+docs/rpxdock.md      docking, and what RPXDock does not say about itself
+docs/boot-modes.md   the two ways the hosted machine boots, and going back
+docs/rosetta-backend.md  scoring a landscape in kcal/mol
+report/              the October agent campaigns, compiled. A dated record
 deploy/aws/          two ways to deploy, and one kept for its reasoning:
   README.md            a GPU box your own copy starts and stops
   SERVERLESS-DEPLOY.md sign-in, quotas, queue — the one to deploy
   go-live.sh           deploy -> config.json -> push, in that order
   status.sh            what is actually deployed, read-only
+  boot-mode.sh         which image a machine boots, and back
   PUBLIC-DEPLOY.md     superseded: an always-on box with no auth
   cdk/                 all of it as code
   worker/              the container the model runs in, and the two
@@ -114,6 +186,8 @@ web/
   config.example.json where the API is, on a hosted copy. Absent by default
   src/
     core/            structure model, density map model, selection language
+    core/morph.js         pairing two states, and comparing them
+    core/modes.js         the elastic network: where a structure hinges
     core/landscape.js     the geometric scan, in the browser. Mirrors
                      proteincad/landscape.py; a committed fixture holds them
                      to the same curve
@@ -124,7 +198,9 @@ web/
     render/          three.js: viewer, representations, picking, volume
     render/isosurface.js  surface nets, shared by the molecular surface and
                      the density map -- they contour the same kind of field
-    ui/              panels, tree, inspector, design, motion
+    ui/              panels, tree, inspector, design, motion, agent, Bob
+    agent/           the agent as it runs in the page: the loop, the tools,
+                     the store, the key. core.js is shared with the server's
     ui/plot.js       the landscape curve and its scrubber, as inline SVG
     api.js           where the server is; the only place a token is attached
     auth.js          Cognito sign-in, when a deployment asks for one
@@ -133,7 +209,11 @@ tools/preview_hosted.py  the hosted deployment, on your laptop: the real
                      Lambda code and the real worker against stand-in AWS,
                      so the sign-in buttons, the GPU panel and the model
                      downloads are all clickable with no AWS account
-tools/check.mjs      tests for everything under core/ and io/
+tools/agent_core.mjs the viewer's core as a subprocess: the agent's structure
+                     parsing, selections, crops and spec building are the
+                     browser's own code, run in node rather than ported
+tools/check*.mjs, check*.py   the tests; see [Tests](#tests)
+tools/export_agent_tools.py   regenerates web/agent-tools.json
 tools/push-adumbra.sh  check web/ is still subpath-portable, then vendor it
                      into the Adumbra website
 data/samples/        a small structure to start from
@@ -272,11 +352,80 @@ a crash a minute into the run. `setup` fetches the two a binder run chooses
 between; the worker works out what any other job needs and downloads that one
 (484 MB) before starting. `setup --weights all` fetches all eight up front.
 
-### Two engines, and `with` picks between them
+### Five engines, and `with` picks between them
 
-RFdiffusion is one way to draw a backbone. **ESM3-open** is another, and it
-works nothing like it — so it is a second *engine* rather than a seventh
+RFdiffusion is one way to draw a backbone. **ESM3-open** is another,
+**Proteina-Complexa** a third, **RFdiffusionAA** a fourth and **RFdiffusion3** a
+fifth; none of them
+works like RFdiffusion, which is why each is an *engine* rather than a seventh
 protocol. `with` picks the engine; `make` then offers that engine's protocols.
+
+Proteina-Complexa is the only one here trained on interfaces rather than on
+single proteins: NVIDIA's flow-matching binder designer, which emits the
+sequence and every atom in one pass against a target you pick. It has three
+protocols — a protein target, a small-molecule target, and all-atom active-site
+scaffolding — each with its own checkpoint pair.
+
+Two honest limits. It needs an **Ampere** GPU or newer, so the cheapest machine
+on offer (a Turing `g4dn`) cannot run it at all and says so before a job starts;
+the card is chosen at the Start button. And its published hit rates came from a
+test-time search scored by an AlphaFold2 reward, which this deployment does not
+ship — so the search algorithms are **refused by name** rather than quietly
+downgraded to the single pass it can really run. Weights are under the
+[NVIDIA Open Model License][nv-licence], which permits commercial use, and
+download anonymously from NGC with no account. It has not produced a design on the
+hosted machine yet.
+
+[nv-licence]: https://huggingface.co/nvidia/NV-Proteina-Complexa-Protein-Target-160M-v1
+
+**RFdiffusionAA** was the first engine here to condition on something that is
+not a protein. It draws a chain around a ligand that is already in the
+coordinates — a cofactor, a nucleotide, a metal ion — with that ligand's own
+atoms present at every denoising step rather than approximated by the residues
+near them. Two protocols: a ligand binder, and a ligand binder that keeps a
+protein motif you picked.
+
+It is the engine that closes a real gap. Until it was here a design could be
+*aimed* at a pocket but never at the thing in it — `include ligands` decided
+whether a cofactor's atoms survived the crop, and then nothing looked at them,
+so a calcium site could be described, measured and scored but not designed.
+
+Three limits, all enforced rather than documented. The sequence it returns is a
+**placeholder** — upstream say so — so stage two is not optional, and the
+sequence step is LigandMPNN where the machine has it, which sees the ligand, and
+ProteinMPNN, which does not, where it does not; the design says which ran. It has **no symmetric protocol**, because the
+model takes one protein chain and one ligand. And the ligand is matched by
+residue *name* across the whole file, with every copy of that name taken as one
+molecule — so exactly one copy is chosen, which is recorded, and an ambiguous
+file is refused rather than guessed at. Weights are BSD (University of
+Washington), 1.3 GB, and the licence covers them as well as the code.
+[docs/rfdiffusion-aa.md](docs/rfdiffusion-aa.md) is the full write-up. It has not
+produced a design on the hosted machine yet; RFdiffusion3 covers most of the same
+ground and has.
+
+**RFdiffusion3** is the broadest engine here. It is all-atom — side chains
+included — and takes its conditions **per atom**: touch this hydroxyl, bury this
+carbonyl, present the tips of these four residues and choose where in the
+sequence they go. Eleven protocols on one checkpoint: protein binder, ligand or
+ion binder, active site, indexed motif, unconditional, symmetric, **ring around
+an axle**, DNA or RNA binder, cyclic peptide, partial diffusion and
+fixed-backbone redesign.
+
+The one worth knowing about is the ring. It builds a Cn or Dn assembly directly
+around a protein that is not part of the symmetry, about that protein's own
+measured axis — which is a rotor on an axle, and nothing else here can make one
+except by designing the two apart and hoping.
+
+It is also the only backbone engine a Mac can run: `python3
+proteincad/colab_worker.py setup --only rfd3` and an `rfd3` runner appears, free
+and needing no account. Two things to hold onto. **A symmetric length is one
+subunit**, the opposite of RFdiffusion's. And residues carried over from the
+input are held through the sequence step, so an active site survives it; the
+step is LigandMPNN where the structure holds a ligand and the machine has it,
+because ProteinMPNN cannot see one.
+[docs/rfdiffusion3.md](docs/rfdiffusion3.md) is the write-up and
+[web/rfd3-guide.md](web/rfd3-guide.md) the manual. On the hosted T4 its `motif`
+protocol has run; the other ten have run only on a Mac so far.
 
 RFdiffusion denoises coordinates out of noise and returns a shape with every
 residue set to glycine. ESM3 is a masked generative model over five *tracks* of
@@ -332,13 +481,24 @@ reaches multi-chain generation, and the panel calls it an experiment rather than
 a protocol, because that is what it is.
 
 The weights themselves are public: 5.5 GB over 22 files from
-[the model's repository](https://huggingface.co/EvolutionaryScale/esm3-sm-open-v1),
+[the model's repository](https://huggingface.co/biohub/esm3-sm-open-v1),
 downloadable anonymously with no token. A `HF_TOKEN` is honoured if one is set,
 because the hub rate-limits anonymous downloads per address and a machine
 created for a job is a fresh address each time — but it is an optimisation and
 never a requirement. EvolutionaryScale's licence is non-commercial, which is a
 thing to read before building a business on this and not a thing the download
 enforces.
+
+**The organisation was renamed** — `EvolutionaryScale/esm3-sm-open-v1` now
+redirects to `biohub/esm3-sm-open-v1`. That is harmless for a download and not
+harmless for an offline cache, because `huggingface_hub` names the cache
+directory after the id it was *asked* for and follows the rename only when
+fetching bytes. Publish under the old id and 5.5 GB lands in
+`models--EvolutionaryScale--…` while the loader opens `models--biohub--…`,
+which offline is `LocalEntryNotFoundError` on a mount that is full. So the
+publisher resolves the id against the installed `esm` first and the hub second,
+and the worker refuses a cache under the wrong name by naming both directories
+rather than reporting no weights at all.
 
 ```bash
 python3 proteincad/colab_worker.py setup --only esm3
@@ -352,17 +512,66 @@ RFdiffusion has no use for. One worker serves both engines and both stages;
 container does, because RFdiffusion's torch version is pinned hard by DGL and
 ESM3's requirements have no reason to agree with it.
 
-### Two stages, asked for separately
+#### The same model, without the weights or the GPU
+
+ESM3 is also served over HTTP by the people who trained it, and `esm.sdk.client()`
+returns an object implementing the same interface the local weights do — an
+`ESMProtein` and a `GenerationConfig` in, an `ESMProtein` with `ptm` and `plddt`
+out. So the run script branches at the line that builds the model and is
+identical either side of it.
+
+Get a token from [forge.evolutionaryscale.ai](https://forge.evolutionaryscale.ai)
+and write it where nothing can commit it:
+
+```bash
+mkdir -p ~/.proteincad && chmod 700 ~/.proteincad
+printf '%s' 'your-token' > ~/.proteincad/esm3-token
+chmod 600 ~/.proteincad/esm3-token
+```
+
+That is the whole setup. A `forge` runner appears, and on a machine with no GPU
+it becomes the default — so a laptop designs with a real model instead of
+falling back to placeholder geometry. Nothing is downloaded, nothing is
+installed beyond the `esm` package itself, and no instance boots.
+
+The same token works on a GPU box: set `PROTEINCAD_ESM3_TOKEN` on the worker and
+it calls the hosted model instead of loading the cache, which is 5.5 GB that
+never has to be published to S3. The container keeps the local path as well, so
+an offline image behaves exactly as it did.
+
+| | local weights | `forge` |
+|---|---|---|
+| to set up | 5.5 GB, a licence, a GPU | one token in a file |
+| where it runs | your card | theirs |
+| the sequence | never leaves the box | goes over the wire |
+| needs network | no — the offline image works | yes |
+| engines | RFdiffusion and ESM3 | ESM3 only |
+| stage two | ProteinMPNN + ESMFold | not available |
+| what limits it | the 60-minute job wall | the account's rate limit |
+
+The last two rows are the real cost. `forge` is one model, so it designs a
+backbone and cannot run the sequence-and-fold stage that puts an independent
+number on it — ESM3 returns its own `ptm` and `plddt`, which is the model's
+confidence in its own answer rather than a second model's opinion of it, and the
+agent is told to say so when it reports them. A job for the wrong engine or the
+wrong stage is refused by name before any approval is asked for, rather than
+quietly run as something else.
+
+### Five kinds of job, asked for separately
 
 A backbone is not a protein. RFdiffusion returns a fold with every residue set
 to glycine, because nothing has chosen the amino acids yet — so it is a picture
 of a binder, not one. Turning it into a design anybody could make needs two more
-steps, and the app runs them as a second job:
+steps, and the app runs them as a second job. Two more kinds ask questions of
+what came back, and a fifth puts parts together that were made separately:
 
 | stage | model | produces | cost |
 | --- | --- | --- | --- |
-| `kind: binder` | RFdiffusion | a backbone against the picked residues | minutes |
-| `kind: fold` | ProteinMPNN, then ESMFold | a sequence for that backbone, and a prediction of what it folds into | seconds, then ~a minute per sequence |
+| `kind: binder` | one of the five engines | a backbone against the picked residues | minutes |
+| `kind: fold` | ProteinMPNN or LigandMPNN, then Boltz-1 or ESMFold | a sequence for that backbone, and a prediction of what it folds into | seconds, then ~a minute per sequence |
+| `kind: placer` | PLACER | an ensemble of the side chains, or of a ligand's pose, at one site | a second or two per model |
+| `kind: predict` | Boltz-1 | the structure of a complex from its sequences, with a confidence for every interface | a minute or two |
+| `kind: dock` | RPXDock | proteins that exist, placed into an architecture, scored by the interface | under a minute, no GPU |
 
 They are separate jobs because the first is worth looking at before paying for
 the second, and because the answer the second gives is the one that matters:
@@ -374,9 +583,19 @@ the second, and because the answer the second gives is the one that matters:
   fragments returns six chains. What separates binder from target is the
   B-factor marker the model writes — 1 for the motif it was given, 0 for
   everything it built — never the chain count.
-- **ESMFold** then folds that sequence knowing nothing about the backbone — no
+- **LigandMPNN** is the same step for a backbone built around something that is
+  not protein: a ligand, an ion, DNA. It chooses against those atoms, so the
+  residues that touch them are chosen for what is there. `auto` uses it where the
+  structure holds one and the machine has it; one measured case, haemoglobin's
+  alpha chain with its haems in view, recovered 61% of the native sequence
+  against 53% blind to them ([docs/ligandmpnn.md](docs/ligandmpnn.md)).
+- **A predictor** then folds that sequence knowing nothing about the backbone — no
   alignment step, which is not a shortcut but the only honest option, since a
-  protein that has never existed has no homologues to align to.
+  protein that has never existed has no homologues to align to. `check with` picks
+  it: **ESMFold** folds one chain, **Boltz-1** folds every designed chain together,
+  and left alone it is Boltz-1 where the machine has it. `against the target`
+  predicts the design with what it was designed for. The two models' numbers are
+  not comparable, and `source` in the metrics says which ran.
 - The prediction is superposed back onto the backbone it came from. **How far it
   lands is the measurement.** Under 2 Å, with a confidence above 80, is the
   usual bar for a design worth making. Well above that means the backbone was a
@@ -387,9 +606,127 @@ the picked residues, what loads into the scene is the predicted protein on the
 user's own site. `Sequences` and `FASTA` give the designs themselves.
 
 The halves fail independently on purpose. Sequence design needs a few megabytes
-and seconds; folding wants a real GPU and about 8.5 GB of weights. A worker with
+and seconds; folding wants a real GPU and 8.5 GB of weights for ESMFold or 3.9 GB
+for Boltz-1. A worker with
 only the first still returns sequences, threaded onto the backbone, and says why
 they were not folded.
+
+### Stage three: is the site a site?
+
+A fold check says the sequence returns to the backbone it was designed for. It
+says nothing about the **side chains**, and nothing at all about a ligand — so a
+designed pocket could pass stage two with no number on it whatsoever. "The fold
+check passed" means the chain is a protein. It does not mean the hole in the
+middle of it holds anything.
+
+[PLACER](https://github.com/baker-laboratory/PLACER) answers that. It is a graph
+neural network over *atoms* — the nodes are atoms, not residues — from the Baker
+lab, and it rebuilds the side chains and any ligand in a small neighbourhood of
+a structure. It is stochastic, so the answer is an ensemble rather than a
+structure, and **the spread of that ensemble is the measurement**: a designed
+pocket whose rotamers come back fifty different ways is not a pocket.
+
+Two protocols, in the `Score a site` section of the Design tab:
+
+- **side chains at a site** — name a residue (`A-149`, or click one and press
+  *from selection*) and the side chains around it are rebuilt, fifty times over.
+  Needs no ligand, so it works on anything that has a sequence.
+- **a ligand's pose** — name a ligand *already in the structure* and its pose is
+  re-predicted with everything else held where it is. Says whether the pose is
+  determined by the pocket or merely drawn in it.
+
+The number to read is `prmsd`, the model's own predicted deviation in ångströms.
+Upstream's guidance, which the panel, the API and the agent all quote from one
+place: under 2.0 is trustworthy, up to 4.0 is acceptable when `plddt` and
+`plddt_pde` are above 0.8, and above that the model is saying it does not know.
+Each returned model carries the per-atom prmsd in its B-factor column, so
+colouring by B-factor shows which atoms the ensemble disagreed about.
+
+Three things make this stage unlike the others:
+
+- **Its weights are in its repository.** 61 MB, BSD-3-Clause — a licence whose
+  notice says in so many words that it covers the weights as well as the code.
+  So there is nothing to publish to S3, nothing in the weights manifest, and
+  `models_for` returns an empty list for a placer job. The checkout is the
+  deployment.
+- **It runs without a GPU.** A model is one to three seconds on a card, about a
+  minute on eight CPU cores, and on Apple silicon PLACER picks `mps` itself.
+  That makes it the only real model here a laptop can run, which is why there is
+  a local `placer` runner that involves no GPU box at all — see
+  [docs/placer.md](docs/placer.md).
+- **It takes no contig, no hotspots and no length.** The input is a structure
+  and a place in it, so it can be pointed at anything on screen rather than only
+  at something this app designed.
+
+Two things it will not do, both refused by name rather than guessed at:
+
+- **It cannot dock a molecule that is not already in the coordinates.** There is
+  no SMILES input and no way to hand it a separate ligand file to place. For a
+  pocket with nothing in it yet, score the side chains, or ask Boltz-1 to predict
+  the pair.
+- **It will not run on a bare backbone.** That is all glycine; PLACER predicts
+  side chains; the number would be confident and about nothing. The refusal says
+  so and names stage two as the way past it. This is the same rule the rest of
+  the app applies to placeholder input — a real model run over a meaningless
+  input produces a result nobody can tell apart from a real one.
+
+#### Stage three inside stage two
+
+A score in its own job is a second row somebody has to join back up by name,
+and joining them by hand is where a good site gets attributed to the wrong
+design. So the score can run *inside* the sequence job instead: tick **score
+the site of each design** in `Sequence and fold`, or pass `score_site` to
+`fold_design`, and every design comes back with `site_prmsd` beside its own
+`rmsd_to_backbone` and `plddt`. One job, one queue slot, one approval, and the
+two numbers that judge a pocket on the same row.
+
+The site is not asked for twice. With nothing picked it is **the hotspots the
+design was aimed at** — that is where the pocket is, and nothing else in the
+job knows it; with a residue or a ligand picked in `Score a site` it is that.
+The resolved site goes into the spec, so what will be scored is in the job
+record before the GPU starts, and the panel and the agent both say it back.
+
+Three details worth knowing:
+
+- **The design is scored with its target put back.** Stage two returns the
+  binder alone, because the target lives in the job's input rather than in the
+  design. A site at an interface scored without the other half of it would be a
+  number about a different structure, so the two are reassembled first.
+- **The sample count is per design**, so the work is the product of the two.
+  It defaults to 20 rather than 50 — comparing eight designs needs each asked
+  the same question the same number of times, not each asked precisely — and
+  the hosted API divides its own total by the design count, so asking for more
+  designs buys each of them fewer models instead of multiplying the bill.
+- **PLACER's numbers are prefixed `site_`.** Both stages report a `plddt` and
+  they are not the same quantity; one row carrying both under one name is the
+  sort of thing that is never noticed and never right.
+
+A score that fails is recorded on the design (`site_error`) rather than failing
+the job: the sequences cost GPU minutes and are worth having either way. A job
+where *nothing* could be scored says so in its own stage line, because "8
+sequences" on a job that was asked for site numbers reads as a job that worked.
+
+On the hosted machine PLACER has failed once, for three missing libraries. That is
+fixed and waits on an image build; it runs on a Mac.
+[docs/placer.md](docs/placer.md) has the account.
+
+### Does it go together?
+
+`Predict a complex` in the Design tab, the `predict` row under a finished job, or
+`predict_structure` from the agent. Boltz-1 takes sequences (the structure on
+screen, chains you type, or both) and returns a structure with an ipTM for every
+pair of chains. Each result carries one sentence saying what decided it:
+
+1. **The target first.** If the target did not come back within 4 Å of itself the
+   answer is *no evidence either way*, usually because a natural protein was
+   predicted with no alignment. Nothing about the interface counts.
+2. **Then ipTM.** 0.8 and over is a confident interface, under 0.6 probably not
+   one, and between them is evidence of neither.
+3. **Then where it landed**, as `pose_rmsd` from where it was designed to be.
+
+None of it is an affinity. No alignments are fetched; a designed protein needs
+none, and an `a3m` file can be given for a natural one.
+[docs/boltz.md](docs/boltz.md) has the rest.
 
 ### What actually generates the structure
 
@@ -455,8 +792,8 @@ expire.
 
 There the GPU goes further than stopped: it **does not exist**. A launch
 template rather than an instance, weights in S3 rather than on a disk, and a
-machine that terminates itself after fifteen idle minutes — about a dollar a
-month when nobody is designing, against seventeen for a stopped one. Since a
+machine that terminates itself after fifteen idle minutes — a few dollars a
+month when nobody is designing, against seventeen and up for a stopped one. Since a
 start is then a real wait, it is a thing the user drives and watches: a Start
 button, a Download button per model with the megabytes counting up, and a Run
 button that stays greyed out until everything a protocol needs is there.
@@ -464,6 +801,11 @@ button that stays greyed out until everything a protocol needs is there.
 The viewer is the same folder either way: with no `config.json` it calls
 relative URLs and expects its own Python server, which is what makes a laptop,
 a Colab session and a website the same deployment.
+
+Three more appear when what they need is there: `forge` (ESM3 over its makers'
+API, with a token), `rfd3` (RFdiffusion3 on a Mac) and `placer` (site scoring on
+this machine). `cloud` is the hosted deployment's GPU, borrowed by a local copy
+that has signed in to it.
 
 RFdiffusion is the right fit for "build onto this patch" — binder design takes
 hotspot residues and a contig with a length range, which is precisely what the
@@ -473,13 +815,10 @@ panel produces. Two things to hold onto:
   matters, Chroma's shape conditioner takes a point cloud, and the volume
   already exports one (`spec.volume.points`); that would be a second generator
   in the worker rather than a change here.
-- **The folding check is a monomer prediction, not a complex one.** It answers
-  "does this sequence fold to the shape that was drawn", which is the standard
-  self-consistency filter and the one that kills most bad designs. It does not
-  produce an interface pAE, which is what best predicts whether a binder works
-  in a tube. That wants AF2 with an initial guess over the complex;
-  `--folder` in the worker is where a second predictor slots in, and nothing
-  above it changes.
+- **The folding check is about the fold.** It answers "does this sequence fold to
+  the shape that was drawn", which is the standard self-consistency filter and the
+  one that kills most bad designs. Whether it binds is a separate question with a
+  separate job, `predict`, which reports ipTM and interface PAE from Boltz-1.
 
 ### Adding a model
 
@@ -559,8 +898,10 @@ files on a CDN can read a map with nothing behind it.
 ## Energy landscapes
 
 The Motion tab computes two different landscapes, and the difference between
-them is the coordinate rather than the energy function. Pick one at the top of
-the panel.
+them is the coordinate rather than the energy function. A third entry, **Two
+states**, is a slider between two structures rather than a landscape; see
+[Dragging between two states](#dragging-between-two-states). Pick one at the top
+of the panel.
 
 | | coordinate | needs | what it answers |
 |---|---|---|---|
@@ -779,6 +1120,47 @@ theorem as a result:
   period for the question to have an answer — the three main plus nine lesser
   minima reported for the C3-C3 system is what that looks like.
 
+### The curve differentiated: torque, step, work, travel
+
+A landscape is a potential, and a potential's derivatives are the mechanics. So
+alongside the descriptors the panel now reports:
+
+| | |
+| --- | --- |
+| **torque** | minus the steepest slope, and the angle it is at. What pushes the rotor back towards a well |
+| **step** | degrees from one deep well to the next, and how many a turn. For a stepper this is the step size |
+| **work / step** | what it costs to leave a deep well. Whatever drives the mechanism has to deliver at least this much, every step |
+| **stiffness** | curvature at the bottom of a well: the torsional spring constant |
+| **axial force, travel, axial stiffness** | the same three **along** the axis rather than about it, shown when the scan was given a rise range. This is the piston coordinate, and the vocabulary a linear joint is specified in |
+
+None of it is a new measurement — it is arithmetic on a scan that already ran.
+The point is that it is the vocabulary the design brief was written in. "Deep
+wells 45° apart, 0.68 to climb out of, three times stiffer than the shallow
+ones" is a judgement about a mechanism; a list of minima is a list of minima.
+
+Two honesties are carried in the output rather than left to the reader. **The
+unit is the scorer's.** With the geometric backend it is arbitrary, so ratios
+within one design are real and the absolute numbers are not — and the `physical`
+block, which converts to pN nm and pN at 1 kcal/mol = 6.9477 pN nm, stays empty
+unless the scan actually produced kcal/mol. The only thing standing between the
+curve and a real torque is the scorer's unit, which is a reason to install
+PyRosetta rather than a reason to multiply by something. And **these are
+rigid-body derivatives**: nothing repacks as the part turns, so every stiffness
+and every barrier is an upper bound.
+
+A travel of zero is reported as "under one Å step, which is as fine as this scan
+can say" rather than as zero, and a travel that runs to the end of the heights
+scanned is reported as a lower bound with the advice to widen the range. A scan
+still missing angles is refused outright — a central difference across a gap is
+a smaller number in the same field.
+
+The arithmetic exists in both languages like the rest of the landscape, and
+`tools/fixtures/landscape-d8c4.json` now carries the mechanics as well as the
+descriptors so neither side can drift. Both suites also check it against closed
+forms: the peak torque of a sampled cosine against the analytic central
+difference, the well stiffness against its second difference, and the axial
+force and stiffness against a parabola, whose central differences are exact.
+
 ### What does the scoring, and where
 
 `geometric` ships enabled and needs nothing installed. It measures buried
@@ -879,6 +1261,299 @@ rotor is free to turn at any height or only at one, which for a ring on an axle
 is the difference between a bearing and a latch. It runs in the browser like the
 rest of the geometric scan.
 
+## Where it bends
+
+Both landscapes above hold something rigid. The rotational one turns two rigid
+parts against each other; the unfolding one takes a chain apart without moving
+what stays folded. Neither can answer *does this bend where I need it to* —
+which, for anything built to move, is the question the design is about.
+
+`web/src/core/modes.js` answers it with an anisotropic network model (Atilgan
+*et al.*, 2001): one node per residue at its Cα, a Hookean spring of equal
+stiffness between every pair within 15 Å, and nothing else. No side chains, no
+solvent, no torsions. Its one virtue is that it is the cheapest model that is
+**directional** — it says which way a thing bends, not merely how much — and the
+lowest few of its modes are the large collective motions proteins actually make.
+A 76-residue protein takes 50 ms; a 480-residue rotor takes 130.
+
+**Where it hinges.** Read `collectivity` first: near 1 is a whole-domain motion,
+near 0 is one loop or a terminus flapping, which is not a mechanism however soft
+it is. For a collective mode, `hinges` are the residues that stay still while
+their neighbours move — the pivot — and `moves_most` and `per_chain` say which
+parts swing. That is where a joint goes.
+
+**Whether a joint is a joint.** The elastic energy of *any* displacement field
+is ½uᵀHu — one pass over the springs, exact, no eigenproblem. So name the chains
+that are supposed to move and it costs a rigid slide along the axis against a
+rigid turn about it. The ratio is the reading: well under 1 is prismatic (a
+piston), well over 1 is revolute (a bearing), and near 1 is neither — a loose
+contact rather than one degree of freedom, which is the overclaim worth
+catching.
+
+Three things make it tractable on something rotor-sized. The Hessian is never
+built — 6,000 nodes would be 2.6 GB of doubles, and every algorithm here needs
+only its product with a vector. The six rigid-body motions are projected out
+analytically at every product rather than computed and discarded, because a
+Krylov method asked for the smallest eigenvalues of a matrix with a null space
+spends its whole budget resolving the zeros. And the smallest eigenvalues of H
+are the largest of σI − H, which is the end Lanczos converges from; σ comes from
+a Gershgorin bound tightened by a power-iteration estimate, never above the
+guaranteed one.
+
+What comes back is a Krylov approximation and says so: every mode carries the
+residual ‖Aq − θq‖, which bounds its relative error, and `converged` is false
+when that is worse than a tenth of a per cent. An unconverged mode is noise and
+is labelled rather than rounded.
+
+It is checked rather than trusted. `tools/check.mjs` builds the Hessian column
+by column out of the same product the solver uses, diagonalises it densely with
+the Jacobi routine the landscape already had, and asserts the Lanczos result is
+the lowest six eigenvalues of it — to a relative error of 1e-12. It asserts the
+six rigid motions cost nothing, which is what catches a sign error in the
+product. And it asserts ubiquitin's softest mode is its C-terminal tail, which
+is the known answer and what catches everything else.
+
+Two refusals are the interesting part. A residue with no neighbour inside the
+cutoff is a free particle and adds three more zero modes; a network in two
+pieces that do not touch adds six. Either way those spurious modes are the
+*smallest* eigenvalues — exactly what a search for the softest motions returns —
+so a ring whose subunits are too far apart would report a wonderfully soft
+lowest mode, that being the two halves of it falling off each other. Both are
+refused, with the pieces named, because by the time it is an eigenvalue it looks
+like a result.
+
+There is no Python mirror and no need for one: the server-side agent reaches it
+through node, the same way it reaches the crop and the contig builder. The Motion
+tab does not draw it yet — it is reachable through the agent (`normal_modes`) and
+through `web/src/core/modes.js` directly.
+
+## Two binders, one site
+
+A LOCKR-style switch is a rigid helical core with a weakly bound *latch* helix
+caged against it, and a short *key* peptide that binds the same groove slightly
+harder and throws the latch off. It is the most accessible mini-machine to
+design — all-helical, one chain of 100–130 residues plus a peptide, no symmetry
+to get right and nothing to thread — and until recently proteinCAD could not be
+asked a single question about one.
+
+The reason is small and total: **the latch is a stretch of the same chain as the
+core**. Every interface and motion tool here keyed on chain ids, so "how does the
+latch pack against the core" was not awkward to express, it was inexpressible.
+`measure_interface`, `normal_modes` and `site_competition` now take a selection
+on either side — `chain A and resi 100-130` — which is how a latch, a core or a
+key gets named.
+
+Two things fell out of allowing it. Two sides cut out of one chain are joined by
+a **peptide bond**, and 1.3 Å of backbone would otherwise be the tightest contact
+a latch appears to make with its core; residues within `skip_adjacent` of the cut
+are excluded and the number excluded is reported. And `contacting_residues` used
+to be keyed by chain name, which read nicely for two chains and silently lost
+half the answer when both sides came out of one — the two keys collided and the
+second overwrote the first. It is keyed `between` and `and` now.
+
+`normal_modes` gained the motion a latch actually has. `slide` and `turn` are
+measured about an axis, and a stretch of one chain has no symmetry to measure
+one from; **`open`** translates a part straight away from whatever is not
+moving, along the line between the two centroids, and needs no axis at all.
+
+### What `site_competition` settles, and what it refuses to
+
+| | |
+| --- | --- |
+| **Decisive** | `groove_overlap` — how much of the core surface the latch sits on the key also touches. If the key binds a different face there is no competition, and **no amount of affinity tuning will make it switch**. That is knowable before anything is expressed |
+| **Suggestive** | which of the two makes more contacts. Buried contact tracks affinity across similar interfaces and does not decide it, so it is reported as a direction and never as an ordering |
+| **Not computed** | the ΔΔG the design turns on |
+
+The last row is the honest one and the reply carries it in `not_computed` every
+time. There is no energy function in this build unless PyRosetta is installed
+locally. And even with one the comparison is **not ΔΔG against ΔΔG**: the latch
+is tethered to the core by a loop and the key is free in solution, so the latch
+competes at a high effective concentration the key has to beat on top of any
+affinity difference. That term is a property of the linker, it is not in the
+coordinates, and a tool that quietly compared two interface energies would be
+wrong in the direction that flatters the design.
+
+One practical note that is not a caveat but a setting: run it on bare backbones
+with `cutoff: 8`. Two helices pack with their axes about 10 Å apart, so with no
+side chains on them the closest Cα pair is 5–6 Å and the default 4.5 finds
+nothing whatsoever.
+
+The sequence half of a switch was already here: `fold_design` with several
+states ties position *i* of each to position *i* of the others, so one sequence
+is designed against the closed and open states at once. A sequence designed
+against the closed state alone is optimal there and arbitrary in the other,
+which is the quiet way a mechanism stops being a mechanism.
+
+## Dragging between two states
+
+The rotational landscape already made one kind of motion visible: the plot
+cursor and the assembly are the same control, so dragging through a well turns
+the rotor on screen. That works because a rotor is whole chains moving rigidly,
+and the viewer can do it with scene-graph transforms.
+
+A latch opening is not that. It is a change *within* a chain, so there is
+nothing rigid to transform — which is why the Motion tab now has a third
+landscape, **Two states**. Load the closed state and the open one, name the part
+that should hold still, press *Pair them*, and the slider drags one into the
+other in the viewport.
+
+Three things it does before drawing anything, and the first two are the ones
+that decide whether the picture means anything.
+
+**It pairs them**, residue by residue and atom by atom, by chain and number. The
+failure here is quiet: two states numbered differently pair almost nothing and
+report a tiny motion, which reads as *it barely moves* rather than as *these
+were never compared*. So the unpaired count is shown, and more than a quarter
+unpaired says so in red.
+
+**It superposes them** on the part you named. Without that, the two states'
+rigid-body offset is counted as motion — and since a designed open state comes
+back in the model's own frame, that offset is normally much larger than the
+conformational change it is hiding. The readout shows the rmsd over the held
+part, so you can see whether it really did hold: near zero means the two states
+share it, and a large number means everything else is measured against a frame
+that does not fit.
+
+**It admits what the in-between frames are.** A straight-line Cartesian
+interpolation is not a physical path: atoms that swing around each other are
+taken through the chord rather than the arc, and the bonds between them
+compress on the way. Every morph does this and most say nothing about it. This
+one measures it — consecutive Cα atoms sit 3.8 Å apart in any real protein, so
+**path strain** is how far the worst pair departs from that at the midpoint. On
+a 90° hinge it is about 1 Å. The two ends are real structures; everything
+between them is a cartoon of the difference, and that number says how much of
+one.
+
+A pair that is consecutive in numbering but nowhere near each other in space is
+not a bond, and is excluded rather than reported as strain in every frame — a
+model assembled out of pieces would otherwise look permanently distorted.
+
+Dragging is non-destructive. The coordinates as loaded are snapshotted once and
+every frame is computed from that snapshot rather than from the last one, so
+fifty drag events do not accumulate into fifty applications of the same
+interpolation; *Reset*, or switching to another landscape, puts the structure
+back.
+
+The agent gets the same comparison as numbers, since it cannot see a picture:
+`compare_states` reports which residues moved, how far, how much of the molecule
+stayed under an angstrom, and whether the part held still actually did. It also
+says whether the moving part changed shape at all or was only carried, which is
+how a second state that somebody made by typing a rotation gives itself away.
+
+Two backbones are geometry. Whether a *sequence* switches is `switch_evidence`:
+given predictions of the designed sequence under each condition, it scores the
+**worse** of the two states, checks that each condition lands nearer its own, and
+asks for a decoy to beat. Without one it says the design has not been screened.
+
+## The design agent
+
+Prompt it, and it does the clicking: research a target, crop it, build a job,
+run it, fold-check what came back, scan the landscape, and hand you a PDB file.
+
+There is one agent and two places it runs. **On the website** it runs in the page:
+choose OpenAI or Claude under **Provider** in the Agent tab, paste that
+provider's key, and talk to it there or to Bob. **On your own machine** it runs in the server, carries on with the tab shut,
+can use PyRosetta, and is switched off until it is given a key.
+**[docs/ai-agent.md](docs/ai-agent.md) is the thing to follow** — a six-step
+checklist to switch it on, what to try first, what each message means when
+something is wrong, and what is deliberately not there. In short:
+
+```sh
+mkdir -p ~/.proteincad
+printf %s "sk-…" > ~/.proteincad/openai-key      # the account needs credit on it
+chmod 600 ~/.proteincad/openai-key
+PROTEINCAD_OPENAI_KEY_FILE=~/.proteincad/openai-key python3 -m proteincad
+```
+
+For Claude, put the key in `~/.proteincad/anthropic-key` and set
+`PROTEINCAD_ANTHROPIC_KEY_FILE` instead, or set both.
+
+then open `http://127.0.0.1:8080/?local=1` — `?local=1` because a checkout that
+has been deployed has a `web/config.json` in it, and that file points the viewer
+at the deployed API, so the browser's agent would drive instead — and press **Test the
+connection** in the Agent tab. That asks the provider what this key can actually
+use, which is worth knowing before a campaign rather than three tool calls into
+one.
+
+The first campaign can cost nothing: ask it to `build_spec`, which runs the real
+validator and queues no job. It will not use the `mock` runner to make a protein
+unless you ask for a dry run in those words, because a mock backbone is not one.
+`python3 tools/check_agent.py` exercises the entire loop with no key
+and no network at all.
+
+**For a real GPU, it borrows the deployed one.** Signing in makes a local copy
+one of the hosted deployment's users — same queue, same quotas, same on-demand
+instance, nothing extra started or billed — and it appears here as a `cloud`
+runner. On the website: Agent tab, *Copy token for the local agent*. On your
+machine: Agent tab, GPU box, paste, *Use the hosted GPU*. The address and user
+pool come from `web/config.json`, so nothing is retyped; the token is checked
+before it is kept, written owner-only to `<data>/cloud-token`, never returned to
+the browser, and good for about a month.
+
+The parts worth knowing before you start:
+
+**The key stays with you.** Locally the loop runs on the server and reads the key
+from a file. On the website it runs in the page and the key is used only to call
+the model's provider, so no proteinCAD server sits between the page and the model.
+If you ask, a signed-in account can keep the key on the server too — sealed with KMS,
+readable only by that account — so it follows you to another laptop; otherwise it stays
+in your browser.
+
+**Your work follows you.** A campaign is worked on in the browser, and while you are
+signed in it is also saved to your account: its transcript, notes, files, results and
+the conversation, in the site's S3 bucket under your account's own prefix, with an index
+row in DynamoDB. That is what lets another laptop carry on from where this one stopped,
+and it means what you asked and what the agent answered is stored in your proteinCAD
+account (never your API key; that is a separate sealed record). Signed out, nothing is
+sent anywhere. Settings (theme, last model) travel the same way. The limit is 5 GB per
+signed-in owner and 250 MB per guest, and a single file over 25 MB stays on the laptop
+that made it. Deleting a campaign removes both copies, the account's first.
+
+**It has no privileged path.** Every tool wraps a door that already existed:
+a design goes through `validate_spec`, the same function the Design panel's
+POST goes through, and a scan goes through `ScanStore.submit`. It cannot express
+a job you could not express by clicking, and a rule added to the validator binds
+it without a line of agent code changing.
+
+**It builds specs with the browser's own code.** The crop, the contig and the
+selection language are a thousand lines of geometry in `web/src/`, and a Python
+copy would be a second set of answers to "which residues are near this site".
+So `tools/agent_core.mjs` runs those modules in node — they never import three.js
+and never import `api.js`, which is the same property `node tools/check.mjs`
+relies on — and `build_spec` returns byte-for-byte what a person pressing Run
+would have sent. This is the one thing the agent needs that the rest of the
+server does not: no node, no structural tools, and the panel says so.
+
+**Money stops and waits.** Anything that spends GPU time is gated on a human
+pressing Approve, keyed on the arguments rather than the tool, so a yes to four
+designs is not a yes to forty. What costs nothing is not gated: `build_spec`, and
+RFdiffusion3 on this machine's own `rfd3` runner. The budget
+(turns, tool calls, GPU jobs) is a hard stop and counts attempts, failures
+included.
+
+**The campaign is the memory, not the conversation.**
+
+```
+data/agents/<id>/
+    campaign.json    goal, budget, spend, where the provider's thread got to
+    events.ndjson    append-only; the browser polls it by sequence number
+    notes.md         what it concluded, in its own words
+    files/           its workspace
+    artifacts/       what you download
+```
+
+A campaign outlives the tab, the context window and this process. If the
+provider's stored thread expires the log is replayed and it carries on; if
+proteinCAD restarts mid-turn the campaign reopens blocked with a note saying so,
+rather than looking like it is still running.
+
+That is the local one. **The hosted agent** has the same prompt, the same 45 tools
+and the same geometry code, and differs in where things live: campaigns are in the
+browser's IndexedDB, keyed by account; the GPU is the hosted one, under your
+quota; landscapes are scored geometrically only; and closing the tab stops it
+between steps, to be resumed later. The table is in
+[docs/ai-agent.md](docs/ai-agent.md#two-agents-one-design).
+
 ## The Python side
 
 The server is standard library only and is meant to be built on:
@@ -895,8 +1570,24 @@ The server is standard library only and is meant to be built on:
 | `GET /api/jobs/{id}/designs/{n}` | one result, as a PDB |
 | `POST /api/jobs/{id}/cancel` | stop one |
 | `GET /api/design/options` | every protocol and setting this build offers |
+| `POST /api/design/validate` | check a spec and queue nothing |
+| `POST /api/fold`, `/api/jobs/{id}/designs/{n}/fold` | stage two, over a file or a design |
+| `POST /api/placer`, `/api/jobs/{id}/designs/{n}/placer` | score a site |
+| `POST /api/predict`, `/api/jobs/{id}/designs/{n}/predict` | predict a complex |
+| `GET /api/jobs/{id}/designs/{n}/complex` | a design with its target, in one frame |
+| `GET /api/map/{id}`, `/meta` | an EMDB map, and its metadata |
 | `GET /api/gpu` | the on-demand instance: state, endpoint, when it stops |
 | `POST /api/gpu/start`, `/stop` | warm it up, or stop paying for it now |
+| `POST /api/landscape`, `GET /api/landscape/{id}` | scan a rotation; read the curve |
+| `GET /api/agent` | is the agent configured, what can it do, which campaigns |
+| `POST /api/agent` | start one |
+| `GET /api/agent/{id}?since=n` | the campaign, and everything new since `n` |
+| `POST /api/agent/{id}/message` | say something to it |
+| `POST /api/agent/{id}/decide` | approve, decline, or raise the budget |
+| `POST /api/agent/{id}/cancel` | the kill switch |
+| `POST /api/agent/check`, `/model`, `/effort` | test the key; choose a model, an effort |
+| `GET /api/cloud`, `POST /api/cloud/token` | borrow the hosted GPU |
+| `GET /api/agent/{id}/artifacts/{name}` | a design it saved, as a file |
 
 Adding an endpoint is one function:
 
@@ -973,27 +1664,68 @@ make it safe; use
 [`deploy/aws/SERVERLESS-DEPLOY.md`](deploy/aws/SERVERLESS-DEPLOY.md), which puts
 a real one in front.
 
+## Campaign memory
+
+What a fresh agent session should know, without reading a transcript. Each
+`campaigns/<id>/` holds `goal.yaml` and three layers:
+
+| file | what it is |
+|---|---|
+| `journal.jsonl` | append-only record of runs, verdicts, lessons, decisions (schema v1) |
+| `ledger.json` | derived from the journal, one row per attempt; queries re-derive it |
+| `brief.md` | rewritten, never appended; the one file read at session start |
+
+```sh
+./campaign new <name> --goal goal.yaml   # keys: goal, and optionally id, metric, better
+./campaign log -c <id> < records.json    # one object, an array, or JSON lines
+./campaign query --goal G [--tried | --failed | --best N]
+./campaign brief -c <id> [--write]       # --write reads stdin
+./campaign dedupe spec.json              # prior rows for this spec, else nothing
+```
+
+Two rules are enforced. A run or verdict with no code revision stays out of the
+ledger, and a brief over 2000 tokens is neither written nor printed. The token
+count is an estimate that leans high, not a tokenizer.
+
+A cloud run without `outputs.worker` is `unrecorded`. A local run is stamped
+with the checkout at the time it is logged. `rotary-motor` was seeded from 42
+October cloud jobs, none with a code revision, so its ledger is empty.
+The agent workflow is in [CLAUDE.md](CLAUDE.md).
+
 ## Tests
 
 ```
 python3 tools/preview_hosted.py # not a test: the hosted app on localhost, with
                                 #   stand-in AWS. Ctrl-C tidies up after itself
-node tools/check.mjs            # 242 checks: core model, parsers, selection,
-                                #   specs, CCP4 maps, EMDB ids, surface area,
+node tools/check.mjs            # core model, parsers, selection, specs,
+                                #   CCP4 maps, EMDB ids, surface area,
                                 #   the unfolding landscape against ubiquitin's
                                 #   known exchange pattern, and the in-browser
                                 #   rotational landscape against the same
                                 #   fixture curve the Python is held to
-python3 tools/check_server.py   # 566 checks: reader, analysis, API, design jobs,
+python3 tools/check_server.py   # reader, analysis, API, design jobs,
                                 #   the option catalogue, the EC2 lifecycle, the
                                 #   EMDB cache, and rotational landscapes against
                                 #   assemblies whose symmetry fixes the answer
                                 #   in advance
-python3 tools/check_cloud.py    # 317 checks: the Lambda API, quotas, ownership,
+node tools/check_agent.mjs      # the agent as it runs in the page
+node tools/check_bob.mjs        # Bob, against a stand-in DOM
+python3 tools/check_agent.py    # the agent loop against a scripted
+                                #   provider on loopback — the approval gate, the
+                                #   budget, replaying a campaign whose stored
+                                #   thread expired, the file boundary, and the
+                                #   node sidecar against real structures
+python3 tools/check_dock.py     # docking: finding a ring, the assembly that comes
+                                #   back, the install, both agents. --run docks for
+                                #   real where RPXDock is installed
+python3 tools/check_boltz.py    # Boltz-1: the spec, the files it reads and the
+                                # ways it fails, against a stand-in program
+python3 tools/check_cloud.py    # the Lambda API, quotas, ownership,
                                 #   the launch lock, zone fallback, on-demand
                                 #   weights and the queue worker — against
                                 #   stand-in AWS
-python3 tools/check_stack.py    # 138 checks: the rendered CloudFormation, once
+python3 tools/check_pins.py     # asks PyPI whether every pinned dependency exists
+python3 tools/check_stack.py    # the rendered CloudFormation, once
                                 #   `cdk synth` has made one. Skips if it has not
 
 node tools/calibrate_opening.mjs # not a test: fits the unfolding model's one
@@ -1049,8 +1781,9 @@ the site's layout silently, so the script refuses to transfer without them.
 Without the Python server, fetching by PDB id falls through to the RCSB
 directly and an EMDB id falls through to the EBI, so loading structures and
 maps, rendering, selection, measurement and export all work from a static host —
-and so does the Motion tab, because the geometric scan runs in the browser. Only
-the Design tab needs the server, and says so.
+and so does the Motion tab, because the geometric scan runs in the browser, and
+the agent's own tools. Only the Design tab, and the agent's GPU jobs, need an API
+behind them, and say so.
 
 ## Known limits
 
@@ -1078,24 +1811,71 @@ the Design tab needs the server, and says so.
   unit is large and the per-residue resolution is correspondingly coarse. Its
   global-unfolding reference also stops meaning much on a multi-domain chain,
   which does not unfold as one thing.
-- The folding check predicts the binder on its own and superposes it onto the
-  backbone. It reports self-consistency, not an interface score, so it tells you
-  whether the sequence folds — not whether it binds.
+- The folding check superposes a prediction onto the backbone. It reports
+  self-consistency, so it tells you whether the sequence folds — not whether it
+  binds. `predict` reports an interface confidence, which is closer, and is still
+  not an affinity.
+- A dock's score is RPXDock's and not an energy. It compares docks of the same parts
+  with the same table, and the tables that fit in an ordinary machine's memory see
+  helices only: a beta protein has nothing to score with.
+- Boltz-1 here fetches no alignments and takes no templates, so a natural protein
+  is predicted much worse than a designed one, and the published screen for a
+  two-state design (predict the sequence against each endpoint as a template)
+  cannot be run.
+- The sequence step sees a ligand only if it is LigandMPNN, which `auto` picks
+  where the machine has it. The one on the hosted GPU has not been run yet, and
+  ProteinMPNN, the fallback, cannot see one: for a design built around a ligand,
+  say which ran, and the residues that touch it are worth holding.
+- The mechanics read off a rotational landscape are only as physical as the
+  scorer under them. With the geometric backend they are in arbitrary units, so
+  ratios within one design mean something and the absolute numbers do not; the
+  `physical` conversion to pN nm and pN stays empty unless the scan was scored
+  in kcal/mol, which means PyRosetta, which means the local build. They are also
+  rigid-body derivatives — nothing repacks as the part turns — so every
+  stiffness and barrier is an upper bound.
+- The elastic-network modes are Cα-only with uniform springs, capped at 6,000
+  residues, and their eigenvalues are ratios rather than energies: there is no
+  spring constant fitted to anything, so a frequency from them compares with
+  other modes of the same structure and with nothing else. The lowest modes are
+  what the model is good for; the higher ones are increasingly an artefact of
+  the cutoff. They are not drawn in the Motion tab — the agent reaches them and
+  the panel does not.
+- `find_placement` searches three parameters in the cylindrical frame of a
+  measured axis, not six rigid-body degrees of freedom, and ranks by packing
+  rather than by an energy. For a part that belongs on an axis those three are
+  the arrangement; for anything else it is the wrong search. It is reachable
+  through the agent only.
+- The two-state morph is a straight-line interpolation between two structures,
+  not a pathway: the intermediate frames are a picture of the difference and
+  not conformations the protein passes through. `path strain` quantifies how
+  much of a cartoon they are. It also needs both states as real structures —
+  there is nothing here that predicts the open state from the closed one.
+- `site_competition` settles whether two binders target one site. It does not
+  settle which binds tighter: there is no energy function here without
+  PyRosetta, and the tethered-latch-against-free-key comparison needs an
+  effective-concentration term that is a property of the linker and is not in
+  the coordinates. It is reachable through the agent only.
 - ESM3-open has no target-conditioned binder protocol, because the open model is
   trained on single chains. It scaffolds a motif, folds, inverse folds and
   resamples; it does not design against a surface the way RFdiffusion's binder
   protocol does. A multi-chain prompt is reachable and is not a protocol.
+- Proteina-Complexa runs a single pass. The searches its paper measured —
+  best-of-n, beam search, FK steering, MCTS — are scored by an AlphaFold2
+  multimer reward, and no AF2 parameters are published here, so asking for one
+  is refused with that reason. The engine is installed with upstream's own
+  `--minimal`, which is their name for the same line.
 - An ESM3 design is placed in the scene by superposing the motif it was given
   back onto the copy you are looking at, so a protocol with no motif — de novo,
   or structure prediction from a typed sequence — comes back in the model's own
   frame. The design says which of the two happened, and reports how far the
   motif landed from where it was asked to be.
-- Only the open ESM3 weights run here. The larger models are served over
-  EvolutionaryScale's own API, which is an account and a per-token bill rather
-  than a GPU you already have, and nothing in this build calls out to one. The
-  `esm` package imports its API client regardless, which is why `httpx` is
-  installed beside it — the package does not declare it and cannot be imported
-  without it.
+- ESM3 runs either from the open weights on a GPU here or over
+  EvolutionaryScale's API with a token, and the second needs no GPU at all —
+  see *The same model, without the weights or the GPU* above. The API path can
+  also reach the larger models by name, which are a per-token bill rather than
+  a card you already have; `esm3-sm-open-v1` is the default because it is the
+  one that is free and the one whose weights also run locally. Over the API the
+  sequence leaves the machine, so the offline container keeps the local path.
 - Fold conditioning is offered in full but not made easy: it needs `_ss.pt` and
   `_adj.pt` scaffold files generated in advance on the GPU machine by
   RFdiffusion's own `helper_scripts/make_secstruc_adj.py`. The panel takes the
@@ -1103,10 +1883,11 @@ the Design tab needs the server, and says so.
 - A design from a protocol with no target comes back in the model's own frame
   rather than placed in the scene — there is nothing to place it against.
 - The first design of a session on EC2 waits a minute or two for the instance to
-  boot. Pressing **Start** in the GPU section while the design is still being
+  boot, and on the hosted deployment about three minutes for one to be created. Pressing **Start** in the GPU section while the design is still being
   set up hides that; nothing else can.
 - The EC2 worker is reached over plain HTTP with a bearer token, so its port
   must be restricted to the app's address in the security group. Put the app in
   the same VPC and use `PROTEINCAD_EC2_ADDRESS=private` if that matters.
-- One instance, one job at a time. The queue already serialises, and the worker
-  holds a GPU lock, but there is no pool and no second box.
+- One card, one job at a time. The queue already serialises, and the worker
+  holds a GPU lock. The hosted deployment can add a machine with no card for site
+  scoring, and nothing else.

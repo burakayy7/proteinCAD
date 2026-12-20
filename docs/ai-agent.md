@@ -15,6 +15,10 @@ is in [status.md](status.md).
 
 ## Start here: switching it on
 
+It runs on **OpenAI or Claude**, whichever you have credit for, and you can hold
+both keys and switch under **Provider** in the Agent tab. The six steps below are
+written for OpenAI; [for Claude](#using-claude) three things change.
+
 Six steps, about five minutes, and only the first one costs anything.
 
 **1. Put credit on the OpenAI account.** A key on an account with no credit is
@@ -63,6 +67,28 @@ because the alternative is finding out three tool calls into a campaign, where a
 wrong model name reads as the agent being broken.
 
 Then type a goal and press Start.
+
+### Using Claude
+
+- **Credit and key.** API usage is billed to an organization in the Claude
+  Console, separately from a claude.ai subscription. Max, Team and Ultra plans
+  include monthly API credits, claimed on claude.ai. Make a key at
+  [platform.claude.com/settings/keys](https://platform.claude.com/settings/keys)
+  in the organization that holds the credit.
+- **The file and the variable.**
+
+  ```sh
+  mkdir -p ~/.proteincad
+  printf %s "sk-ant-…" > ~/.proteincad/anthropic-key
+  chmod 600 ~/.proteincad/anthropic-key
+  PROTEINCAD_ANTHROPIC_KEY_FILE=~/.proteincad/anthropic-key python3 -m proteincad
+  ```
+
+- **The model.** With only an Anthropic key it is `claude-opus-5-5` without
+  being told. With both keys, press **Claude (Anthropic)** under Provider.
+
+On the website there are no files: press **Claude (Anthropic)**, then paste the
+key under **Your Anthropic API key**.
 
 ### Giving it a GPU
 
@@ -171,7 +197,9 @@ And the one this was built for:
 | "This server does not have the agent API" | the server was started from an older checkout. Stop it and run `python3 -m proteincad` again |
 | `insufficient_quota` | the OpenAI account has no credit. Step 1 |
 | "this key cannot use 'gpt-5.1'" | your account does not have that model. The message lists related ones it does have; pick another from the Model menu, or set `PROTEINCAD_AGENT_MODEL` |
-| a Claude model is greyed out in the menu | no Anthropic key. Set `PROTEINCAD_ANTHROPIC_KEY_FILE` (or `PROTEINCAD_ANTHROPIC_KEY`) and reload — both keys can be set at once |
+| "Anthropic says this account has no API credit left" | the key's organization has no API credit. Check Billing at platform.claude.com; a claude.ai subscription on its own does not count |
+| "Claude declined this request (… safety check)" | a safety classifier refused the turn and no fallback model took it. Protein work can trip the biology one. Reword, or pick another model under Provider |
+| "the model's thread could not be continued" | not an error. The turn was replayed from the campaign record, with older tool results in their short form |
 | "no API key is set" | step 3 or 4. The key is re-read when the page is reloaded, so you do not have to restart the server after adding one |
 | "that sign-in has expired or been revoked" | the hosted-GPU token is older than 30 days, or you signed out. Copy a fresh one from the website |
 | the agent only offers the `mock` runner, or every design comes back as poly-glycine | it has no real runner, so there is nothing else for a job to go to. Almost always an expired hosted-GPU sign-in: `design_catalogue` lists `real_runners`, and if that is empty, copy a fresh token from the website. See *Giving it a GPU* |
@@ -189,13 +217,13 @@ All optional; all configuration, never source.
 | `PROTEINCAD_OPENAI_KEY` | or the key itself | unset |
 | `PROTEINCAD_ANTHROPIC_KEY_FILE` | a file holding the Anthropic key | unset |
 | `PROTEINCAD_ANTHROPIC_KEY` | or the key itself | unset |
-| `PROTEINCAD_AGENT_MODEL` | model id; pins it, and the panel says so | `gpt-5.1` |
+| `PROTEINCAD_AGENT_MODEL` | model id; pins it, and the panel says so | `gpt-5.1`, or `claude-opus-5-5` with only an Anthropic key |
 | `PROTEINCAD_AGENT_BASE_URL` | API root | each provider's own |
-| `PROTEINCAD_AGENT_EFFORT` | reasoning effort: `none`…`high` | `medium` |
+| `PROTEINCAD_AGENT_EFFORT` | reasoning effort: OpenAI `none`…`high`, Claude `low`…`max` | `high` |
 | `PROTEINCAD_AGENT_WEB_SEARCH` | let it search the web | on |
-| `PROTEINCAD_AGENT_STORE` | use the provider's thread | on |
+| `PROTEINCAD_AGENT_STORE` | keep a thread between turns; off replays the campaign record each time | on |
 | `PROTEINCAD_AGENT_TIMEOUT` | seconds per request | 300 |
-| `PROTEINCAD_AGENT_MAX_TOKENS` | reply cap; Messages API only | 32000 |
+| `PROTEINCAD_AGENT_MAX_TOKENS` | reply cap; Claude only, and at least 64000 at `xhigh` or `max` | 32000 |
 | `PROTEINCAD_NODE` | which `node` to run the viewer core with | from `PATH` |
 | `PROTEINCAD_CLOUD_URL` | the hosted API to borrow a GPU from | from `web/config.json` |
 | `PROTEINCAD_CLOUD_TOKEN_FILE` | a file holding its refresh token | `<data>/cloud-token` |
@@ -288,8 +316,34 @@ server start — so it shows what the key actually has without anyone pressing a
 button. `llm.SUGGESTED` is only the fallback for before that answer arrives,
 and the live list replaces it entirely. There is a text box beside the menu
 for any id at all, because a model released this morning is usable this
-morning and should not have to wait for a list to be updated. A provider you
-have no key for is listed too, greyed, with the variable to set.
+morning and should not have to wait for a list to be updated. Which provider's
+models are listed is the choice of the two buttons above the menu, and a
+provider with no key can be chosen: that is how you get to its key box, or to
+the variable to set.
+
+### What differs on Claude
+
+**The conversation.** OpenAI keeps it; the Messages API keeps nothing, so
+proteinCAD does — the exact messages, appended to and never edited, in
+`thread.json` beside the campaign on a server and in IndexedDB in the browser.
+Tool results reach the model whole. (Before 16 December every Claude turn was
+rebuilt from the event log, where long strings read `<N characters>`.) When the
+thread is missing or refused, the turn is replayed from the log instead.
+
+**What it costs.** Instructions and tools are cached for an hour and the growing
+conversation for five minutes, so a turn mostly reads from the cache; the
+Campaign section shows the share. Effort is the dial that moves the bill, and
+`medium` is worth trying on routine work.
+
+**Fallbacks are on.** A turn a safety classifier declines is retried on another
+Claude model by the API itself (`fallbacks: "default"`), and the record says
+which one answered.
+
+**Progress notes.** What the model says between tool calls appears in the
+transcript as it works.
+
+Each of these is dropped and listed in the status line if a model or endpoint
+refuses it, so an older model still runs.
 
 Two things that list used to get wrong, and both made the panel look like
 proof the account had nothing good: it was cut to the first 60 ids and it was
@@ -332,8 +386,13 @@ resolution), plus the provider's hosted web search when it is available.
 
 **Structures** — `open_structure` (a PDB id, a file from this campaign or any
 earlier one, or a design a job produced), `list_library` (everything it can open
-by name), `inspect_site`, `measure_structure`, `crop_structure`,
-`make_backbone`.
+by name, results first, each with its author's note), `list_campaigns` (the
+earlier campaigns, and what each left), `inspect_site`, `measure_structure`, `crop_structure`,
+`strip_ligand` (a copy with named ligands removed and the polymer proved
+unchanged: the half of a holo/apo pair that `crop_structure` cannot make, because
+it drops alternate conformers), `sequence_identity` (matched-position identity
+between a design and its parent, by residue number, refusing rather than
+aligning), `make_backbone`.
 
 **Measuring one part** — `symmetry_axis`, `pore_profile`, `residue_geometry`,
 `measure_interface`. These exist because a ring with nothing threaded through
@@ -544,6 +603,35 @@ the floor it broke, and the hint depends on what `at` was read as, because
 "name the coordinating atoms instead" is only useful advice when they were not
 named already.
 
+A refusal of a typed `position` also says where the nearest room is: the nearest
+point to the one given that nothing is too close to, how far that is, and how many
+donor atoms are within 3 A of it. It is only for `position`. A centroid is what a
+selection averages to, not a point anybody chose, and moving it would hand back an
+ion that is not at the centroid of what was named under a name that says it is;
+the fix for a bad one is a better selection, which the hint says. The search goes
+outward in 0.05 A steps along 252 fixed directions, takes the first radius where
+any is clear, and among those the one with most room to its tightest floor. It does
+not look at donors. A search that picked the point with the most of them, scored
+afterwards by a bond-valence sum, would be a measurement that chose its own input.
+The donors are counted after and reported, and with none the message says an ion there would sit in empty
+space. The point is tested rounded to two decimals, because that is what comes
+back, and every suggestion made in measurement (235 of 235) was accepted when sent
+back.
+
+Measured on 1CLL with its calciums taken out, calcium put a fixed distance from each
+of the four real sites, 240 points a row: refused 0% at 0.25 A, 18% at 0.5 A, 52% at
+0.75 A, 73% at 1 A, 82% at 1.5 A, 89% at 2 A. So a coordinate typed to a decimal
+place, from anywhere less exact than a tool's own output, fails more often than it
+works, and the brief to the agent now says to use `at`. Of the refused points up to
+1 A from a site, the nearest clear point was within 1 A of the real site 18 times in
+19, after a median move of 0.2 A, since a site is a cavity and the nearest room to a
+point beside it is that cavity. Farther out that stops being true: of the 87
+refused points up to 3 A away, 18 came back within 1 A of the site while 63 had
+four or more donors, because calmodulin is acid all over. The donor count is a
+report and not a verdict, and a move over 1 A is flagged as a point probably not
+where it was meant. Calcium on a crystal only; no zinc site and no design has been
+measured, and nobody has measured whether this makes the agent fail less.
+
 The record goes in after the chosen chain's own atoms, never at the end of the
 file. The reader starts a new chain at every change of chain id in file order,
 so an ion appended at the end of a multi-chain file is a second chain — and
@@ -590,6 +678,135 @@ two states, whether each condition lands nearer its own state, and a margin over
 a decoy; without a decoy its verdict says the design has not been screened. Over
 5 Å is not evidence. That campaign's design, scored this way, reached its closed
 state at 0.96 Å and missed the open one by 7.48 Å.
+
+**Strain, clashes and buried unsats** — `stereochemistry`. The agent asked for
+this one by name: there was no MolProbity and no Phenix here, so a design could
+not be checked for the things a reviewer checks first — whether the backbone is
+strained, whether atoms sit on top of each other, whether a buried polar has
+anything to bond to. It could report a bond-valence sum and a two-state screen
+and nothing at all about stereochemistry.
+
+What it is not is the whole design. A clashscore is defined over explicit
+hydrogens that `reduce` adds and the radii that come with `probe`; a Ramachandran
+or rotamer outlier is defined against reference distributions built from
+thousands of deposited structures. None of that is in this build, so none of
+those numbers is computed and **none of those words is used**. What is computed
+is the geometry they are built on: φ, ψ, ω and χ1–χ4 as angles; non-bonded
+heavy-atom van der Waals overlaps as a count and a rate; and buried nitrogens
+and oxygens with no partner of the opposite kind nearby. Every threshold is a
+convention the reply echoes, and the flags are only the ones that need no
+reference data — a cis or twisted peptide bond, a positive φ at a non-glycine, a
+χ1 away from every staggered position.
+
+Three things fell out of building it that are worth recording, because each was
+a plausible-looking wrong number first.
+
+**An inverted dihedral looks like a dihedral.** The first version computed
+(n1 × b̂2)·n2 where the convention is (n1 × n2)·b̂2, which is its negative, so
+every angle came back mirrored: calmodulin's helices read φ +60, and 132 of its
+144 residues were flagged as strained at positive φ. Nothing about the output
+looked wrong. The check that catches it is on real data — a helical protein's φ
+are negative — and that is what `tools/check.mjs` asserts.
+
+**φ of +180 and −180 are one angle.** A planar extended backbone was flagged at
+every residue until a margin was added, which is now a stated threshold
+(`positive_phi_margin`, 30°): a residue measured at +175 is extended, not
+left-handed. A synthetic two-residue peptide found this; calmodulin could not,
+because nothing in it sits near the wrap.
+
+**A metal is not a clash, and a hydrogen bond is not either.** Calcium sits about
+2.4 Å from the oxygens that hold it, which is closer than any van der Waals sum,
+so the first run reported calmodulin's four calcium sites as the worst clashes in
+the structure. Ions are excluded now, and `metal_site` is what reads them. Two
+polar atoms at hydrogen-bonding distance overlap their spheres by construction —
+N and O sum to about 3.07 Å and a good hydrogen bond is 2.8 — so those pairs are
+listed beside the count rather than inside it.
+
+`interface: {between, and}` is the question a hinge poses rather than a chain:
+the buried polars split into the ones buried wherever they are and the ones
+buried *by the closure*, exposed when the other lobe is taken away. Those are the
+ones a closed state pays for. It is the same pair of selections
+`measure_interface` takes, and the two halves may not share a residue.
+
+`backends` is the canonical half, and it is honest about being empty.
+`proteincad/stereo.py` will ask `probe` or `phenix.molprobity` for a real
+clashscore and PyRosetta for interface dG, per-residue `fa_rep` and its own
+buried unsats — each reported absent with the one command that would get it, and
+**nothing substituted while it is absent**. Neither has ever run in this project:
+PyRosetta is the same install `scan_landscape`'s energy backend waits on, and no
+machine here has had `probe`. The availability test is `landscape.pyrosetta_ready`,
+lifted out of the landscape scorer so the two cannot disagree about whether
+PyRosetta is usable, and the backbone hydrogen bonds come from
+`backboneHydrogenBonds`, lifted out of the secondary-structure assignment for the
+same reason. Both extractions left their callers' output unchanged, which the
+suites assert.
+
+The trap it is built around, and the reason to read `side_chains` first: a
+backbone with no side chains cannot fail a side-chain test. Every engine here
+returns poly-glycine, so a design before `fold_design` has no χ angles, no
+side-chain polars and almost nothing to overlap — and a reply full of zeros reads
+as a pass. It says NOTHING TO CHECK instead, and the verdict leads with it.
+
+**Coupled, or two findings** — `coupling_plan`. Everything above is in silico,
+and the two gates an ion-gated hinge passes are independent of each other. A
+bond-valence sum says the shell is the shape zinc makes. `switch_evidence` says
+one sequence reaches both states. Put the two in a report and they read as a
+gated hinge; what they are is a protein that binds zinc and a protein that
+hinges, and nothing in this build measures that those are the same event. The
+agent asked for the experiment that would, which is where this came from: a
+distance readout comparing populations under each condition, a binding
+measurement that does not go through that readout, and the controls that tell a
+real coupling from six other things that produce the same signal.
+
+The reply is two kinds of thing and never lets them be read as one kind.
+Computed: which residue pairs across `across` would report the motion, measured
+in the predictions that already exist — per condition a range of C-beta distance
+over the samples and a range of transfer efficiency, 1/(1 + (r/r0)^6), widened by
+the dye's `reach` before anything is called separable, with the overlap reported
+when they touch. Also a control pair inside `hold_still` that must *not*
+separate, the donor-disrupting mutant's sequence, and the two predictions that
+mutant needs as `switch_evidence` decoys. Not computed: `controls`, seven bench
+measurements with every row marked `required_not_run`, and a `decision_rule`
+that says coupling may be claimed only when all of them hold together.
+
+Three things about its arguments are deliberate. `r0`, `reach` and
+`kd_tolerance_fold` are required with no default, because each moves every
+number that depends on it — and a dye pair named rather than measured is
+refused, since there is no dye table in this build and no paper has been read
+into it, which is the refusal `metal_site` makes for an ion whose bond-valence
+parameters it does not have. `across` and `hold_still` are required too: a pair
+that does not span the boundary is two residues on one lobe, and the control
+pair comes out of the rigid one. And separability is judged on efficiency rather
+than on distance, because the readout is efficiency: two distances 30 Å apart
+that both sit at twice r0 differ in the third decimal place of E, and a ranking
+on distance alone would put that pair first. A pair whose conditions both sit
+outside 0.1–0.9 is flagged — a band read off the shape of the curve, not out of
+a paper.
+
+What it refuses is the other half of what it does. An apo state with the ion
+still in the file, naming `strip_ligand`; a pair of states with no ion at all,
+naming `place_ion`; one condition, or three; two conditions that expect the same
+state; a prediction numbered differently from the reference, rather than
+measuring the right-looking distance between the wrong two residues; a label
+site that donates to the ion, that sits inside the shell clearance, that is
+buried, or that is on the same lobe as the other end — each with the reason and
+the number it failed against.
+
+Two things it will not say, in `not_computed` every time. There are no
+populations in it: the measurement it plans reports a distance distribution over
+many molecules, and what this has is a handful of predicted structures, so
+`separable` means those few widened ranges do not touch and nothing more. And it
+does not say the mutant loses the site — that is the pre-registered prediction of
+the experiment, which is the thing the bench measures.
+
+The donor search is `metal_site`'s own, lifted into a shared `donorShell` so
+that the two tools cannot come to different answers about who coordinates the
+ion. `metal_site`'s replies and refusals are byte-identical across that
+extraction, asserted in `tools/check.mjs` against a fixture generated from the
+code as it stood before it. The tool has never been run on a design: there is no
+zinc hinge design in this repository, the separable pair in the checks comes
+from a synthetic two-lobe hinge built inside them, and the real geometry it is
+read on — calmodulin, and the holo/apo pair `place_ion` writes — has one state.
 
 **Switching** — `site_competition`, plus selections everywhere a part used to
 have to be a chain. A LOCKR-style switch is a helical core with a latch helix
@@ -926,7 +1143,9 @@ clash count against everything that did not move.
 structure, and which residues are in its hydrophobic core, in the headgroup
 bands, and in water. See *A membrane* below.
 
-**The record** — `record_note`, `read_record`.
+**The record** — `record_note`, `read_record` (this campaign's, or with
+`campaign` an earlier one's: what it was asked, what it concluded, how it ended).
+Both are read-only on earlier campaigns; see *Building on earlier work* below.
 
 ---
 
@@ -991,6 +1210,88 @@ This is what makes "carry on from the ring you built last time" a sentence the
 agent can act on. It was added after a run where it could not: the model read
 the right name off the scene, `open_structure` said the file did not exist, and
 two turns in the campaign stopped and asked to be handed the file.
+
+### Building on earlier work
+
+A name is not much to build on. Checked against twelve real campaigns on disk
+(17 December), what the library offered was a file name and where it came from.
+What each campaign had written about it was on disk and not offered: a result
+published with the note *"diagnostic RFdiffusion C4 backbone only: no designed
+sequence, not a motor"*, the job that made it, and notes that recorded the dead
+end the next campaign then asked to be pointed at. Two campaigns also held
+different files called `c10_rotor_ring_tm_seq04.pdb`, one a published result
+noted as mock, and a request by name took whichever came first without saying
+there were two.
+
+So an earlier campaign can now be found, read and opened from, and the agent is
+told to do so whenever the goal builds on earlier work:
+
+| tool | what it does |
+| --- | --- |
+| `list_campaigns` | the earlier campaigns, newest first: goal, status, date, results, jobs, how many notes. `query` keeps those that mention every word |
+| `read_record` with `campaign` | one earlier campaign: its goal, **its own last words**, every note it wrote, its jobs, and each result with its note. An id, the start of one, or a few words of the title; words that fit several campaigns are refused with the candidates named |
+| `list_library` with `campaign` / `query` / `limit` | files of one campaign, or those whose name or note matches. Results come before working files, so one campaign's sixty scratch files cannot push another's only design off the list |
+| `open_structure` with `file` and `campaign` | that campaign's file, even when the workspace has one of the same name: it arrives under a different name rather than replacing it |
+
+A file taken from an earlier campaign comes back with `from`: the campaign, its
+kind (result or working file), the note its author left, the job and design that
+made it and what it was made from. If another campaign has a *different* file of
+the same name, `from.also_in` says so, and the one chosen is the published result
+over a working file, then the newest.
+
+Two rules that were wrong before and are not now. The workspace wins: a name with
+no extension (the viewer's own spelling) is matched against this campaign's files
+first, so what is on screen is never replaced by an earlier campaign's file of
+the same name. And the browser agent resolves earlier campaigns' names in every
+tool that takes a `file`, as the server one always did; it used to do so only in
+`open_structure`.
+
+What this does not do. Earlier campaigns are read-only, and only the ones this
+server (or this browser) holds are reachable. Placeholder geometry stays marked
+in the file's header, so a mock design does not become a real one by being
+carried forward. And none of it is the `campaigns/` notebook at the repository
+root: that is the coding sessions' memory, and the product agent does not read
+it.
+
+In the Agent tab, **Build on this** beside an earlier campaign starts the goal
+with that campaign's id, so the agent is never left to guess which "previous run"
+is meant.
+
+### Deleting a chat
+
+A campaign can be deleted, one at a time, by the person and not by the agent.
+There was no way to before: the only copy was the folder under `data/agents/`
+(or the page's IndexedDB), and the remedy was `rm -r` on an id.
+
+| where | how |
+| --- | --- |
+| Agent tab, **Earlier campaigns** | **Delete** on each row. Greyed out while that campaign is working |
+| Agent tab, **Campaign** | **Delete** beside Stop, for the one that is open. Hidden while it is working |
+| Bob, the **Earlier** list | a small **×** on each row |
+| the API | `POST /api/agent/{id}/delete`, answered with what went: `{deleted, title, results, files, notes}` |
+
+Each asks first, in place ("Delete it" / "Keep it"), and says what goes with it:
+the transcript, notes, workspace files and results, from this browser or from the
+server. It cannot be undone.
+
+What it will not do. A campaign that is **working** is refused (`400`, "stop it
+first"), on the server by a live thread and in the browser by a running loop,
+because a loop writing to a record whose folder has gone puts half of it back.
+The status word is not the test: a server stopped mid-turn leaves `thinking` on
+disk with nothing behind it, and that campaign can still be deleted. The server
+also checks the folder before removing it: directly inside the store, not a link,
+holding a campaign record. In the browser the key is owner and id, so one
+account's request cannot reach another's. There is **no agent tool** for it:
+the agent cannot delete a record, its own or an earlier campaign's. Once a campaign
+is gone it is no longer offered by `list_campaigns` or `list_library`, and
+`read_record` with its id says there is no such campaign.
+
+Two things it does not touch. GPU jobs a campaign started are in the job queue,
+not in the campaign, and keep their own lifetime. And the repository's
+`campaigns/<id>/journal.jsonl` rows point at `data/agents/<id>/events.ndjson`:
+delete a campaign that a journal row cites and the row stays, pointing at nothing.
+The list in the panel shows the thirty newest; **Show older** reveals the rest of
+that thirty.
 
 **Hand over what is loaded** (the checkbox next to the prompt) sends the scene
 twice over: once as the description `app.session()` produces, and once as
@@ -1311,7 +1612,7 @@ There are two agents now. They are the same agent in every way that shows.
 | the tools | `agent_tools.py` | the same schemas, from `agent-tools.json` |
 | the geometry | `web/src/agent/core.js`, via node | `core.js`, imported |
 | the GPU | your runner, or a borrowed cloud sign-in | the hosted API, with your quota |
-| the record | `data/agents/<id>/` | IndexedDB, keyed by Cognito subject |
+| the record | `data/agents/<id>/` | IndexedDB, keyed by Cognito subject, and mirrored to the account while signed in |
 | closing it | keeps going | stops between steps; resumes when reopened |
 
 Three things are deliberately one copy rather than two, because they are what
@@ -1358,24 +1659,86 @@ does not have: IndexedDB is walled off per origin, which is the boundary, and
 anyone with the machine unlocked is the person whose campaigns these are. The
 same trust boundary as `data/` on a laptop.
 
-Two caveats worth knowing before a long campaign:
+IndexedDB is the working copy and, since 19 December 2026, no longer the only
+one. While somebody is signed in, `web/src/agent/sync.js` keeps the account's
+copy: the part of this section that used to say "it is per browser" and "nothing
+syncs it" is gone, and the reasons it said so are still worth knowing, because
+they are what the design pays for.
 
-- **It is per browser.** A campaign started on a laptop is not on a phone.
-  Nothing syncs it, because syncing it would mean putting your structures in
-  somebody else's bucket; the agent saves results as artifacts you download.
-- **A browser may evict it.** The agent calls `navigator.storage.persist()` at
-  startup, which Chrome and Firefox grant to a site you actually use. Clearing
-  site data removes it regardless. Download anything you care about.
+**What is kept, and where.** Per campaign, under `accounts/<sub>/campaigns/<id>/`
+in the site's bucket: `state.json`, `thread.json`, `events/<first>-<last>.json`
+(immutable segments, so a retry writes the same bytes), `files/<name>` and
+`artifacts/<name>`. An index row per campaign and one row of settings sit in the
+`Accounts` table beside the sealed API keys. The browser uploads each object
+straight to S3 on a presigned POST signed for that name and size; the API
+function never carries the bytes (`tickets` signs, `commit` lists S3 and records
+the true size). Nothing but the signed-in person's own prefix can be written, and
+only `ApiServiceRole` holds the rights (`tools/check_stack.py` asserts that
+`Submit`, the waker and the worker have none).
+
+**What it costs the person, in words.** What you asked and what the agent
+answered is now in your proteinCAD account. It was not, and the panel and docs
+used to say so. API keys are not in it: they have their own route, table and
+KMS key, and a test (`check_agent.py`) fails if `sync.js` can name one.
+
+**Which copy wins.** `state.rev`, a counter, never a clock. A device remembers
+the revision it last had in step with the account; if the account has moved
+since and this device has nothing unsaved it takes the account's copy, and if
+both moved the device keeps its own and says so (the later save wins; there is
+no merge). A campaign another device committed in a live status within three
+minutes cannot be driven from this one, because two laptops running one
+campaign would interleave its transcript; the refusal says how long ago it
+last saved.
+
+**What stays local.** A file over 25 MB, which the panel names. Campaigns
+made while signed out are carried to the account the first time somebody signs
+in on that browser. The sign-in itself stays in `sessionStorage`, so a laptop
+restart asks for sign-in again, and then everything is there.
+
+**Deleting** removes the account's copy first. If that fails nothing is
+deleted anywhere, because deleting only the browser's copy would bring the
+campaign back at the next sign-in.
+
+A browser may still evict the working copy: the agent calls
+`navigator.storage.persist()` at startup, which Chrome and Firefox grant to a
+site you actually use. Signed in, that now costs a download, not the work.
+Signed out, clearing site data removes it, and results should be downloaded.
 
 ### Your key, and what it costs
 
-The key is yours and it stays yours. It goes into the box at the top of the
-Agent panel, and from there to exactly one place: the `Authorization` header
-of a request to OpenAI or Anthropic. It is never sent to proteinCAD's API —
-there is no route that takes one and no field that stores one — never put in a
-URL, never written into a campaign, never logged. `tools/check_agent.py`
-asserts that against every file under `web/src/agent/`, by shape rather than
-by prefix.
+The key is yours. It goes into the box at the top of the Agent panel, and the
+page uses it in exactly one place: the `Authorization` header of a request to
+OpenAI or Anthropic. It is never put in a URL, never written into a campaign,
+never logged. `tools/check_agent.py` asserts that against every file under
+`web/src/agent/`, by shape rather than by prefix.
+
+**Since 19 December 2026 there is one exception, and it is opt-in.** Signed in,
+you can keep a key with your account (a tick box, on by default there) so that
+it is waiting on any laptop you sign in on and survives a restart. Then
+proteinCAD does hold it:
+
+- Three routes, on the `api` function only: `GET /account/keys`,
+  `POST /account/keys/{provider}` and `POST /account/keys/{provider}/delete`.
+  The owner is the Cognito subject on the verified token. There is no field in
+  which to name another.
+- Sealed with a KMS key (`alias/proteincad-accounts`, rotating, about $1 a
+  month) before it reaches DynamoDB, bound to its owner and provider, so a
+  sealed value copied into another row will not open. It lives in its own
+  table, `Accounts`, which has no expiry.
+- Only the `api` function holds `kms:Decrypt` or the table. The GPU worker, the
+  `submit` function and the waker hold neither, and `tools/check_stack.py` reads
+  the rendered policy to prove it. It is in no job, spec, log line or error
+  message; `tools/check_cloud.py` looks in each.
+- Prompts and replies still go from the page to the provider. proteinCAD holds
+  the key and nothing that was done with it.
+- A deployment without the routes (one not yet redeployed) answers with a
+  network failure the page reads as "keep it on this device, as before".
+
+The account copy has to be decrypted for the page to use it, so a copy of the
+key is in memory in the tab once fetched; and whoever administers the AWS
+account can in principle use the KMS key. Both are the ordinary cost of "any
+laptop can use it". The mitigation is the same as it ever was: a key scoped
+and budgeted for this.
 
 This works because both providers serve CORS to browser callers:
 
@@ -1384,8 +1747,9 @@ api.openai.com/v1/responses     access-control-allow-origin: *
 api.anthropic.com/v1/messages   the same, with the direct-browser-access header
 ```
 
-Where it rests is your choice: this tab (`sessionStorage`, the default) or this
-browser (`localStorage`). Neither is encrypted. The real mitigation is the one
+Where it rests is your choice: this tab (`sessionStorage`, the default), this
+browser (`localStorage`), or, signed in, your account. The first two are not
+encrypted. The real mitigation is the one
 the provider gives you — a key scoped and budgeted for this, revocable in a
 click — and the panel links to that page.
 
