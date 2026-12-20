@@ -2,6 +2,21 @@
 data/cache/
 # Design job output
 data/jobs/
+# Agent campaigns: a goal, a transcript, a workspace and whatever the agent
+# fetched. Per-machine state, and it holds whatever was typed into the prompt.
+data/agents/
+
+# An API key, wherever somebody puts one. The documented place is outside the
+# repository entirely (~/.proteincad/openai-key); this is the backstop for the
+# day it is not, because a key committed to a public repo is a key to revoke.
+*openai-key*
+*.key
+# The sign-in to a hosted deployment, saved when the GPU box is used. A Cognito
+# refresh token is good for thirty days and is a credential like any other.
+data/cloud-token
+*refresh-token*
+*-token
+!web/config.example.json
 
 # Python
 __pycache__/
@@ -22,6 +37,8 @@ venv/
 # one deployment rather than to the code -- see web/config.example.json.
 web/config.json
 web/config.json.before-preview
+# A saved copy of a real deployment's config (its API and sign-in addresses).
+web/config.json.deployed
 
 # Rendered CloudFormation. `cdk synth` makes it; tools/check_stack.py reads it.
 deploy/aws/cdk/cdk.out/
