@@ -142,13 +142,39 @@ else
   fail "  tell whoever maintains adumbra/patches/proteincad/ before pushing"
 fi
 
+# --- the agent that ships with the page -------------------------------------
+#
+# The hosted agent runs in the browser, so these two files ARE the agent: the
+# prompt it is given and the tools it is offered. Both are generated from the
+# Python -- there is one copy of each, not two -- and a stale copy is the
+# quiet failure, because the page still loads and the agent is simply a
+# slightly different agent from the one that was tested.
+for needed in agent-instructions.md agent-tools.json rfd3-guide.md rpxdock-guide.md; do
+  if [ -f "$APP/$needed" ]; then
+    pass "$needed ships with the page"
+  else
+    fail "$APP/$needed is missing — the agent cannot start without it"
+    fail "  python3 tools/export_agent_tools.py      (for agent-tools.json)"
+  fi
+done
+if command -v python3 >/dev/null 2>&1; then
+  if python3 "$HERE/tools/export_agent_tools.py" --check >/dev/null 2>&1; then
+    pass "agent-tools.json matches proteincad/agent_tools.py"
+  else
+    fail "agent-tools.json is out of date with proteincad/agent_tools.py"
+    fail "  run: python3 tools/export_agent_tools.py"
+  fi
+fi
+
 # --- the app's own tests, the fast half (the Python side is not shipped) -----
 if command -v node >/dev/null 2>&1; then
-  if node "$HERE/tools/check.mjs" >/dev/null 2>&1; then
-    pass "node tools/check.mjs"
-  else
-    fail "node tools/check.mjs fails — run it to see why"
-  fi
+  for suite in check.mjs check_agent.mjs; do
+    if node "$HERE/tools/$suite" >/dev/null 2>&1; then
+      pass "node tools/$suite"
+    else
+      fail "node tools/$suite fails — run it to see why"
+    fi
+  done
 fi
 
 size=$(du -sh "$APP" | cut -f1)

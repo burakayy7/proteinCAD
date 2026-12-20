@@ -223,5 +223,13 @@
   "minima_per_period": 1.0,
   "clash_free_fraction": 1.0,
   "best": 30.0
+ },
+ "mechanics": {
+  "peak_torque": 0.022643,
+  "peak_torque_angle": 0.0,
+  "stroke": 45.0,
+  "steps_per_turn": 8,
+  "work_per_step": 0.6793,
+  "mean_stiffness": 0.004612
  }
 }

@@ -21,14 +21,49 @@ the diff.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "deploy" / "aws" / "cdk" / "cdk.out" / "proteincad.template.json"
 
+# The GPU catalogue, read from the same place the stack reads it. The point of
+# the comparisons below is that the rendered policy and the catalogue agree;
+# reading a second list from somewhere else would only prove that two copies
+# of the mistake match.
+sys.path.insert(0, str(ROOT))
+from proteincad.cloud_api import FLEETS               # noqa: E402
+from proteincad.colab_worker import CPUS_BY_ID, GPUS_BY_ID   # noqa: E402
+
+GPU_IDS = sorted(GPUS_BY_ID)
+CPU_IDS = sorted(CPUS_BY_ID)
+
+
+def _as_list(value) -> list:
+    """A policy condition value, which may be a string or a list of them."""
+    if value is None:
+        return []
+    return list(value) if isinstance(value, list) else [value]
+
 passed = 0
 failed = 0
+
+
+# The sizes the boot works from, read out of the stack source rather than
+# imported: this file deliberately does not import the CDK app, so that it
+# still runs where aws-cdk-lib is not installed.
+_stack_source = (ROOT / "deploy" / "aws" / "cdk"
+                 / "proteincad_stack.py").read_text()
+
+
+def _stack_int(name: str) -> int:
+    found = re.search(rf"^{name} = (\d+)", _stack_source, re.M)
+    return int(found.group(1)) if found else 0
+
+
+IMAGE_DOWNLOAD_GB = _stack_int("IMAGE_DOWNLOAD_GB")
+IMAGE_DISK_GB = _stack_int("IMAGE_DISK_GB")
 
 
 def check(label: str, condition: bool, detail: str = "") -> None:
@@ -72,6 +107,12 @@ def one(kind: str) -> dict:
     return found[0]
 
 
+def named(logical_id: str) -> dict:
+    """One resource by its logical id, for the ones there are now two of."""
+    assert logical_id in resources, f"no {logical_id} in this template"
+    return resources[logical_id]["Properties"]
+
+
 def every_statement() -> list:
     """(policy name, actions, resource, condition) for every Allow."""
     out = []
@@ -108,10 +149,16 @@ section("nothing exists while idle")
 check("there is no instance in this stack at all",
       not [r for r in resources.values() if r["Type"] == "AWS::EC2::Instance"],
       "a persistent instance would cost its disk every month")
+# One template per fleet: the machine with a card, and -- where the deployment
+# asked for one -- the machine without. Two templates rather than one with two
+# instance types, because the template is what carries the boot script, and
+# the boot script is what decides which queue the machine drains and which
+# record it writes.
+HAS_CPU = "CpuWorkerLaunchTemplate" in resources
 check("there is a launch template to make one from",
-      len(of("AWS::EC2::LaunchTemplate")) == 1)
+      len(of("AWS::EC2::LaunchTemplate")) == (2 if HAS_CPU else 1))
 check("and a parameter saying which image it should run",
-      len(of("AWS::SSM::Parameter")) == 1)
+      "/proteincad/image" in {q.get("Name") for q in of("AWS::SSM::Parameter")})
 
 section("the way in, and the lack of one")
 security_group = one("AWS::EC2::SecurityGroup")
@@ -128,13 +175,24 @@ check("there are three zones to launch into",
 check("and no NAT gateway, because nothing needs to reach in",
       not of("AWS::EC2::NatGateway"))
 
-launch = one("AWS::EC2::LaunchTemplate")["LaunchTemplateData"]
+launch = named("WorkerLaunchTemplate")["LaunchTemplateData"]
 metadata = launch.get("MetadataOptions") or {}
 check("the machine requires IMDSv2", metadata.get("HttpTokens") == "required")
 check("with a hop limit of one, so nothing behind it can ask",
       metadata.get("HttpPutResponseHopLimit") == 1)
 check("shutting down terminates it, which is the whole cost model",
       launch.get("InstanceInitiatedShutdownBehavior") == "terminate")
+# The template carries a type for the launch that names none. RunInstances
+# overrides it with whatever was chosen at the Start button, so this is the
+# default rather than the only option -- and a default that is not the
+# cheapest offered is a bill nobody asked for.
+check("the launch template's own type is one this build offers",
+      launch.get("InstanceType") in GPU_IDS,
+      str(launch.get("InstanceType")))
+check("and it is the cheapest of them, since it is what an unasked launch gets",
+      launch.get("InstanceType")
+      == min(GPU_IDS, key=lambda name: GPUS_BY_ID[name]["usd_per_hour"]),
+      str(launch.get("InstanceType")))
 check("it has a boot script", "UserData" in launch)
 check("and the boot script does not download weights",
       "weights" not in json.dumps(launch.get("UserData", "")).lower()
@@ -149,8 +207,17 @@ check("the root volume is encrypted", volume.get("Encrypted") is True)
 check("and is gp3", volume.get("VolumeType") == "gp3")
 check("and goes away with the instance, so idle costs nothing",
       volume.get("DeleteOnTermination") is True)
-check("and is small, because the weights are not on it",
-      int(volume.get("VolumeSize") or 0) <= 150, f"{volume.get('VolumeSize')} GB")
+# An upper bound, not a small number. It was `<= 150` on the reasoning that
+# the weights live on the instance store, which is still true -- but the AMI
+# is resolved from a `-latest` parameter and now arrives using about 96 GB of
+# whatever it is given, and a family with no instance store needs the 45 GB of
+# image on this volume as well. 100 GB left 1.3 GB free and a boot died in the
+# pull. What the bound is really for is catching a volume sized as though the
+# weights were on it, so it is stated as that: room for the AMI and the image
+# and a margin, and nothing like room for 20 GB of checkpoints on top.
+check("the root volume is sized for the AMI and the image, not for weights",
+      IMAGE_DISK_GB + 100 <= int(volume.get("VolumeSize") or 0) <= 250,
+      f"{volume.get('VolumeSize')} GB, image needs {IMAGE_DISK_GB}")
 
 section("the bucket")
 bucket = one("AWS::S3::Bucket")
@@ -164,8 +231,13 @@ rules = (bucket.get("CorsConfiguration") or {}).get("CorsRules") or []
 check("there is a CORS rule, or a presigned link would not load in a browser",
       len(rules) == 1)
 if rules:
-    check("it allows reads only",
-          sorted(rules[0]["AllowedMethods"]) == ["GET", "HEAD"],
+    # Reads, and POST. POST is how a browser uploads a campaign it is keeping
+    # with an account: a presigned POST, signed by the api function, carrying a
+    # size ceiling in its policy. It is the one write a browser can make, and it
+    # cannot be made without a signature. PUT and DELETE stay out, which is what
+    # "reads only" was protecting.
+    check("it allows reads, and the signed POST for an upload, and nothing else",
+          sorted(rules[0]["AllowedMethods"]) == ["GET", "HEAD", "POST"],
           json.dumps(rules[0]["AllowedMethods"]))
     check("from the site, and from nothing else that is not a dev origin",
           rules[0]["AllowedOrigins"][0].startswith("https://")
@@ -178,6 +250,9 @@ expiring = [r for r in lifecycle if r.get("ExpirationInDays")]
 check("no expiry rule can reach the weights",
       all(r.get("Prefix", "").startswith(("specs/", "results/")) for r in expiring),
       json.dumps([r.get("Prefix") for r in expiring]))
+check("nor anything people keep with their account: a campaign does not expire",
+      not any(r.get("Prefix", "").startswith("accounts/") or not r.get("Prefix")
+              for r in expiring), "a rule with no prefix would reach it too")
 
 policy = one("AWS::S3::BucketPolicy")["PolicyDocument"]
 check("plain HTTP is denied on the bucket",
@@ -273,8 +348,9 @@ def _render(node):
     return str(node)
 
 
-boot = _render(one("AWS::EC2::LaunchTemplate").get("LaunchTemplateData", {}).get("UserData", ""))
-user_data = json.dumps(one("AWS::EC2::LaunchTemplate")
+boot = _render(named("WorkerLaunchTemplate")
+               .get("LaunchTemplateData", {}).get("UserData", ""))
+user_data = json.dumps(named("WorkerLaunchTemplate")
                        .get("LaunchTemplateData", {}).get("UserData", ""))
 
 # The progress report, parsed as the CLI would parse it. This is a bash script
@@ -330,6 +406,81 @@ check("a raw device is still formatted when nothing has claimed it",
       "mkfs.ext4 -F -L proteincad" in boot)
 check("and landing on the root volume is reported rather than assumed away",
       "NOT on the instance store" in boot)
+import shutil                                                        # noqa: E402
+import subprocess                                                   # noqa: E402
+
+
+# Where the image actually goes, which is not where `data-root` says.
+#
+# Docker defaults to the containerd image store now. Under it `data-root`
+# governs volumes and container metadata while image layers go to containerd's
+# own root on the root volume -- which on the DLAMI has about a gigabyte spare.
+# A boot on 2026-11-28 spent sixteen minutes printing healthy `Pull complete`
+# lines into a disk that could not hold the image, then died with `image pull
+# failed` and took its log with it.
+check("containerd's root is put on the local disk too, not just docker's",
+      "mount --bind /mnt/fast/containerd /var/lib/containerd" in boot)
+check("and containerd is restarted to pick it up, before docker",
+      "systemctl start containerd" in boot
+      and boot.index("mount --bind /mnt/fast/containerd")
+      < boot.index("systemctl start containerd")
+      < boot.index("systemctl start docker"))
+check("the boot asks docker which store it is using rather than assuming",
+      "Storage Driver" in boot and "Docker Root Dir" in boot)
+check("it knows overlayfs means the layers land in containerd's root",
+      "/var/lib/containerd" in boot.split("case \"$DRIVER\"")[-1][:400])
+check("and it counts the free gigabytes before spending twenty minutes",
+      IMAGE_DISK_GB and f"-lt {IMAGE_DISK_GB}" in boot
+      and boot.index("FREE=") < boot.index('say 3 "downloading'),
+      f"needs {IMAGE_DISK_GB} GB free")
+# The disk it needs is not the size of the download, and the progress line is
+# not the disk check: containerd keeps the compressed blobs beside the unpacked
+# layers, so one number cannot be both. Said as two so neither can be quietly
+# wrong -- the panel was promising 25 GB while the boot needed about twice it.
+check("the disk it checks for is larger than the download it reports",
+      IMAGE_DISK_GB > IMAGE_DOWNLOAD_GB > 0,
+      f"{IMAGE_DOWNLOAD_GB} GB down, {IMAGE_DISK_GB} GB on disk")
+check("and the progress line quotes the download, not the disk",
+      f"about {IMAGE_DOWNLOAD_GB} GB" in boot)
+
+# A boot that cannot go on says so in the record, because the panel is the
+# only place anybody is looking.
+check("a boot that gives up writes the reason to the machine record",
+      "die() {" in boot and '":s":{"S":"failed"}' in boot
+      and '":e":{"S":"$WHY"}' in boot)
+# Read off the code lines rather than the whole script: both of these were
+# first written against `boot` and both failed on the comments explaining
+# them, which quote the very strings they forbid.
+_die = boot.split("die() {", 1)[1].split("\n}", 1)[0]
+_why = [l.strip() for l in _die.splitlines() if l.strip().startswith("WHY=")]
+check("and the reason it writes is valid JSON, quotes stripped not escaped",
+      len(_why) == 1 and "tr -d" in _why[0] and "${1//" not in _why[0],
+      _why[0][:46] if _why else "no WHY= line")
+_pull = [l for l in boot.splitlines() if l.startswith("docker pull ")]
+check("the failed pull explains itself instead of saying 'image pull failed'",
+      len(_pull) == 1 and "|| die " in _pull[0]
+      and "image pull failed" not in _pull[0],
+      f"{len(_pull)} pull line(s)")
+check("so does a disk too small for the image, before the pull starts",
+      boot.count("die \"") >= 2
+      and "This is a boot problem, not a job problem" in boot)
+
+# The whole script, parsed. A bash script written inside a Python f-string has
+# two layers of escaping and no compiler: `\"` in the source is a bare `"` by
+# the time bash sees it, which is how `WHY=${1//\"/}` reached the template as
+# `WHY=${1//"/}` and made the entire boot unparseable -- including the
+# dead-man switch, so the instance would have run until something collected it.
+# Nothing above would have caught that; this does.
+_bash = shutil.which("bash")
+if _bash:
+    _parse = subprocess.run([_bash, "-n", "-"], input=boot,
+                            capture_output=True, text=True)
+    check("the rendered boot script parses as bash",
+          _parse.returncode == 0,
+          (_parse.stderr.strip().splitlines() or [""])[-1][:70])
+else:
+    check("the rendered boot script parses as bash", True, "no bash to ask")
+
 check("the machine schedules its own end before anything that can hang",
       "no worker has reported in" in user_data)
 check("and it does it before the disk, the registry or the pull",
@@ -339,6 +490,60 @@ check("the worker may schedule and cancel, not only halt now",
 check("the boot script and the worker agree on how long",
       f"+{_worker.DEADMAN_MINUTES} " in user_data.replace("\\", ""),
       f"worker says {_worker.DEADMAN_MINUTES}")
+
+# ------------------------------------------------------- the cardless fleet
+#
+# Stage three needs no GPU, so there is a second fleet for it. What has to be
+# true is not that it exists but that the two cannot be confused: each
+# template boots a machine that drains one lane and writes one record, and a
+# machine that wrote the other fleet's record would make the panel show a
+# cardless box as the card.
+section("the machine with no card in it")
+if not HAS_CPU:
+    print("  ·    no CPU fleet in this template -- deploy with "
+          "-c proteincad:cpuInstanceTypes=c7i.2xlarge")
+else:
+    cpu_launch = named("CpuWorkerLaunchTemplate")["LaunchTemplateData"]
+    cpu_boot = _render(cpu_launch.get("UserData", ""))
+    check("its own type is one of the cardless catalogue's",
+          cpu_launch.get("InstanceType") in CPU_IDS, str(cpu_launch.get("InstanceType")))
+    check("and the cheapest of them, since it is what an unasked launch gets",
+          cpu_launch.get("InstanceType")
+          == min(CPU_IDS, key=lambda name: CPUS_BY_ID[name]["usd_per_hour"]))
+    check("it ends itself the same way, which is the whole cost model",
+          cpu_launch.get("InstanceInitiatedShutdownBehavior") == "terminate")
+    check("it schedules its own end before anything that can hang",
+          "no worker has reported in" in cpu_boot)
+    check("it calls itself the cpu fleet", "PROTEINCAD_FLEET=cpu" in cpu_boot)
+    check("and writes its state under the cpu fleet's own key, not the card's",
+          f'"{FLEETS["cpu"]["pk"]}"' in cpu_boot
+          and f'"{FLEETS["gpu"]["pk"]}"' not in cpu_boot,
+          FLEETS["cpu"]["pk"])
+    check("the card's machine still writes the card's key",
+          f'"{FLEETS["gpu"]["pk"]}"' in boot
+          and f'"{FLEETS["cpu"]["pk"]}"' not in boot)
+    check("the cardless machine is told one queue: its own lane",
+          "PROTEINCAD_QUEUE=" in cpu_boot and "PROTEINCAD_CPU_QUEUE=" not in cpu_boot,
+          "a cardless machine that knew the card lane could claim a design job")
+    check("the card's machine is told both, because it can drain both",
+          "PROTEINCAD_QUEUE=" in boot and "PROTEINCAD_CPU_QUEUE=" in boot)
+    check("and it is told the cardless fleet's queue, not its own twice",
+          json.dumps(named("WorkerLaunchTemplate")["LaunchTemplateData"]["UserData"])
+          .count("CpuJobQueue") == 1)
+    check("the cardless machine expects no instance store, and says so plainly",
+          "NOT on the instance store" not in cpu_boot
+          and "no instance store on this family" in cpu_boot,
+          "c7i is EBS-only; a '!!' there sends the next reader after a disk that "
+          "was never specified")
+    check("both fleets tag what they are",
+          all(any(t["Key"] == "proteincad:fleet" for t in spec["Tags"])
+              for spec in (cpu_launch.get("TagSpecifications") or [])
+              + (launch.get("TagSpecifications") or [])))
+    check("the API is told where the cardless lane is",
+          '"PROTEINCAD_CPU_QUEUE"' in lambda_env
+          and '"PROTEINCAD_CPU_LAUNCH_TEMPLATE"' in lambda_env
+          and '"PROTEINCAD_CPU_INSTANCE_TYPES"' in lambda_env,
+          "all three or none: cloud_api.fleet_ready is one `and` over them")
 
 # The bucket grants, held against the table the checks enforce. One table, two
 # readers: tools/check_cloud.py refuses an S3 call the policy would refuse, and
@@ -352,7 +557,7 @@ from fake_aws import LAMBDA_S3                                      # noqa: E402
 # The construct is `self.read`; CDK names its role after the function's id,
 # which is Api.
 ROLE_OF = {"submit": "SubmitServiceRole", "api": "ApiServiceRole"}
-ACTION = {"get": "s3:GetObject", "put": "s3:PutObject"}
+ACTION = {"get": "s3:GetObject", "put": "s3:PutObject", "delete": "s3:DeleteObject"}
 
 policies = []
 for name, res in resources.items():
@@ -435,25 +640,37 @@ check("the API, the bucket and the sign-in agree about which origins exist",
 check("and the same list reaches the bucket, or a presigned link will not load",
       rules and sorted(rules[0]["AllowedOrigins"]) == sorted(api_origins))
 
-section("the queue")
+section("the queues")
 queues = of("AWS::SQS::Queue")
-check("there are two: the queue and its dead letters", len(queues) == 2)
+# One lane per fleet, plus the dead letters they share.
+check("one lane per fleet, and one place failures collect",
+      len(queues) == (3 if HAS_CPU else 2), f"{len(queues)} queues")
 main = [q for q in queues if q.get("RedrivePolicy")]
-check("the main queue has a dead letter queue behind it", len(main) == 1)
-if main:
+check("every lane has the same dead letter queue behind it",
+      len(main) == (2 if HAS_CPU else 1)
+      and len({json.dumps(q["RedrivePolicy"]) for q in main}) == 1)
+for queue in main:
     check("after two attempts, not more -- a failed job is not retried",
-          main[0]["RedrivePolicy"]["maxReceiveCount"] == 2)
+          queue["RedrivePolicy"]["maxReceiveCount"] == 2)
     check("the visibility timeout leaves room to claim and start beating",
-          int(main[0].get("VisibilityTimeout") or 0) >= 300,
-          str(main[0].get("VisibilityTimeout")))
-check("neither queue is FIFO, because the DynamoDB claim is what deduplicates",
+          int(queue.get("VisibilityTimeout") or 0) >= 300,
+          str(queue.get("VisibilityTimeout")))
+check("no lane is FIFO, because the DynamoDB claim is what deduplicates",
       not any(q.get("FifoQueue") for q in queues))
-check("plain HTTP is denied on both",
+check("plain HTTP is denied on all of them",
       sum(1 for p in of("AWS::SQS::QueuePolicy")
-          if "aws:SecureTransport" in json.dumps(p)) == 2)
+          if "aws:SecureTransport" in json.dumps(p)) == len(queues))
+
+def table_named(prefix: str) -> dict:
+    """One of the two tables, by the id its construct was given."""
+    found = [(i, r) for i, r in resources.items()
+             if r["Type"] == "AWS::DynamoDB::Table" and i.startswith(prefix)]
+    assert len(found) == 1, f"expected one table starting {prefix}, found {len(found)}"
+    return found[0][1]["Properties"]
+
 
 section("the table")
-table = one("AWS::DynamoDB::Table")
+table = table_named("Jobs")
 check("old records leave on their own",
       (table.get("TimeToLiveSpecification") or {}).get("AttributeName") == "expires")
 check("it is billed per request, so an idle month costs nothing",
@@ -463,6 +680,141 @@ check("there is a by_user index for listing somebody's own jobs",
       [i["IndexName"] for i in indexes] == ["by_user"])
 check("and it does not copy the whole record into a second table",
       bool(indexes) and indexes[0]["Projection"]["ProjectionType"] == "INCLUDE")
+
+section("API keys kept for an account")
+from fake_aws import LAMBDA_KMS                                     # noqa: E402
+
+accounts_id = next(i for i, r in resources.items()
+                   if r["Type"] == "AWS::DynamoDB::Table" and i.startswith("Accounts"))
+accounts = resources[accounts_id]
+key_id = next(i for i, r in resources.items() if r["Type"] == "AWS::KMS::Key")
+sealing = resources[key_id]
+
+check("they have a table of their own, apart from the jobs",
+      accounts_id != next(i for i, r in resources.items()
+                          if r["Type"] == "AWS::DynamoDB::Table" and i.startswith("Jobs")))
+check("which has no expiry, because a kept key is not meant to vanish",
+      not (accounts["Properties"].get("TimeToLiveSpecification")))
+check("and no by_user index, so no listing of jobs can ever include one",
+      not accounts["Properties"].get("GlobalSecondaryIndexes"))
+check("the table is retained if the stack is deleted",
+      accounts.get("DeletionPolicy") == "Retain")
+check("and can be restored to a point in time",
+      ((accounts["Properties"].get("PointInTimeRecoverySpecification") or {})
+       .get("PointInTimeRecoveryEnabled")) is True)
+check("they are sealed with a key that rotates",
+      sealing["Properties"].get("EnableKeyRotation") is True)
+check("and that key is retained too: losing it loses every sealed value",
+      sealing.get("DeletionPolicy") == "Retain")
+
+# Who holds either one. Read from the rendered policies, by logical id, so a
+# grant added in the stack that this file did not expect is found here.
+def holders(logical_id: str) -> set:
+    found = set()
+    for name, resource in resources.items():
+        if resource["Type"] not in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+            continue
+        for statement in resource["Properties"]["PolicyDocument"]["Statement"]:
+            if statement.get("Effect", "Allow") == "Allow" \
+                    and logical_id in json.dumps(statement.get("Resource")):
+                found.add(name.split("ServiceRole")[0])
+    return found
+
+
+check("only the api function may touch the accounts table",
+      holders(accounts_id) == {"Api"}, str(sorted(holders(accounts_id))))
+check("and only the api function may use the key that seals them",
+      holders(key_id) == {"Api"}, str(sorted(holders(key_id))))
+kms_wide = [(n, a, r) for n, a, r in every_action() if a.startswith("kms:")
+            and key_id not in r]
+check("no role has a kms permission on anything else, or on a wildcard",
+      not kms_wide, str(kms_wide))
+check("the worker, submit and the waker have no kms permission at all",
+      not [n for n, a, _ in every_action() if a.startswith("kms:")
+           and n.split("ServiceRole")[0] in ("Submit", "Waker", "Worker")])
+for function, wanted in LAMBDA_KMS.items():
+    role = ROLE_OF[function]
+    text = "".join(body for name, body in policies if role in body)
+    for action in wanted:
+        check(f"{function} may kms:{action.title()}, as the stand-in in fake_aws.py says",
+              f"kms:{action.title()}" in text)
+check("and nothing on the key allows a role to grant it onwards",
+      not [a for _, a, _ in every_action()
+           if a in ("kms:CreateGrant", "kms:*", "kms:PutKeyPolicy")])
+check("the accounts table may not be scanned: a Query names one account's partition",
+      not [a for n, a, r in every_action()
+           if accounts_id in r and a in ("dynamodb:Scan", "dynamodb:*")])
+check("and only the api function may query it, to list an account's campaigns",
+      {n.split("ServiceRole")[0] for n, a, r in every_action()
+       if accounts_id in r and a == "dynamodb:Query"} == {"Api"})
+
+section("campaigns kept with an account, in the bucket")
+bucket_id = next(i for i, r in resources.items() if r["Type"] == "AWS::S3::Bucket"
+                 and i.startswith("Data"))
+
+
+def bucket_rights(role: str) -> list:
+    """(action, resource text, condition) for every Allow on the bucket a role holds."""
+    out = []
+    for name, resource in resources.items():
+        if resource["Type"] != "AWS::IAM::Policy" or role not in name:
+            continue
+        for st in resource["Properties"]["PolicyDocument"]["Statement"]:
+            if st.get("Effect", "Allow") != "Allow":
+                continue
+            acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            for act in acts:
+                if act.startswith("s3:"):
+                    out.append((act, _render(st.get("Resource")), st.get("Condition") or {}))
+    return out
+
+
+api_rights = bucket_rights("ApiServiceRole")
+check("the api function may put, get and delete under accounts/ and only there for those",
+      {a for a, r, _ in api_rights if "accounts/*" in r} == {"s3:GetObject", "s3:PutObject", "s3:DeleteObject"})
+check("it may list the bucket only for the accounts/ prefix",
+      any(a == "s3:ListBucket" and "accounts/*" in json.dumps(c) for a, _, c in api_rights)
+      and not any(a == "s3:ListBucket" and "accounts/*" not in json.dumps(c)
+                  for a, _, c in api_rights))
+check("and may delete nothing outside accounts/",
+      all("accounts/*" in r for a, r, _ in api_rights if a == "s3:DeleteObject"))
+for role in ("SubmitServiceRole", "WakerServiceRole"):
+    check(f"{role[:-11].lower()} cannot touch anyone's campaigns",
+          not any("accounts" in r or "accounts" in json.dumps(c)
+                  for _, r, c in bucket_rights(role)))
+worker = [name for name, r in resources.items() if r["Type"] == "AWS::IAM::Role"
+          and "ec2.amazonaws.com" in json.dumps(r["Properties"]["AssumeRolePolicyDocument"])]
+check("and neither can the GPU worker, which runs third-party model code",
+      worker and not any("accounts" in r or "accounts" in json.dumps(c)
+                         for role in worker for _, r, c in bucket_rights(role)), str(worker))
+check("nothing at all is granted on the bucket as a whole with a wildcard object",
+      not [a for role in ("Api", "Submit", "Waker") for a, r, _ in bucket_rights(role + "ServiceRole")
+           if r.strip().endswith("/*") and r.count("/") < 1])
+cors = resources[bucket_id]["Properties"].get("CorsConfiguration", {}).get("CorsRules", [])
+check("the bucket lets a browser POST an upload, from the site and nowhere else",
+      cors and "POST" in cors[0]["AllowedMethods"] and "*" not in cors[0]["AllowedOrigins"],
+      str(cors[0]["AllowedOrigins"] if cors else ""))
+check("and still allows no PUT or DELETE from a browser",
+      cors and not ({"PUT", "DELETE"} & set(cors[0]["AllowedMethods"])))
+api_env = next(r["Properties"]["Environment"]["Variables"] for r in resources.values()
+               if r["Type"] == "AWS::Lambda::Function" and r["Properties"].get("Environment")
+               and r["Properties"]["Environment"]["Variables"].get("PROTEINCAD_FUNCTION") == "api")
+check("the allowances reach the function that enforces them",
+      "PROTEINCAD_ACCOUNT_MB" in api_env and "PROTEINCAD_GUEST_ACCOUNT_MB" in api_env,
+      f"{api_env.get('PROTEINCAD_ACCOUNT_MB')} / {api_env.get('PROTEINCAD_GUEST_ACCOUNT_MB')}")
+
+variables = {}
+for res in resources.values():
+    if res["Type"] == "AWS::Lambda::Function" and res["Properties"].get("Environment"):
+        env = res["Properties"]["Environment"]["Variables"]
+        variables[env.get("PROTEINCAD_FUNCTION", "?") + "/"
+                  + res["Properties"].get("Handler", "")] = env
+told = [name for name, env in variables.items() if "PROTEINCAD_ACCOUNT_KEY" in env]
+check("only the api function is told where the table and the key are",
+      told == ["api/proteincad.cloud_api.handler"], str(told))
+check("and it is told both, or it would refuse every request",
+      all(("PROTEINCAD_ACCOUNT_TABLE" in env) == ("PROTEINCAD_ACCOUNT_KEY" in env)
+          for env in variables.values()))
 
 section("the budget, if you set an email")
 budget = of("AWS::Budgets::Budget")
@@ -515,9 +867,35 @@ for role in ("Submit", "Waker"):
     check(f"{role}: the instance itself is pinned to the launch template",
           bool(on_instance)
           and all("ec2:LaunchTemplate" in json.dumps(c) for _, c in on_instance))
-    check(f"{role}: and to one instance type, so there is no pricier fallback",
+    check(f"{role}: and to the instance types this build offers, and no others",
           bool(on_instance)
           and all("ec2:InstanceType" in json.dumps(c) for _, c in on_instance))
+    # The list itself, not merely the presence of the key. This is what stops
+    # a deployment that offers two cheap cards being talked into an expensive
+    # one, and it is also the thing that has to agree with the catalogue the
+    # panel's menu is built from -- an id in one and not the other is either a
+    # menu entry AWS refuses or a machine nobody can ask for.
+    allowed = sorted({kind for _, cond in on_instance
+                      for kind in _as_list(cond.get("StringEquals", {})
+                                           .get("ec2:InstanceType"))})
+    catalogue = sorted(GPU_IDS + (CPU_IDS if HAS_CPU else []))
+    check(f"{role}: and the list is exactly the catalogue's",
+          allowed == catalogue, f"policy {allowed} / catalogue {catalogue}")
+    # Per statement, not merely in total: each template may launch its own
+    # fleet's types and nothing else. A c7i launched from the GPU template
+    # would be a machine with no card draining the card lane and writing the
+    # card's record -- which is why the pairing is what IAM pins, and not the
+    # union of the two lists.
+    for which, ids in (("CpuWorkerLaunchTemplate", CPU_IDS),
+                       ("WorkerLaunchTemplate", GPU_IDS)):
+        if which == "CpuWorkerLaunchTemplate" and not HAS_CPU:
+            continue
+        pinned = sorted({kind for _, cond in on_instance
+                         if f'"{which}"' in json.dumps(cond)
+                         for kind in _as_list(cond.get("StringEquals", {})
+                                              .get("ec2:InstanceType"))})
+        check(f"{role}: {which} may launch exactly its own fleet's types",
+              pinned == sorted(ids), f"policy {pinned} / fleet {sorted(ids)}")
     unconditioned = [res for name, res, cond in runs
                      if name.startswith(role) and not cond]
     check(f"{role}: nothing unconditioned can create an instance",
@@ -559,9 +937,20 @@ check("no role may list our bucket without naming a prefix",
 # no role which runs while the app is running can delete anything, and that
 # nothing at all can delete the weights -- the bucket policy asserts the
 # second, which is the one that cannot be regenerated by re-running something.
-deleters = [name for name, a, _ in actions
+#
+# One exception, added with campaigns kept for an account: the api function may
+# delete under accounts/, because deleting a campaign is a thing a person asks
+# for. Held as narrowly as it can be -- one function, one prefix -- and the
+# weights stay safe regardless, because the bucket policy denies that delete to
+# everybody but the account root (checked above, and not weakened by this).
+deleters = [(name, res) for name, a, res in actions
             if a.startswith("s3:Delete") and not name.startswith("Custom")]
-check("no runtime role may delete from the bucket", not deleters, str(deleters))
+check("no runtime role may delete from the bucket, but the api function under accounts/",
+      all(name.startswith("Api") and "accounts/*" in res
+          and not any(other in res for other in ("weights", "results", "specs", "code"))
+          for name, res in deleters),
+      str(deleters))
+check("and exactly one policy statement grants it", len(deleters) == 1, str(len(deleters)))
 check("the read function has no EC2 permission at all",
       not any(name.startswith("Api") and a.startswith("ec2:") for name, a, _ in actions),
       "it reads a DynamoDB record; there is usually no instance to ask about")
@@ -571,7 +960,7 @@ check("the machine may read the weights and the image pointer",
 
 section("the things that get built, get built inside AWS")
 projects = {p.get("Name"): p for p in of("AWS::CodeBuild::Project")}
-check("there are two build projects", len(projects) == 2, str(sorted(projects)))
+check("there are three build projects", len(projects) == 3, str(sorted(projects)))
 check("one builds the image", any("image" in name for name in projects))
 check("one fetches the weights", any("weights" in name for name in projects))
 
@@ -630,16 +1019,87 @@ builders = [name for name, acts, _, _ in every_statement()
             if name.startswith(("ImageBuild", "WeightsBuild"))
             and any(a.startswith(("ec2:", "iam:")) for a in acts)]
 check("neither build project may touch EC2 or IAM", not builders, str(builders))
+_writers = {}
+for _name, _acts, _res, _ in every_statement():
+    if "ssm:PutParameter" in _acts:
+        _writers.setdefault(_name.split("Role")[0], set()).update(
+            one for one in ("CoreImagePointer", "ImagePointer", "BootMode", "PowerHelper")
+            if f'"{one}' in _res)
+# The whole of "easy to go back", as a permission: the build that makes the new
+# image cannot move the pointer the old way of booting follows.
 check("only the image build may write the image pointer",
-      sorted({name.split("Role")[0] for name, acts, _, _ in every_statement()
-              if "ssm:PutParameter" in acts}) == ["ImageBuild"],
-      str(sorted({n for n, a, _, _ in every_statement() if "ssm:PutParameter" in a})))
+      _writers == {"ImageBuild": {"ImagePointer"}, "CoreBuild": {"CoreImagePointer"}},
+      str(_writers))
 check("only the weights build may write under weights/",
       sorted({name.split("Role")[0] for name, acts, res, _ in every_statement()
               if "s3:PutObject" in acts and "weights/" in res})
       == ["WeightsBuild"],
       str(sorted({n for n, a, r, _ in every_statement()
                   if "s3:PutObject" in a and "weights/" in r})))
+
+section("two ways to boot, and the old one always works")
+_params = {p.get("Name"): p.get("Value") for p in of("AWS::SSM::Parameter")}
+check("a new stack boots the classic way until somebody says otherwise",
+      _params.get("/proteincad/boot-mode") == "classic", str(_params))
+_repos = {p.get("RepositoryName"): p for p in of("AWS::ECR::Repository")}
+check("the core image has a repository of its own",
+      set(_repos) == {"proteincad-model", "proteincad-core"},
+      "three images are kept per repository; sharing one would prune the classic image")
+_core_spec = json.dumps(projects["proteincad-core"]["Source"].get("BuildSpec", ""))
+check("the core build builds the core Dockerfile and pushes only there",
+      "Dockerfile.core" in _core_spec
+      and "ModelImage" not in json.dumps(projects["proteincad-core"]))
+check("and the classic build still builds the classic one",
+      "Dockerfile.core" not in json.dumps(projects["proteincad-image"])
+      and "deploy/aws/worker/Dockerfile " in json.dumps(
+          projects["proteincad-image"]["Source"].get("BuildSpec", "")))
+check("a failed core build pins nothing", "CODEBUILD_BUILD_SUCCEEDING" in _core_spec)
+
+_lines = [line.strip() for line in boot.splitlines()]
+check("the mode is classic before anything is read",
+      "MODE=classic" in _lines and _lines.index("MODE=classic")
+      < next(i for i, l in enumerate(_lines) if l.startswith("WANTED=")))
+check("split needs both the word and a pinned image",
+      any(l.startswith('[ "$WANTED" = "split" ] && [ -n "$CORE" ]') for l in _lines))
+_core_pull = boot.split('if docker pull "$CORE"', 1)
+check("a core image that will not download falls back to the classic one",
+      len(_core_pull) == 2 and "MODE=classic" in _core_pull[1].split("fi", 1)[0])
+check("which is pulled after, by the line it was always pulled by",
+      boot.index('if docker pull "$CORE"') < boot.index('docker pull "$IMAGE" || die'))
+check("the classic image is always told to the worker, for what core has not got",
+      'PROTEINCAD_IMAGE=$IMAGE' in boot)
+if HAS_CPU:
+    check("a cardless machine has no second way: PLACER is in the classic image",
+          "WANTED=" not in cpu_boot and "MODE=classic" in cpu_boot)
+check("the boot writes down where its time went",
+      all(f"mark {step}" in boot for step in ("start", "disk", "docker", "image", "worker"))
+      and "PROTEINCAD_BOOT_TIMES" in boot)
+
+# The limit nobody meets until they are over it, and then nothing launches.
+for _name in [n for n, r in resources.items() if r["Type"] == "AWS::EC2::LaunchTemplate"]:
+    _data = resources[_name]["Properties"]["LaunchTemplateData"]["UserData"]["Fn::Base64"]
+    _text = ("".join(part if isinstance(part, str) else "x" * 80
+                     for part in _data["Fn::Join"][1])
+             if isinstance(_data, dict) else _data)
+    check(f"{_name}'s user data fits inside EC2's 16 KB",
+          len(_text.encode()) < 16_384 - 500, f"{len(_text.encode())} bytes")
+    check("and stripping the comments left every shebang",
+          _text.startswith("#!/bin/bash") and _text.count("#!/bin/bash") == 2)
+
+section("a machine can end itself")
+_unit = (ROOT / "deploy" / "aws" / "worker" / "proteincad-sqs.service").read_text()
+_code = "\n".join(l for l in boot.splitlines())
+check("the worker cannot use sudo, which is why there is a helper",
+      "NoNewPrivileges=true" in _unit and "proteincad-power.service" in _code)
+check("the helper runs as root and does two things",
+      "User=" not in _code.split("proteincad-power.service <<'UNIT'")[1].split("UNIT")[0]
+      and _code.count("/mnt/fast/ctl/poweroff") == 1)
+check("it can be booted without",
+      'PowerHelper' in json.dumps(launch.get("UserData", "")) and '!= "off"' in _code)
+check("and the worker is told where to leave its flags only when there is one",
+      '[ -n "$CONTROL" ] && echo "PROTEINCAD_CONTROL=' in _code)
+check("still nothing in the account may terminate an instance",
+      not any(a in ("ec2:TerminateInstances", "ec2:StopInstances") for _, a, _ in actions))
 
 section("a way in when a boot goes wrong")
 worker_role = next(r["Properties"] for name, r in resources.items()
@@ -654,10 +1114,33 @@ check("and the boot script makes sure the agent is running",
 
 section("what it tells you afterwards")
 outputs = template.get("Outputs") or {}
-for wanted in ("ApiUrl", "UserPoolId", "ClientId", "QueueUrl", "Bucket", "Table",
+for wanted in (("CpuQueueUrl",) if HAS_CPU else ()) + (
+               "ApiUrl", "UserPoolId", "ClientId", "QueueUrl", "Bucket", "Table",
                "LaunchTemplate", "ImageParameter", "ConfigJson", "BuildEverything",
-               "ImageBuildProject", "WeightsBuildProject", "DeadLetterQueue"):
+               "ImageBuildProject", "WeightsBuildProject", "DeadLetterQueue",
+               "CoreBuildProject", "CoreImageParameter", "BootModeParameter",
+               "PowerHelperParameter"):
     check(f"it prints {wanted}", wanted in outputs)
+
+section("LigandMPNN, which asks nothing of the stack")
+# It is a setting of a stage-two job that already has a route, four checkpoints
+# in a bucket that already has a weights build, and a package in an image that
+# already holds it -- so the template is what it was, and this is what says so.
+# If one of these starts failing, something that should have stayed a setting
+# became a deployment.
+check("there is no route for it: choosing a sequencer is a setting of a fold job",
+      not any("ligandmpnn" in key.lower() or "sequenc" in key.lower() for key in routes),
+      json.dumps(sorted(routes))[:120])
+check("its weights are published by name through the build that already exists",
+      bool(weights_build) and "--only $ONLY" in json.dumps(
+          weights_build["Source"].get("BuildSpec", "")),
+      "build.sh weights ligandmpnn needs no list to extend")
+check("under the prefix the machine may already read",
+      any(name.startswith("WorkerRole") and a == "s3:GetObject" and "weights/*" in res
+          for name, a, res in actions))
+check("and that nothing in the account may delete from",
+      any(s.get("Effect") == "Deny" and "s3:DeleteObject" in json.dumps(s.get("Action"))
+          and "weights/" in json.dumps(s.get("Resource")) for s in policy["Statement"]))
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

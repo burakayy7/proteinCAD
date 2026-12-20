@@ -85,6 +85,7 @@ def main() -> int:
     expected = L.expected_period(axis["rotor_fold"], axis["axle_fold"])
     rows = list(L.scan(rotor, axle, axis, L.angle_list(STEP)))
     said = L.descriptors(rows, expected)
+    moves = L.mechanics(rows, L.GeometricScorer.unit)
 
     fixture = {
         "_comment": [
@@ -108,11 +109,18 @@ def main() -> int:
             "period", "period_order", "period_resolvable", "period_matches_symmetry",
             "deep_count", "lesser_count", "range", "barrier_mean", "asymmetry",
             "minima_per_period", "clash_free_fraction", "best")},
+        # The derivatives of the same curve: torque, stiffness, step, work. Here
+        # for the same reason the descriptors are -- they exist in two languages
+        # and two implementations of one derivative drift.
+        "mechanics": {k: moves[k] for k in (
+            "peak_torque", "peak_torque_angle", "stroke", "steps_per_turn",
+            "work_per_step", "mean_stiffness")},
     }
     (HERE / "landscape-d8c4.json").write_text(json.dumps(fixture, indent=1) + "\n")
     print(f"{len(ids)} chains, {parsed.atom_count} atoms, {len(rows)} angles")
     print(f"  folds {axis['rotor_fold']}/{axis['axle_fold']}, expected period {expected}")
     print(f"  {json.dumps(fixture['descriptors'])}")
+    print(f"  {json.dumps(fixture['mechanics'])}")
     return 0
 
 

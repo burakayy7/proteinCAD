@@ -33,6 +33,7 @@ with the real values and "redirect": "http://localhost:8321/".
 """
 
 import atexit
+import contextlib
 import json, os, signal, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -58,7 +59,15 @@ os.environ.update(
     PROTEINCAD_MACHINE_STARTS="5", PROTEINCAD_GLOBAL_DAILY_LAUNCHES="20",
     PROTEINCAD_LAUNCH_TEMPLATE="lt-0abc123",
     PROTEINCAD_SUBNETS="subnet-a,subnet-b,subnet-c",
-    PROTEINCAD_INSTANCE_TYPE="g4dn.xlarge",
+    PROTEINCAD_INSTANCE_TYPES="g4dn.xlarge,g6.xlarge",
+    # The second fleet, so the panel's cardless row can actually be looked at
+    # here. Same three settings the stack writes; `fleet_ready` is one `and`
+    # over them, so leaving one out would hide the row rather than half-draw
+    # it -- which is the behaviour a deployment without the fleet wants and
+    # not what this preview is for.
+    PROTEINCAD_CPU_QUEUE="https://sqs.example/cpu",
+    PROTEINCAD_CPU_LAUNCH_TEMPLATE="lt-0cpu456",
+    PROTEINCAD_CPU_INSTANCE_TYPES="c7i.2xlarge,c7i.4xlarge",
     PROTEINCAD_IMAGE="example/model@sha256:abc",
     # Named, so the worker does not spend four seconds asking a metadata
     # service that is not there and printing an alarming timeout about it.
@@ -71,7 +80,9 @@ os.environ.update(
 )
 
 FULL = set((os.environ.get("STUB_FULL_ZONES") or "").split(",")) - {""}
-DYNAMO, S3, SQS, EC2 = FakeDynamo(), FakeS3(), FakeSqs(), FakeEc2(full=FULL)
+DYNAMO, S3, SQS, EC2 = (FakeDynamo(), FakeS3(),
+                        FakeSqs(default=os.environ["PROTEINCAD_QUEUE"]),
+                        FakeEc2(full=FULL))
 for name, stand_in in (("dynamodb", DYNAMO), ("s3", S3), ("sqs", SQS), ("ec2", EC2)):
     cloud_api.set_client(name, stand_in)
 
@@ -100,11 +111,40 @@ def container(command, job_id, timeout):
     return {"timed_out": False, "code": 0, "tail": ""}
 
 
-WORKER = sqs_worker.Worker(run_container=container, sleep=lambda _: None)
-# Keeps its instance id -- the worker stamps it onto every model record, and
-# blanking it here would hide the very mismatch this preview exists to catch.
-# idle_seconds = 0 is what stops it trying to shut anything down.
-WORKER.idle_seconds = 0
+def a_worker(fleet):
+    """One stand-in machine's worker.
+
+    The fleet is read from the environment at construction, exactly as it is
+    on a real machine -- which is written by the boot script in that fleet's
+    launch template. Out here one process plays both machines, so the two
+    values are set around the call and put back.
+    """
+    was = os.environ.get("PROTEINCAD_QUEUE")
+    os.environ["PROTEINCAD_FLEET"] = fleet
+    if fleet == cloud_api.CPU_FLEET:
+        os.environ["PROTEINCAD_QUEUE"] = os.environ["PROTEINCAD_CPU_QUEUE"]
+    try:
+        made = sqs_worker.Worker(run_container=container, sleep=lambda _: None,
+                                 # The real ones are `sudo shutdown`, on this laptop.
+                                 shutdown=lambda: None, deadman=lambda: None)
+    finally:
+        os.environ.pop("PROTEINCAD_FLEET", None)
+        if was is not None:
+            os.environ["PROTEINCAD_QUEUE"] = was
+    # Keeps its instance id -- the worker stamps it onto every model record,
+    # and blanking it here would hide the very mismatch this preview exists to
+    # catch. idle_seconds = 0 is what stops it trying to shut anything down.
+    made.idle_seconds = 0
+    return made
+
+
+WORKER = a_worker(cloud_api.GPU_FLEET)
+# The cardless machine, where the deployment has that fleet. Both are stood up
+# here because both have buttons in the panel, and a row whose Start does
+# nothing is the one thing a preview must not teach anybody.
+WORKERS = {cloud_api.GPU_FLEET: WORKER}
+if cloud_api.fleet_ready(cloud_api.CPU_FLEET):
+    WORKERS[cloud_api.CPU_FLEET] = a_worker(cloud_api.CPU_FLEET)
 
 
 # A stand-in machine. The real one boots, pulls an image and starts a worker;
@@ -134,46 +174,92 @@ def slow_download(key, path, progress):
 
 
 WORKER._download = slow_download
-BOOTED = {"at": None}
+# When each fleet's machine started booting, or None if it has none.
+BOOTED = {fleet: {"at": None} for fleet in WORKERS}
+
+
+def ready(fleet):
+    """Has this fleet's stand-in machine finished its pretend boot?"""
+    at = BOOTED[fleet]["at"]
+    return bool(at) and time.time() - at > BOOT_SECONDS
 
 
 def machine_life():
-    """Boot the machine a few seconds after somebody launches it."""
+    """Boot each machine a few seconds after somebody launches it."""
     while True:
-        try:
-            state = cloud_api.read_machine()["state"]
-            if state.get("state") == "booting" and BOOTED["at"] is None:
-                BOOTED["at"] = time.time()
-            if BOOTED["at"] and time.time() - BOOTED["at"] > BOOT_SECONDS:
-                WORKER.serve_downloads()
-            elif state.get("state") in ("booting", "launching"):
-                # Walk the same four steps the real launch template's user data
-                # reports, so what the panel shows here is what it will show on
-                # a real machine -- only faster.
-                gone = time.time() - (BOOTED["at"] or time.time())
-                steps = [(1, "preparing the local disk"),
-                         (2, "setting up the container runtime"),
-                         (3, "downloading the model software, about 7 GB"),
-                         (4, "starting the worker")]
-                step, stage = steps[min(3, int(gone / (BOOT_SECONDS / 4.0)))]
-                cloud_api.client("dynamodb").update_item(
-                    TableName="proteincad-jobs", Key=cloud_api.machine_key(),
-                    **cloud_api.set_fields(heartbeat=time.time(), stage=stage,
-                                           step=step, steps=4))
-            if state.get("state") == "gone":
-                BOOTED["at"] = None
-        except Exception as error:
-            print("machine:", type(error).__name__, error, flush=True)
+        for fleet, worker in WORKERS.items():
+            try:
+                state = cloud_api.read_machine(fleet)["state"]
+                if state.get("state") == "booting" and BOOTED[fleet]["at"] is None:
+                    BOOTED[fleet]["at"] = time.time()
+                if ready(fleet):
+                    # Announces READY and, on the card, serves whatever
+                    # somebody pressed Download for. A cardless machine has no
+                    # weights at all; serve_downloads knows that and only
+                    # beats.
+                    worker.serve_downloads()
+                elif state.get("state") in ("booting", "launching"):
+                    # Walk the same four steps the real launch template's user
+                    # data reports, so what the panel shows here is what it
+                    # will show on a real machine -- only faster.
+                    gone = time.time() - (BOOTED[fleet]["at"] or time.time())
+                    steps = [(1, "preparing the local disk"),
+                             (2, "setting up the container runtime"),
+                             (3, "downloading the model software, about 7 GB"),
+                             (4, "starting the worker")]
+                    step, stage = steps[min(3, int(gone / (BOOT_SECONDS / 4.0)))]
+                    cloud_api.client("dynamodb").update_item(
+                        TableName="proteincad-jobs",
+                        Key=cloud_api.machine_key(of=fleet),
+                        **cloud_api.set_fields(heartbeat=time.time(), stage=stage,
+                                               step=step, steps=4))
+                if state.get("state") == "gone":
+                    BOOTED[fleet]["at"] = None
+            except Exception as error:
+                print(f"machine ({fleet}):", type(error).__name__, error, flush=True)
         time.sleep(1.0)
 
 
+# Who is calling, as the stand-in bucket decides it: one environment variable,
+# and this process is playing a Lambda and two machines at once. Held while a
+# request is dispatched and while a job is run, because without it a job that
+# finishes during a request uploads its result as whichever function answered
+# the browser -- and the bucket refuses that, correctly, with an AccessDenied
+# about a grant that is not the problem.
+ROLE = threading.Lock()
+
+
+@contextlib.contextmanager
+def as_role(which):
+    """Run as one of the three identities this process plays.
+
+    A context manager rather than a function returning the lock: `with
+    lock_i_already_acquired` acquires it a second time, and a plain Lock is
+    not reentrant, so that form deadlocks the first request it is used on.
+    """
+    with ROLE:
+        os.environ["PROTEINCAD_FUNCTION"] = which
+        yield
+
+
 def drain():
+    """Each machine takes work off the lanes it drains, own lane first."""
     while True:
-        if SQS.messages and BOOTED["at"] and time.time() - BOOTED["at"] > BOOT_SECONDS:
+        for fleet, worker in WORKERS.items():
+            if not ready(fleet):
+                continue
             try:
-                WORKER.handle(SQS.receive_message(QueueUrl="")["Messages"][0])
+                message = worker.receive()
             except Exception as error:
-                print("worker:", type(error).__name__, error, flush=True)
+                print(f"worker ({fleet}):", type(error).__name__, error, flush=True)
+                continue
+            if message is None:
+                continue
+            try:
+                with as_role("worker"):
+                    worker.handle(message)
+            except Exception as error:
+                print(f"worker ({fleet}):", type(error).__name__, error, flush=True)
         time.sleep(0.3)
 
 
@@ -208,23 +294,29 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode() if length else None
         which = "api"
-        if (path == "/design" or path.endswith("/fold")
-                or path.startswith("/machine/")):
+        # The same split the stack deploys: the routes that cost money are on
+        # the submit function, everything else on the read one. `/placer` is
+        # one of them and `/placer/options` is not, which is why this is an
+        # exact match rather than a prefix.
+        if (path == "/design" or path.endswith("/fold") or path == "/placer"
+                or path.endswith("/placer") or path.startswith("/machine/")):
             which = "submit"
-        os.environ["PROTEINCAD_FUNCTION"] = which
         print(f"  {method} {path} -> {which}", flush=True)
         # Real RunInstances takes a few seconds behind a Lambda cold start.
         # Simulated, because that window is exactly where the panel has to
         # show something and where it used to show nothing.
         if path == "/machine/start":
             time.sleep(float(os.environ.get("PROTEINCAD_PREVIEW_START_DELAY", "0")))
-        answer = cloud_api.handler({
-            "version": "2.0", "rawPath": path,
-            "requestContext": {"http": {"method": method, "path": path}, "stage": "$default",
-                               "authorizer": {"jwt": {"claims": {
-                                   "sub": "browser-test", "email": "you@example.com"}}}},
-            "body": raw, "isBase64Encoded": False,
-        }, None)
+        with as_role(which):
+            answer = cloud_api.handler({
+                "version": "2.0", "rawPath": path,
+                "requestContext": {"http": {"method": method, "path": path},
+                                   "stage": "$default",
+                                   "authorizer": {"jwt": {"claims": {
+                                       "sub": "browser-test",
+                                       "email": "you@example.com"}}}},
+                "body": raw, "isBase64Encoded": False,
+            }, None)
         self.reply(answer["statusCode"], answer["body"].encode(),
                    answer["headers"]["content-type"])
 
@@ -294,6 +386,18 @@ def put_config_back():
 
 def main():
     if CONFIG.exists():
+        # Never over a backup that is already there. A second preview started
+        # while one is running -- or started after one crashed -- used to move
+        # *the preview's own config* over the real backup, and then its exit
+        # handler put that back: the file somebody actually had was gone, with
+        # both messages claiming it had been looked after.
+        if BACKUP.exists():
+            print(f"{BACKUP.name} already exists, so this is not the first preview.\n"
+                  f"Leaving both files alone rather than overwriting the backup -- "
+                  f"that is how the real one gets lost.\n"
+                  f"Stop the other preview, check {BACKUP.name} is the config you "
+                  f"want, and move it back to web/config.json yourself.")
+            raise SystemExit(1)
         CONFIG.replace(BACKUP)
         print(f"kept your web/config.json as {BACKUP.name}")
     CONFIG.write_text(json.dumps(PREVIEW_CONFIG, indent=2) + "\n")

@@ -338,7 +338,7 @@ def test_providers():
     check("and a gpt id over the Responses API",
           type(openai) is llm.Model and openai.settings.base_url == llm.DEFAULT_BASE_URL,
           openai.settings.base_url)
-    check("the Messages API has no stored thread, and says so",
+    check("nothing of a claude conversation is stored with the provider",
           anthropic.settings.public()["stored_thread"] is False
           and openai.settings.public()["stored_thread"] is True)
 
@@ -426,106 +426,454 @@ def test_providers():
           and all(tool["name"] and "input_schema" in tool for tool in converted),
           f"{len(converted)} tools")
 
-    # ------------------------------------------------- one real turn
-    seen: dict = {}
 
-    class Endpoint(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
+class FakeClaude:
+    """A Messages endpoint that streams what the test tells it to.
 
-        def do_GET(self):
-            self._reply({"data": [{"id": "claude-opus-5-5"}]})
+    `script` is a list of replies. Each is either a dict with `content` (and
+    optionally `stop_reason`, `usage`, `stop_details`), or a tuple
+    (status, message) for a refused request.
+    """
 
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            seen["body"] = json.loads(self.rfile.read(length))
-            seen["key"] = self.headers.get("x-api-key")
-            seen["version"] = self.headers.get("anthropic-version")
-            self._reply({
-                "id": "msg_1", "stop_reason": "tool_use",
-                "content": [{"type": "text", "text": "Measuring it."},
-                            {"type": "server_tool_use", "name": "web_search", "input": {}},
-                            {"type": "tool_use", "id": "tu_1",
-                             "name": "measure_structure", "input": {"file": "ring.pdb"}}],
-                "usage": {"input_tokens": 10, "output_tokens": 5,
-                          "cache_read_input_tokens": 900},
-            })
+    def __init__(self, script: list):
+        self.script = list(script)
+        self.requests: list[dict] = []
+        self.headers: list[dict] = []
+        self.gets: list[str] = []
+        fake = self
 
-        def _reply(self, payload):
-            body = json.dumps(payload).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+            def _json(self, status, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                fake.gets.append(self.path)
+                if self.path.endswith("/models/claude-alias"):
+                    return self._json(200, {"type": "model", "id": "claude-alias-20260101"})
+                if "/models/" in self.path:
+                    return self._json(404, {"error": {"type": "not_found_error",
+                                                      "message": "model: not found"}})
+                return self._json(200, {"data": [{"id": "claude-sonnet-5-5"},
+                                                 {"id": "claude-opus-5-5"},
+                                                 {"id": "claude-haiku-4-5"}]})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                fake.requests.append(json.loads(self.rfile.read(length)))
+                fake.headers.append({k.lower(): v for k, v in self.headers.items()})
+                turn = fake.script.pop(0) if fake.script else {
+                    "content": [{"type": "text", "text": "(the script ran out)"}]}
+                if isinstance(turn, tuple):
+                    return self._json(turn[0], {"error": {"type": "invalid_request_error",
+                                                          "message": turn[1]}})
+                body = fake.stream(turn, len(fake.requests)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    @staticmethod
+    def stream(turn: dict, number: int) -> str:
+        """The reply as the server-sent events the real API sends it in."""
+        out = []
+
+        def send(kind, **data):
+            out.append(f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n")
+
+        send("message_start", message={
+            "id": turn.get("id") or f"msg_{number}", "role": "assistant", "content": [],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 900,
+                      "output_tokens": 1}})
+        send("ping")
+        for index, block in enumerate(turn["content"]):
+            start, deltas = dict(block), []
+            kind = block["type"]
+            if kind == "text":
+                start["text"] = ""
+                half = len(block["text"]) // 2
+                deltas = [{"type": "text_delta", "text": block["text"][:half]},
+                          {"type": "text_delta", "text": block["text"][half:]}]
+            elif kind == "thinking":
+                start.update(thinking="", signature="")
+                deltas = [{"type": "thinking_delta", "thinking": block["thinking"]},
+                          {"type": "signature_delta", "signature": block["signature"]}]
+            elif kind in ("tool_use", "server_tool_use"):
+                start["input"] = {}
+                written = block.get("raw") or json.dumps(block["input"])
+                start.pop("raw", None)
+                deltas = [{"type": "input_json_delta", "partial_json": written[:5]},
+                          {"type": "input_json_delta", "partial_json": written[5:]}]
+            send("content_block_start", index=index, content_block=start)
+            for delta in deltas:
+                send("content_block_delta", index=index, delta=delta)
+            send("content_block_stop", index=index)
+        if not turn.get("cut"):
+            delta = {"stop_reason": turn.get("stop_reason") or "end_turn"}
+            if turn.get("stop_details"):
+                delta["stop_details"] = turn["stop_details"]
+            send("message_delta", delta=delta, usage={"output_tokens": 40})
+            send("message_stop")
+        return "".join(out)
+
+    def model(self, name: str = "claude-opus-5-5"):
+        from proteincad import llm
+
+        settings = llm.Settings.from_env(name)
+        settings.base_url = self.base_url
+        return llm.AnthropicModel(settings, key="sk-ant-test")
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+_THOUGHT = {"type": "thinking", "thinking": "", "signature": "sig-1"}
+_SAID = {"type": "thinking", "thinking": "Measuring the ring.", "signature": "sig-2"}
+_CALL = {"type": "tool_use", "id": "tu_1", "name": "measure_structure",
+         "input": {"file": "ring.pdb"}}
+
+
+def test_claude():
+    section("claude, over the Messages API")
+    from proteincad import agent_tools, llm
+
+    tools = agent_tools.schemas()
+    ask = [llm.user_message("design a motor")]
+
+    fake = FakeClaude([
+        {"content": [_THOUGHT, {"type": "text", "text": "Starting."}, _SAID, _CALL],
+         "stop_reason": "tool_use"},
+        {"content": [{"type": "text", "text": "It is a C3 ring."}]},
+    ])
     try:
-        settings = llm.Settings.from_env("claude-opus-5-5")
-        settings.base_url = f"http://127.0.0.1:{server.server_address[1]}"
-        model = llm.AnthropicModel(settings, key="sk-ant-test")
-        verdict = model.check()
-        check("check() asks the endpoint what it has",
-              verdict.get("ok") is True and "claude-opus-5-5" in verdict.get("models", []),
-              json.dumps(verdict)[:70])
-
-        reply = model.respond(instructions="INSTR", tools=agent_tools.schemas(),
-                              items=[llm.user_message("design a motor")])
-        body = seen["body"]
+        model = fake.model()
+        reply = model.respond(instructions="INSTR", tools=tools, items=ask)
+        body, sent = fake.requests[0], fake.headers[0]
         check("the key goes in x-api-key, not a bearer header",
-              seen["key"] == "sk-ant-test", str(seen["key"]))
+              sent.get("x-api-key") == "sk-ant-test" and "authorization" not in sent)
         check("and the API version is declared",
-              seen["version"] == llm.ANTHROPIC_VERSION, str(seen["version"]))
-        check("max_tokens is sent, because the API requires it",
-              int(body.get("max_tokens", 0)) > 0, str(body.get("max_tokens")))
-        # Without a stored thread every turn resends the prefix, so the cache
-        # breakpoints are what make a long campaign affordable rather than
-        # merely possible.
-        check("the instructions are a cache breakpoint",
-              body["system"][0].get("cache_control") == {"type": "ephemeral"},
+              sent.get("anthropic-version") == llm.ANTHROPIC_VERSION)
+        check("thinking is adaptive, never a token budget",
+              body["thinking"] == {"type": "adaptive", "display": "updates"},
+              str(body.get("thinking")))
+        check("and the effort dial goes where the API reads it",
+              body["output_config"] == {"effort": llm.DEFAULT_EFFORT},
+              str(body.get("output_config")))
+        check("the reply is streamed", body.get("stream") is True)
+        check("a declined turn has somewhere to go",
+              body.get("fallbacks") == "default"
+              and llm.FALLBACK_BETA in sent.get("anthropic-beta", ""),
+              sent.get("anthropic-beta", ""))
+        check("progress updates are asked for by their beta",
+              llm.UPDATES_BETA in sent.get("anthropic-beta", ""))
+        check("the instructions are cached for an hour",
+              body["system"][0].get("cache_control") == {"type": "ephemeral", "ttl": "1h"},
               str(body["system"][0].get("cache_control")))
-        check("and so is the end of the tool table",
-              any(tool.get("cache_control") for tool in body["tools"]),
-              "no breakpoint after the tools")
+        check("so is the tool table",
+              any(t.get("cache_control", {}).get("ttl") == "1h" for t in body["tools"]))
+        check("and the growing conversation has its own breakpoint",
+              body.get("cache_control") == {"type": "ephemeral"})
         check("web search is asked for as a server tool",
               any(str(t.get("type", "")).startswith("web_search") for t in body["tools"]))
-        check("effort becomes a thinking budget",
-              body.get("thinking", {}).get("budget_tokens")
-              == llm.AnthropicModel.THINKING[llm.DEFAULT_EFFORT],
-              str(body.get("thinking")))
 
-        check("the reply is read into the shape the loop already reads",
-              reply["text"] == "Measuring it."
-              and [c["name"] for c in reply["calls"]] == ["measure_structure"]
-              and reply["calls"][0]["arguments"] == '{"file": "ring.pdb"}',
-              json.dumps(reply["calls"])[:70])
-        check("a hosted search is counted", reply["searches"] == 1, str(reply["searches"]))
+        check("a streamed reply is put back together",
+              reply["text"] == "Starting."
+              and reply["calls"] == [{"call_id": "tu_1", "name": "measure_structure",
+                                      "arguments": '{"file": "ring.pdb"}'}],
+              json.dumps([reply["text"], reply["calls"]])[:90])
+        check("a progress update is separated from the reasoning",
+              reply["updates"] == ["Measuring the ring."], str(reply["updates"]))
         check("cache hits are reported as cached tokens",
-              reply["usage"]["cached"] == 900 and reply["usage"]["input"] == 910,
-              json.dumps(reply["usage"]))
-        check("and `stored` is False, so the loop replays the log",
-              reply["stored"] is False)
-    finally:
-        server.shutdown()
+              reply["usage"]["cached"] == 900 and reply["usage"]["input"] == 910
+              and reply["usage"]["output"] == 40, json.dumps(reply["usage"]))
+        check("the turn can be continued",
+              reply["stored"] is True and reply["thread"]["id"] == "msg_1")
 
-    # Extended thinking has rules about being handed back its own blocks beside
-    # tool calls, and the log does not keep them. Rather than guess which turns
-    # are safe, it is sent and dropped if the endpoint objects -- by the path
-    # that already existed for web_search.
-    model = llm.AnthropicModel(llm.Settings.from_env("claude-opus-5-5"), key="k")
-    for message, want in (("expected `thinking` block", "thinking"),
-                          ("web_search_20250305 unsupported", "web_search"),
-                          ("cache_control not available", "prompt_caching")):
-        body = {"system": [{"type": "text", "text": "i",
-                            "cache_control": {"type": "ephemeral"}}],
-                "thinking": {"type": "enabled", "budget_tokens": 8192},
-                "tools": [{"name": "x", "input_schema": {},
-                           "cache_control": {"type": "ephemeral"}},
-                          {"type": "web_search_20250305", "name": "web_search"}]}
-        check(f"a refusal naming {want} drops {want}",
-              model._drop_unsupported(message, body) == want,  # noqa: SLF001
-              model._drop_unsupported(message, body))          # noqa: SLF001
+        # The next turn: the whole point of keeping a thread.
+        big = "x" * 5000
+        second = model.respond(
+            instructions="INSTR", tools=tools, previous_id=reply["id"],
+            thread=reply["thread"],
+            items=[llm.user_message("and be quick"), llm.function_output("tu_1", big)])
+        sent = fake.requests[1]["messages"]
+        check("the earlier turns are sent exactly as they happened",
+              sent[:2] == reply["thread"]["messages"]
+              and [b.get("signature") for b in sent[1]["content"] if b["type"] == "thinking"]
+              == ["sig-1", "sig-2"],
+              json.dumps(sent[1])[:90])
+        check("tool results come first, whole, ahead of what a person typed",
+              [b["type"] for b in sent[2]["content"]] == ["tool_result", "text"]
+              and sent[2]["content"][0]["content"] == big,
+              str([b["type"] for b in sent[2]["content"]]))
+        check("and the thread grows rather than being rewritten",
+              len(second["thread"]["messages"]) == 4
+              and len(reply["thread"]["messages"]) == 2,
+              f"{len(second['thread']['messages'])} turns")
+
+        for label, thread in (("missing", None), ("someone else's", {"id": "msg_9",
+                                                                     "messages": sent})):
+            gone = False
+            try:
+                model.respond(instructions="I", tools=tools, previous_id="msg_1",
+                              items=ask, thread=thread)
+            except llm.LlmThreadGone:
+                gone = True
+            check(f"a thread that is {label} sends the caller to the log", gone)
+    finally:
+        fake.stop()
+
+    # ------------------------------------------------- when it goes wrong
+    fake = FakeClaude([(400, "messages.1.content.0: `thinking` or `redacted_thinking` blocks "
+                             "in the latest assistant message cannot be modified.")])
+    try:
+        model = fake.model()
+        held = {"id": "msg_1", "messages": llm.to_messages(ask) + [
+            {"role": "assistant", "content": [_THOUGHT, _CALL]}]}
+        gone = False
+        try:
+            model.respond(instructions="I", tools=tools, previous_id="msg_1", thread=held,
+                          items=[llm.function_output("tu_1", "{}")])
+        except llm.LlmThreadGone:
+            gone = True
+        check("a thread the API will not take is replayed, not failed", gone)
+        check("and thinking is not switched off on the way",
+              model.settings.dropped == [] and len(fake.requests) == 1,
+              str(model.settings.dropped))
+    finally:
+        fake.stop()
+
+    fake = FakeClaude([
+        (400, "adaptive thinking is not supported on this model"),
+        (400, "This model does not support the effort parameter."),
+        {"content": [{"type": "text", "text": "ok"}]},
+    ])
+    try:
+        model = fake.model("claude-haiku-4-5")
+        reply = model.respond(instructions="I", tools=tools, items=ask)
+        check("an older model loses the parameters it does not have, and answers",
+              reply["text"] == "ok"
+              and model.settings.dropped == ["thinking", "effort"],
+              str(model.settings.dropped))
+        check("and is never sent what only newer models take",
+              "fallbacks" not in fake.requests[0]
+              and "anthropic-beta" not in fake.headers[0])
+    finally:
+        fake.stop()
+
+    paused = {"type": "server_tool_use", "id": "st_1", "name": "web_search",
+              "input": {"query": "c3 rotor"}}
+    fake = FakeClaude([
+        {"content": [paused], "stop_reason": "pause_turn"},
+        {"content": [{"type": "web_search_tool_result", "tool_use_id": "st_1", "content": []},
+                     {"type": "text", "text": "Found "},
+                     {"type": "text", "text": "it."}]},
+    ])
+    try:
+        reply = fake.model().respond(instructions="I", tools=tools, items=ask)
+        check("a paused search is resumed with what it had",
+              len(fake.requests) == 2
+              and fake.requests[1]["messages"][-1]["content"][0]["type"] == "server_tool_use",
+              f"{len(fake.requests)} requests")
+        check("and reads as one turn, counted once, cited text unbroken",
+              reply["searches"] == 1 and reply["text"] == "Found it."
+              and reply["usage"]["output"] == 80, json.dumps(reply["text"]))
+    finally:
+        fake.stop()
+
+    fake = FakeClaude([{"content": [], "stop_reason": "refusal",
+                        "stop_details": {"type": "refusal", "category": "bio",
+                                         "explanation": "Declined."}}])
+    try:
+        said = ""
+        try:
+            fake.model().respond(instructions="I", tools=tools, items=ask)
+        except llm.LlmError as error:
+            said = str(error)
+        check("a refusal is said plainly, with its category, not shown as silence",
+              "declined" in said and "bio" in said, said[:80])
+    finally:
+        fake.stop()
+
+    fake = FakeClaude([{"content": [
+        _THOUGHT,
+        {"type": "fallback", "from": {"model": "claude-opus-5-5"},
+         "to": {"model": "claude-opus-4-8"}},
+        {"type": "text", "text": "Carrying on."}, _CALL], "stop_reason": "tool_use"}])
+    try:
+        reply = fake.model().respond(instructions="I", tools=tools, items=ask)
+        kept = [b["type"] for b in reply["thread"]["messages"][-1]["content"]]
+        check("a turn another model finished says which",
+              reply["notices"] and "claude-opus-4-8" in reply["notices"][0],
+              str(reply["notices"]))
+        check("and the replaced model's reasoning is not sent back",
+              kept == ["fallback", "text", "tool_use"], str(kept))
+    finally:
+        fake.stop()
+
+    fake = FakeClaude([
+        {"content": [_CALL], "stop_reason": "max_tokens"},
+        {"content": [{"type": "text", "text": "half"}], "cut": True},
+        {"content": [{"type": "text", "text": "whole"}]},
+        {"content": [{"type": "tool_use", "id": "tu_2", "name": "measure_structure",
+                      "input": {}, "raw": '{"file": "ri'}], "stop_reason": "tool_use"},
+    ])
+    try:
+        model = fake.model()
+        reply = model.respond(instructions="I", tools=tools, items=ask)
+        check("a call cut off half way is not run, and nothing is carried forward",
+              reply["calls"] == [] and reply["truncated"] and reply["stored"] is False
+              and reply["thread"] is None, json.dumps(reply["calls"]))
+        reply = model.respond(instructions="I", tools=tools, items=ask)
+        check("a stream that stops early is asked for again",
+              reply["text"] == "whole" and len(fake.requests) == 3, reply["text"])
+        reply = model.respond(instructions="I", tools=tools, items=ask)
+        check("arguments that do not parse reach the loop as written",
+              reply["calls"][0]["arguments"] == '{"file": "ri',
+              reply["calls"][0]["arguments"])
+    finally:
+        fake.stop()
+
+    fake = FakeClaude([(400, "Your credit balance is too low to access the Anthropic API.")])
+    try:
+        said = ""
+        try:
+            fake.model().respond(instructions="I", tools=tools, items=ask)
+        except llm.LlmError as error:
+            said = str(error)
+        check("an empty balance says where to look",
+              "platform.claude.com/settings/billing" in said, said[:80])
+    finally:
+        fake.stop()
+
+    # ------------------------------------------------- what the key has
+    fake = FakeClaude([])
+    try:
+        verdict = fake.model().check()
+        check("check() asks for every model, not the first page of twenty",
+              fake.gets[0].endswith("/models?limit=1000"), fake.gets[0])
+        check("and keeps the API's newest-first order",
+              verdict.get("ok") is True
+              and verdict["models"] == ["claude-sonnet-5-5", "claude-opus-5-5",
+                                        "claude-haiku-4-5"], str(verdict.get("models")))
+        check("an alias that is not in the list still passes",
+              fake.model("claude-alias").check().get("ok") is True)
+        missing = fake.model("claude-nope").check()
+        check("a model the key does not have is still refused, with what it has",
+              missing.get("ok") is False and "claude-opus-5-5" in missing.get("why", ""),
+              str(missing.get("why"))[:80])
+    finally:
+        fake.stop()
+
+    # ------------------------------------------------- each provider's dial
+    check("claude's dial goes higher than openai's and does not go to none",
+          llm.clamp_effort("max", "openai") == "high"
+          and llm.clamp_effort("none", "anthropic") == "low"
+          and llm.clamp_effort("xhigh", "anthropic") == "xhigh")
+    names = ("PROTEINCAD_ANTHROPIC_KEY", "ANTHROPIC_API_KEY", "PROTEINCAD_ANTHROPIC_KEY_FILE",
+             "PROTEINCAD_OPENAI_KEY", "OPENAI_API_KEY", "PROTEINCAD_OPENAI_KEY_FILE",
+             "PROTEINCAD_AGENT_KEY", "PROTEINCAD_AGENT_KEY_FILE", "PROTEINCAD_AGENT_MODEL")
+    saved = {name: os.environ.pop(name, None) for name in names}
+    try:
+        check("with no keys the default is what it was",
+              llm.Settings.from_env().model == llm.DEFAULT_MODEL)
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-x"
+        check("with only an anthropic key the default is claude",
+              llm.Settings.from_env().model == llm.ANTHROPIC_DEFAULT_MODEL,
+              llm.Settings.from_env().model)
+        os.environ["OPENAI_API_KEY"] = "sk-x"
+        check("with both keys it is unchanged",
+              llm.Settings.from_env().model == llm.DEFAULT_MODEL)
+    finally:
+        for name, value in saved.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+
+def test_claude_campaign():
+    section("a whole campaign on claude")
+    from proteincad import llm
+    from proteincad.agent import AgentStore
+
+    fake = FakeClaude([
+        {"content": [_THOUGHT, _SAID,
+                     {"type": "tool_use", "id": "tu_1", "name": "landscape_backends",
+                      "input": {}}], "stop_reason": "tool_use"},
+        {"content": [{"type": "text", "text": "geometric is available"}]},
+        {"content": [{"type": "text", "text": "that one"}]},
+    ])
+    harness = Harness([], PROTEINCAD_AGENT_MODEL="", PROTEINCAD_AGENT_BASE_URL=fake.base_url,
+                      PROTEINCAD_ANTHROPIC_KEY="sk-ant-test")
+    try:
+        harness.agents.set_model("claude-opus-5-5")
+        campaign = harness.agents.start("what can you score with")
+        harness.wait(campaign, seconds=30)
+        check("the campaign finishes its turn", campaign.state["status"] == "idle",
+              f"{campaign.state['status']} {campaign.state.get('error')}")
+        result = fake.requests[1]["messages"][-1]["content"][0]
+        check("the model is shown the whole result of its own call",
+              result["type"] == "tool_result" and "characters>" not in result["content"]
+              and len(result["content"]) > 50, result.get("content", "")[:80])
+        kinds = [event["type"] for event in campaign.events()]
+        check("its progress update is in the record", "update" in kinds, str(kinds))
+        check("the conversation is on disk, and not in what the panel polls",
+              (campaign.dir / "thread.json").is_file()
+              and "sig-1" not in json.dumps(campaign.to_dict()))
+
+        harness.agents.message(campaign, "and which would you use?")
+        harness.wait(campaign, seconds=30)
+        messages = fake.requests[2]["messages"]
+        check("a follow-up continues that conversation",
+              len(messages) == 5 and messages[1]["content"][0].get("signature") == "sig-1",
+              f"{len(messages)} turns")
+
+        # A restart. The remembered model has to come back as a Claude model,
+        # not as a Claude name on the OpenAI class.
+        again = AgentStore(harness.agents.dir)
+        check("a remembered claude model is still driven as claude after a restart",
+              isinstance(again.model, llm.AnthropicModel)
+              and again.model.settings.model == "claude-opus-5-5",
+              f"{type(again.model).__name__} {again.model.settings.model}")
+        check("and offers claude's efforts",
+              again.status()["efforts"] == list(llm.ANTHROPIC_EFFORTS),
+              str(again.status()["efforts"]))
+    finally:
+        harness.close()
+        fake.stop()
+
+
+def test_queued_message_survives():
+    section("a message sent while a tool runs")
+    from proteincad.agent import Agent
+    from proteincad import llm
+
+    harness = Harness([{"text": "hello"}])
+    try:
+        campaign = harness.agents.start("hello")
+        harness.wait(campaign, seconds=30)
+        campaign.state["batch"] = [{"call_id": "c1", "name": "x", "arguments": "{}",
+                                    "output": "{}"}]
+        campaign.state["unsent"] = [llm.user_message("also do this")]
+        Agent(campaign, harness.context, harness.agents.model)._finish_batch()  # noqa: SLF001
+        check("it is sent after the results rather than replaced by them",
+              [item["type"] for item in campaign.state["unsent"]]
+              == ["function_call_output", "message"],
+              str(campaign.state["unsent"])[:80])
+    finally:
+        harness.close()
 
 
 def test_model_list_is_whole():
@@ -863,14 +1211,145 @@ def test_headless():
           _shell_why or f"CN {_shell.get('coordination_number')}, "
                         f"BVS {_shell.get('bond_valence_sum')}")
 
+    # A fourth reader, asking a different question of the same two files: not
+    # whether the site is right, but how a design built on it would be TESTED,
+    # with the binding and the motion measured as one event. Real geometry, and
+    # ONE state -- these two files are the same backbone with and without the
+    # ion -- so the honest answer is that nothing separates, and that is what is
+    # asserted. A separable pair is checked against a synthetic hinge in
+    # tools/check.mjs, which says in its labels that it is synthetic.
+    _states = [{"name": "holo", "structure": {"text": _holo, "name": "holo.pdb"}},
+               {"name": "apo", "structure": {"text": _apo, "name": "apo.pdb"}}]
+    _samples = [{"condition": "calcium", "expect": "holo", "name": f"ca-{n}",
+                 "structure": {"text": _holo, "name": f"h{n}.pdb"}} for n in (1, 2, 3)]
+    _samples += [{"condition": "no calcium", "expect": "apo", "name": f"apo-{n}",
+                  "structure": {"text": _apo, "name": f"a{n}.pdb"}} for n in (4, 5, 6)]
+    _plan, _plan_why = _tried(lambda: headless.coupling_plan(
+        _states, _samples, ion="CA", across="resi 1-24", hold_still="resi 1-24",
+        r0=54, reach=10, kd_tolerance_fold=3))
+    check("reader four: coupling_plan reads the same site, and which lobe holds it",
+          _plan.get("shell", {}).get("coordination_number") == 6
+          and _plan.get("shell", {}).get("spans") is True
+          and _plan.get("states", {}).get("holo") == "holo",
+          _plan_why or str(_plan.get("shell", {}).get("donors_inside")))
+    check("and it separates nothing, because these two files are one state twice",
+          _plan.get("candidates", {}).get("separable_pairs") == 0
+          and all(pair.get("separable") is not True for pair in _plan.get("pairs", [])),
+          _plan_why or str(_plan.get("candidates")))
+    check("the donor mutant names the substitution and what no mutation removes",
+          [row["substitution"] for row in _plan.get("mutant", {}).get("donors", [])
+           if row["residue_name"] == "ASP"] == ["ASN", "ASN", "ASN"]
+          and _plan.get("mutant", {}).get("not_removable") == ["A26"],
+          _plan_why or str(_plan.get("mutant", {}).get("not_removable")))
+    check("and claims nothing about what the mutant would do",
+          "PRE-REGISTERED PREDICTION" in _plan.get("mutant", {}).get("claims_nothing", ""),
+          _plan_why)
+    check("every bench control comes back required_not_run, with no verdict of its own",
+          len(_plan.get("controls", [])) == 7
+          and {row["status"] for row in _plan.get("controls", [])} == {"required_not_run"}
+          and all(set(row) == {"control", "question", "method", "status"}
+                  for row in _plan.get("controls", [])),
+          _plan_why or str([row.get("status") for row in _plan.get("controls", [])]))
+    check("the decision rule is unevaluated and carries the tolerance it was given",
+          _plan.get("decision_rule", {}).get("evaluated") is False
+          and any("3-fold" in line
+                  for line in _plan.get("decision_rule", {}).get("all_of", [])),
+          _plan_why)
+    check("and the reply says it is a checklist rather than a validated protocol",
+          any("CHECKLIST FOR A BENCH SCIENTIST" in line
+              for line in _plan.get("not_computed", []))
+          and any("NO POPULATIONS" in line for line in _plan.get("not_computed", [])),
+          _plan_why)
+    # The three numbers with no default: the PIPE must pass them through
+    # untouched, because a default inserted on this side would be a refusal the
+    # browser agent does not make.
+    for _key, _wanted in (("r0", "NO DEFAULT"), ("reach", "NO DEFAULT"),
+                          ("kd_tolerance_fold", "acceptance criterion"),
+                          ("across", "ONE SIDE"), ("hold_still", "control pair comes out of")):
+        _args = {"ion": "CA", "across": "resi 1-24", "hold_still": "resi 1-24",
+                 "r0": 54, "reach": 10, "kd_tolerance_fold": 3}
+        _args.pop(_key)
+        _gone, _gone_why = _tried(lambda a=_args: headless.coupling_plan(_states, _samples, **a))
+        check(f"a missing `{_key}` is refused through the pipe, by name",
+              not _gone and _wanted in _gone_why, _gone_why[:100] or "it ran")
+    _named, _named_why = _tried(lambda: headless.coupling_plan(
+        _states, _samples, ion="CA", across="resi 1-24", hold_still="resi 1-24",
+        r0="Cy3/Cy5", reach=10, kd_tolerance_fold=3))
+    check("and a dye pair named instead of measured is refused, with the reason",
+          not _named and "ships no dye table" in _named_why, _named_why[:100] or "it ran")
+
+    # The strain check, on the same two files. Real geometry with real side
+    # chains, and the canonical backends asked on the Python side -- which is
+    # the only side that can ask them, since the core runs in node.
+    from proteincad import landscape
+    from proteincad import stereo as stereo_backends
+
+    _rows = stereo_backends.backends()
+    check("both canonical backends are reported absent, each with its own command",
+          [row["id"] for row in _rows] == ["probe", "rosetta"]
+          and not any(row["available"] for row in _rows)
+          and _rows[1]["how_to_install"] == "python3 -m proteincad.landscape setup-rosetta",
+          str([(row["id"], row["available"]) for row in _rows]))
+    check("and neither has ever run here, which the rows say rather than imply",
+          all(row["has_ever_run_here"] is False for row in _rows))
+    check("the clashscore backend refuses by name, and substitutes nothing",
+          stereo_backends.clashscore("")["available"] is False
+          and "clashscore" not in stereo_backends.clashscore(""),
+          str(stereo_backends.clashscore("").get("why", ""))[:60])
+    check("the Rosetta backend refuses with the same answer the landscape gives",
+          stereo_backends.rosetta_report("")["available"] is False
+          and landscape.pyrosetta_ready()[0] is False
+          and landscape.RosettaScorer().available()[0] is False)
+
+    _strain, _strain_why = _tried(lambda: headless.stereochemistry(
+        _cam, name="cam.pdb", backends=_rows,
+        interface={"between": "resi 1-75", "and": "resi 82-146"}))
+    check("strain, overlaps and buried unsats come back for a real structure",
+          _strain.get("torsions", {}).get("counts", {}).get("eclipsed_chi1") == 21
+          and _strain.get("overlaps", {}).get("count", 0) > 0
+          and _strain.get("buried_unsatisfied_polars", {}).get("counts", {}).get("buried", 0) > 100,
+          _strain_why or str(_strain.get("torsions", {}).get("counts")))
+    check("the calciums are excluded from the overlaps rather than read as clashes",
+          _strain.get("structure", {}).get("ions_excluded_from_overlaps") == 4
+          and all("Ca" not in pair["elements"]
+                  for pair in _strain.get("overlaps", {}).get("worst", [])),
+          _strain_why)
+    check("the interface says which polars are buried by the closure itself",
+          _strain.get("buried_unsatisfied_polars", {}).get("at_the_interface", {})
+          .get("buried_by_the_closure", 0) > 0, _strain_why)
+    check("the backends the Python side asked come back in the reply, still absent",
+          [row["id"] for row in _strain.get("backends", [])] == ["probe", "rosetta"]
+          and not any(row["available"] for row in _strain.get("backends", [])),
+          _strain_why)
+    # No FIELD is one of those, which is the claim. The words themselves appear
+    # in the notes and in `not_computed`, where they are being denied, and a
+    # test that banned them there would ban the denial.
+    _said = json.dumps(_strain).lower()
+    check("no field in it is a clashscore or an outlier count, and the denial is there",
+          '"clashscore"' not in _said and '"ramachandran"' not in _said
+          and "outlier" not in str(list(_strain.get("torsions", {}).keys()))
+          and "NO CLASHSCORE" in (_strain.get("not_computed") or [""])[0],
+          _strain_why)
+
     _placer, _placer_why = _tried(lambda: validate_spec(build_placer_spec_for_text(
         _holo, "holo.pdb", {"predictLigand": ["CA"]},
         {"mode": "ligand", "model": "placer"})))
-    check("reader two: the spec score_site builds for that ligand validates",
-          _placer.get("mode") == "ligand"
-          and (_placer.get("site") or {}).get("predictLigand") == ["CA"]
-          and _placer.get("subject", {}).get("pdb", "").count("HETATM") == 1,
-          _placer_why or str((_placer.get("site") or {}).get("predictLigand")))
+    # This used to assert the opposite: that the spec for re-placing the ion
+    # validates. It did, and the answer it bought was a prmsd of 0.2 wherever the
+    # atom was -- upstream nudges a lone atom -- so it is refused now, by name,
+    # at the place every route to PLACER passes through.
+    check("reader two: PLACER's `ligand` protocol refuses that lone ion, by name",
+          not _placer and "A-CA-301 is a single atom" in _placer_why
+          and "0.2" in _placer_why, _placer_why[:120])
+    check("and points at the residues that hold it, nearest first, with the protocol to use",
+          "`pocket`" in _placer_why and "`A-20-ASP`" in _placer_why
+          and _placer_why.index("`A-20-ASP`") < _placer_why.index("`A-22-ASP`"),
+          _placer_why[120:260])
+    _pocket, _pocket_why = _tried(lambda: validate_spec(build_placer_spec_for_text(
+        _holo, "holo.pdb", {"targetRes": "A-20"}, {"mode": "pocket", "model": "placer"})))
+    check("and the `pocket` spec it points at, on one of those residues, validates",
+          _pocket.get("mode") == "pocket"
+          and (_pocket.get("site") or {}).get("targetRes") == "A-20", _pocket_why)
 
     _rfd3, _rfd3_why = _tried(lambda: validate_spec(headless.spec(
         _holo, name="holo.pdb", engine="rfdiffusion3", mode="enzyme",
@@ -918,6 +1397,23 @@ def test_headless():
     check("a placement that clashes is refused through the pipe, naming the atom",
           "A20 ASP OD1 at 1.69 A" in _refused and "floor 1.71" in _refused,
           _refused[:70])
+    # A typed point that misses says where the room is, and that point works when
+    # sent back -- the part a host that drops `position` would hide, since the
+    # refusal and the retry both depend on it arriving.
+    _missed = ""
+    try:
+        headless.place_ion(_apo, name="apo.pdb", ion="ZN", position=[-2.4, 37, 30.3])
+    except headless.HeadlessError as error:
+        _missed = str(error)
+    _way = re.search(r"nearest clear point is \[([-\d., ]+)\], ([\d.]+) A from the one you gave",
+                     _missed)
+    check("a typed position that clashes is refused through the pipe with the nearest clear point",
+          "A13 LYS CG at 2.42 A (floor 2.5)" in _missed and _way is not None, _missed[:90])
+    _retry, _retry_why = _tried(lambda: headless.place_ion(
+        _apo, name="apo.pdb", ion="ZN",
+        position=[float(v) for v in _way.group(1).split(",")] if _way else [0, 0, 0]))
+    check("and that point is accepted when it is sent back",
+          (_retry.get("ion") or {}).get("label") == "A-ZN-301", _retry_why or _missed[:60])
     picked = headless.select(text, "chain A and resi 59-62", name="1ubq.pdb")
     check("a selection expression resolves",
           picked["residues"] == 4 and picked["labels"] == ["A59", "A60", "A61", "A62"])
@@ -1197,6 +1693,67 @@ def test_panel_is_mounted():
           and not re.search(r"[?&](api_?key|key)=", llm_js))
     tools_js = (agent_dir / "tools.js").read_text()
     check("and no tool can read it", "key.js" not in tools_js)
+    # The one place a key may go to proteinCAD's own API, and the one file that
+    # may name the route. If a tool, the loop or the core could reach it, a
+    # prompt could ask for the key back.
+    for source in sources:
+        body = source.read_text()
+        named = "account/keys" in body
+        check(f"{source.name} " + ("is the one that names the account route"
+                                   if source.name == "hosted.js"
+                                   else "does not name the account route"),
+              named == (source.name == "hosted.js"))
+    # By what a file imports and calls, not by what its comments say: llm.js
+    # explains where the key rests, and should be free to name key.js to do it.
+    for name in ("tools.js", "core.js", "loop.js", "llm.js"):
+        body = (agent_dir / name).read_text()
+        check(f"{name} cannot reach the account's keys",
+              not re.search(r"from\s+['\"]\./key\.js['\"]", body)
+              and not re.search(r"\b(accountKeys|saveKey|forgetKey|promote)\s*\(", body))
+    # Campaigns kept with the account follow the same rule as keys, for a
+    # different reason: a campaign is what the agent works in, so the agent must
+    # not be able to write to the account's copy by any route but the person's.
+    # Only hosted.js names the routes, and the agent's own code never imports the
+    # mirror -- store.js is handed one, and calls it, without knowing what it is.
+    for source in sources:
+        body = source.read_text()
+        named = bool(re.search(r"account/(campaigns|prefs)", body))
+        check(f"{source.name} " + ("is the one that names the campaign routes"
+                                   if source.name == "hosted.js"
+                                   else "does not name the campaign routes"),
+              named == (source.name == "hosted.js"))
+    for name in ("tools.js", "core.js", "loop.js", "llm.js", "scans.js"):
+        body = (agent_dir / name).read_text() if (agent_dir / name).is_file() else ""
+        check(f"{name} cannot reach the mirror",
+              not re.search(r"from\s+['\"]\./(sync|hosted)\.js['\"]", body)
+              and "accountCampaigns" not in body)
+    sync_js = (agent_dir / "sync.js").read_text()
+    check("sync.js cannot name a key, a sign-in or the store the keys live in",
+          not re.search(r"from\s+['\"]\./key\.js['\"]|account/keys|\.key\.|accountKeys",
+                        sync_js))
+    # The same list is kept in two places, because each side has to refuse on its
+    # own what the other might send. They must not drift.
+    api_py = (ROOT / "proteincad" / "cloud_api.py").read_text()
+    server_names = re.findall(r'"(proteincad\.[a-z.]+)"',
+                              re.search(r"PREF_NAMES\s*=\s*\(([^)]*)\)", api_py).group(1))
+    server_prefix = re.findall(r'"(proteincad\.[A-Za-z.]+\.)"',
+                               re.search(r"PREF_PREFIXES\s*=\s*\(([^)]*)\)", api_py).group(1))
+    page_names = re.findall(r"'(proteincad\.[a-z.]+)'",
+                            re.search(r"PREF_NAMES\s*=\s*\[([^\]]*)\]", sync_js).group(1))
+    page_prefix = re.findall(r"'(proteincad\.[A-Za-z.]+\.)'",
+                             re.search(r"PREF_PREFIXES\s*=\s*\[([^\]]*)\]", sync_js).group(1))
+    check("the page and the API agree on which settings travel",
+          sorted(server_names) == sorted(page_names) and sorted(server_prefix) == sorted(page_prefix),
+          f"{server_names} {server_prefix} / {page_names} {page_prefix}")
+    check("and none of them is a key or a sign-in",
+          not any(re.search(r"key|token|session|secret|password", name)
+                  for name in server_names + server_prefix))
+    check("the page and the API agree on how large an object may be",
+          re.search(r"MAX_OBJECT_BYTES\s*=\s*25\s*\*\s*1024\s*\*\s*1024", sync_js)
+          and re.search(r"MAX_OBJECT_BYTES\s*=\s*25\s*\*\s*1024\s*\*\s*1024", api_py))
+    schema_text = (ROOT / "web" / "agent-tools.json").read_text()
+    check("and no tool is offered that reads or writes a key",
+          not re.search(r"account/keys|\bapi_key\b|\bsave_key\b", schema_text))
 
     # The prompt and the tool table are generated from the Python, so the
     # hosted agent cannot quietly become a different agent.
@@ -1775,7 +2332,7 @@ def test_replay():
         check("an expired thread is replayed rather than failed",
               campaign.state["status"] == "idle", campaign.state["status"])
         check("and the campaign says so in its log",
-              any("expired" in (e.get("text") or "") for e in campaign.events()))
+              any("replaying" in (e.get("text") or "") for e in campaign.events()))
         replayed = harness.provider.requests[-1]
         check("the replay carried the whole conversation",
               len(replayed.get("input", [])) >= 4
@@ -1856,6 +2413,123 @@ def test_cancel():
         harness.agents.message(campaign, "carry on")
         check("saying something restarts it",
               campaign.state["status"] != CANCELLED, campaign.state["status"])
+    finally:
+        harness.close()
+
+
+def test_delete_campaign():
+    """A person can delete a campaign, and nothing but that campaign goes.
+
+    There was no way to: the folder under `data/agents/` was the only copy and
+    the only remedy was `rm -r` on an id. The two things worth getting right are
+    the ones that lose data -- deleting one that is still being written, which
+    puts half of it back, and deleting more than was asked.
+    """
+    section("a campaign can be deleted")
+    import threading
+    from proteincad.api import DEFAULT, Request, ApiError
+    from proteincad.agent_tools import ToolError
+
+    harness = Harness([{"text": "idle"}] * 4)
+    try:
+        def call(method, path, body=None):
+            request = Request(method=method, path=path, query={},
+                              body=json.dumps(body).encode() if body is not None else b"",
+                              context=harness.context)
+            return DEFAULT.dispatch(request)
+
+        def status_of(method, path, body=None):
+            try:
+                call(method, path, body)
+            except ApiError as error:
+                return error.status, str(error)
+            return 200, ""
+
+        keep = harness.agents.start("a campaign that stays -- mock dry run")
+        harness.wait(keep, seconds=30)
+        keep.write_file("stays.pdb", "ATOM\n")
+        keep.add_artifact("stays_result.pdb", "ATOM\n", {"note": "kept"})
+        gone = harness.agents.start("a campaign that goes -- mock dry run")
+        harness.wait(gone, seconds=30)
+        gone.write_file("ring.pdb", "ATOM\n")
+        gone.write_file("ring2.pdb", "ATOM\n")
+        gone.add_artifact("ring_result.pdb", "ATOM\n", {"note": "diagnostic"})
+        gone.add_note("lesson", "the pore closes at 8 A")
+        folder = harness.agents.dir / gone.state["id"]
+        other = harness.agents.dir / keep.state["id"]
+
+        # while a thread is behind it, nothing is removed
+        release = threading.Event()
+        worker = threading.Thread(target=release.wait, daemon=True)
+        worker.start()
+        harness.agents.threads[gone.state["id"]] = worker
+        code, why = status_of("POST", f"/api/agent/{gone.state['id']}/delete")
+        check("a campaign that is working is refused, with a way forward",
+              code == 400 and "stop it first" in why.lower(), f"{code} {why}")
+        check("and nothing was removed", folder.is_dir() and (folder / "campaign.json").is_file())
+        release.set()
+        worker.join()
+        harness.agents.threads.pop(gone.state["id"], None)
+
+        answer = json.loads(call("POST", f"/api/agent/{gone.state['id']}/delete").body)
+        check("deleting says what went", answer["deleted"] == gone.state["id"]
+              and answer["results"] == 1 and answer["files"] == 2 and answer["notes"] == 1,
+              json.dumps(answer))
+        check("the folder is gone", not folder.exists())
+        listed = [row["id"] for row in harness.agents.list()]
+        check("it is no longer listed, and the other still is",
+              gone.state["id"] not in listed and keep.state["id"] in listed, str(listed))
+        check("asking for it is a 404, and so is saying something to it",
+              status_of("GET", f"/api/agent/{gone.state['id']}")[0] == 404
+              and status_of("POST", f"/api/agent/{gone.state['id']}/message",
+                            {"text": "hi"})[0] == 404)
+        check("deleting it twice is a 404, not a crash",
+              status_of("POST", f"/api/agent/{gone.state['id']}/delete")[0] == 404)
+        check("the other campaign is untouched",
+              (other / "files" / "stays.pdb").is_file()
+              and (other / "artifacts" / "stays_result.pdb").is_file())
+
+        # the agent cannot reach it: no tool deletes, and what was deleted is not
+        # offered by the earlier-campaign tools afterwards
+        from proteincad import agent_tools
+        wipers = [name for name in agent_tools.TOOLS
+                  if any(word in name for word in ("delete", "forget", "remove_campaign"))]
+        check("there is no agent tool that deletes a campaign", not wipers, str(wipers))
+        third = harness.agents.start("what did the others do -- mock dry run")
+        harness.wait(third, seconds=30)
+        context = agent_tools.ToolContext(
+            config=harness.context.config, jobs=harness.context.jobs,
+            scans=harness.context.scans, campaign=third, note=third.add_note)
+        offered = [row["campaign"] for row in
+                   agent_tools.run_tool(context, "list_campaigns", {})["campaigns"]]
+        check("an earlier-campaign listing no longer offers the deleted one",
+              gone.state["id"] not in offered and keep.state["id"] in offered, str(offered))
+        refusal = _raises(lambda: agent_tools.run_tool(
+            context, "read_record", {"campaign": gone.state["id"]}))
+        check("and reading it by id says there is no such campaign",
+              isinstance(refusal, ToolError), repr(refusal)[:90])
+
+        # an id that is not a campaign folder is not removed, whatever it points at
+        trap = harness.dir / "not-a-campaign"
+        trap.mkdir()
+        (trap / "campaign.json").write_text("{}")
+        link = harness.agents.dir / "feedfacefeedface"
+        link.symlink_to(trap)
+        from proteincad.agent import Campaign
+        linked = Campaign(link, {"id": "feedfacefeedface"})
+        error = _raises(lambda: harness.agents.delete(linked))
+        check("a link in the store is refused, and what it pointed at survives",
+              isinstance(error, ToolError) and (trap / "campaign.json").is_file(), repr(error))
+        link.unlink()
+
+        # a status left behind by a stopped server is not a reason to keep it for ever
+        stale = harness.agents.start("left thinking by a crash -- mock dry run")
+        harness.wait(stale, seconds=30)
+        stale.state["status"] = "thinking"
+        stale.save()
+        check("a stale 'thinking' with nobody behind it can be deleted",
+              json.loads(call("POST", f"/api/agent/{stale.state['id']}/delete").body)["deleted"]
+              == stale.state["id"])
     finally:
         harness.close()
 
@@ -2211,6 +2885,10 @@ def test_every_tool_runs():
             "inspect_site": {"file": "1ubq.pdb", "site": "chain A"},
             "measure_structure": {"file": "1ubq.pdb"},
             "crop_structure": {"file": "1ubq.pdb", "site": "chain A and resi 44-49"},
+            # Ubiquitin has no ligand, so this is a refusal that names what it does
+            # have -- an answer, which is what this loop asks for.
+            "strip_ligand": {"file": "1ubq.pdb", "ligand": "CA"},
+            "sequence_identity": {"file_a": "1ubq.pdb", "file_b": "1ubq.pdb"},
             "make_backbone": {"length": 24},
             "design_catalogue": {},
             "rfd3_guide": {"topic": "rotor"},
@@ -2232,6 +2910,7 @@ def test_every_tool_runs():
             "record_note": {"text": "a note", "kind": "note"},
             "read_record": {},
             "list_library": {},
+            "list_campaigns": {},
             "scan_landscape": {"file": "1ubq.pdb", "rotor": "A", "axle": "B"},
             "make_ring": {"file": "1ubq.pdb", "repeat": "A", "copies": 4},
             "place": {"file": "1ubq.pdb", "move": "A", "turn": 30},
@@ -2260,6 +2939,24 @@ def test_every_tool_runs():
                 "predictions": [{"condition": "holo", "expect": "closed",
                                  "file": "1ubq.pdb"}],
             },
+            # Ubiquitin has no ion in it and no second state, so this is the
+            # refusal that says the bound state must hold the metal -- an
+            # answer, which is what this loop asks for. The arithmetic runs on
+            # a real pair in test_headless and on a synthetic hinge in
+            # tools/check.mjs.
+            "coupling_plan": {
+                "states": [{"name": "closed", "file": "1ubq.pdb"},
+                           {"name": "open", "file": "1ubq.pdb"}],
+                "predictions": [{"condition": "zinc", "expect": "closed",
+                                 "file": "1ubq.pdb"},
+                                {"condition": "apo", "expect": "open",
+                                 "file": "1ubq.pdb"}],
+                "ion": "ZN", "across": "resi 1-40", "hold_still": "resi 1-40",
+                "r0": 54, "reach": 10, "kd_tolerance_fold": 3,
+            },
+            "stereochemistry": {"file": "1ubq.pdb",
+                                "interface": {"between": "resi 1-40",
+                                              "and": "resi 41-76"}},
             "residue_geometry": {"file": "1ubq.pdb", "limit": 10},
             "measure_interface": {"file": "1ubq.pdb", "between": "A", "and": "A"},
             "merge_structures": {"parts": [{"file": "1ubq.pdb"},
@@ -2302,6 +2999,69 @@ def test_every_tool_runs():
               and made.count("ATOM  ")
                   == context.campaign.read_file("1ubq.pdb").count("ATOM  "),
               f"{made.count('HETATM')} HETATM, {made.count('ATOM  ')} ATOM")
+
+        # `strip_ligand` and `sequence_identity` through the real tools. The same
+        # file tools/check_agent.mjs uses, because these two exist in both agents
+        # and must say the same things: the name a copy gets, the lines it keeps,
+        # and what it refuses.
+        _cam = (Path(__file__).parent / "fixtures" / "calmodulin-1cll.pdb").read_text()
+        context.campaign.write_file("cam.pdb", _cam)
+
+        def _atoms(text, record="ATOM  "):
+            return [line for line in text.split("\n") if line.startswith(record)]
+
+        try:
+            stripped = agent_tools.run_tool(context, "strip_ligand",
+                                            {"file": "cam.pdb", "ligand": "CA"})
+        except ToolError as error:
+            stripped = {"refused": str(error)}
+        holo = (context.campaign.read_file(stripped["file"])
+                if stripped.get("file") and context.campaign.file_path(stripped["file"]).is_file()
+                else "")
+        check("strip_ligand names the copy for what is missing, as the browser agent does",
+              stripped.get("file") == "cam-no-ca.pdb" and stripped.get("from") == "cam.pdb",
+              str(stripped.get("file") or stripped.get("refused")))
+        check("it removed the four calciums and kept every ATOM line, alternate conformers too",
+              len(stripped.get("removed", [])) == 4
+              and _atoms(holo) == _atoms(_cam) and len(_atoms(holo)) == 1133,
+              f"{len(_atoms(holo))} ATOM lines")
+        check("and the reply says the polymer was compared, and how many records",
+              stripped.get("polymer", {}).get("unchanged") is True
+              and stripped.get("polymer", {}).get("atom_records") == 1133,
+              str(stripped.get("polymer")))
+        check("the ethanol and the waters it was not asked about are untouched",
+              [l for l in _atoms(_cam, "HETATM") if l[17:20].strip() != "CA"]
+              == _atoms(holo, "HETATM"), str(stripped.get("still_in_it")))
+        for label, arguments, wanted in (
+                ("a polymer name", {"file": "cam.pdb", "ligand": "ASP"}, "part of the polymer"),
+                ("a ligand that is not there", {"file": "cam.pdb", "ligand": "ZN"}, "no ligand `ZN`"),
+                ("a spelling it cannot read", {"file": "cam.pdb", "ligand": "A149"}, "A-CA-149"),
+                ("no ligand named", {"file": "cam.pdb"}, "Nothing is removed that was not named"),
+                ("its own source's name", {"file": "cam.pdb", "ligand": "CA", "name": "cam.pdb"},
+                 "file this copy is made from")):
+            try:
+                agent_tools.run_tool(context, "strip_ligand", arguments)
+                said = "(it ran)"
+            except ToolError as error:
+                said = str(error)
+            check(f"strip_ligand refuses {label}", wanted in said, said[:90])
+        check("and the source file is as it was", context.campaign.read_file("cam.pdb") == _cam)
+
+        _same = agent_tools.run_tool(context, "sequence_identity",
+                                     {"file_a": "cam.pdb", "file_b": "cam-no-ca.pdb"})
+        check("a holo and the apo made from it share every position",
+              _same.get("identity") == 1 and _same.get("aligned") == 144, str(_same.get("identity")))
+        _mutant = "\n".join(
+            (line[:17] + "ALA" + line[20:]
+             if line.startswith("ATOM  ") and line[22:26].strip() == "18" else line)
+            for line in _cam.split("\n"))
+        context.campaign.write_file("mutant.pdb", _mutant)
+        _point = agent_tools.run_tool(context, "sequence_identity",
+                                      {"file_a": "cam.pdb", "file_b": "mutant.pdb"})
+        _diff = (_point.get("chains") or [{}])[0].get("differences") or []
+        check("one residue changed is 143 of 144, and the reply names where",
+              _point.get("identical") == 143 and len(_diff) == 1 and _diff[0].get("at") == "A18",
+              str(_diff))
 
         for name, entry in agent_tools.TOOLS.items():
             if name in ("search_pdb",):            # would reach the RCSB
@@ -3121,6 +3881,187 @@ def _binder_on_axle() -> str:
     return "\n".join(lines) + "\nEND\n"
 
 
+def test_earlier_campaigns():
+    """The agent can find an earlier campaign, read what it concluded, and build on it.
+
+    Written against the real record on disk: a campaign was started with "look at
+    the previous attempt", and what it could reach was a list of file names. The
+    attempt's own notes -- "diagnostic only, no sequence, not a motor" -- and the
+    job that made each file were all on disk and none of them was offered. And two
+    campaigns each had a `c10_rotor_ring_tm_seq04.pdb`, different files, one of
+    them a published result noted as mock; asking for it by name got whichever
+    was first, without a word that there were two.
+    """
+    section("earlier campaigns can be found, read and built on")
+    from proteincad import agent_tools
+    from proteincad.agent_tools import ToolError
+
+    harness = Harness([{"text": "idle"}] * 4)
+    try:
+        first = harness.agents.start("design a rotor -- mock dry run")
+        harness.wait(first, seconds=30)
+        axle = _binder_on_axle()
+        other = axle.replace("ALA", "GLY")
+        first.write_file("ring_scratch.pdb", axle)
+        first.add_artifact("rotor_c4_UNSEQUENCED.pdb", axle, {
+            "job": 7, "design": 2, "atoms": 54, "source": "ring_scratch.pdb",
+            "note": "Diagnostic backbone only: no sequence, not a motor.",
+            "metrics": {"chains": 2}})
+        first.add_note("dead-end", "the pore closes up at 8 A, so the ring is too tight")
+        first.state["jobs"] = [7]
+        first.save()
+        first.append({"type": "message", "role": "assistant",
+                      "text": "It did not work: the pore is shut."})
+
+        second = harness.agents.start("a second try -- mock dry run")
+        harness.wait(second, seconds=30)
+        # The same name as the first campaign's result, but a different structure,
+        # and only a working file: the published one should still win.
+        second.write_file("rotor_c4_UNSEQUENCED.pdb", other)
+        second.write_file("only_here.pdb", other)
+
+        third = harness.agents.start("build on the rotor from last time -- mock dry run")
+        harness.wait(third, seconds=30)
+        context = agent_tools.ToolContext(
+            config=harness.context.config, jobs=harness.context.jobs,
+            scans=harness.context.scans, campaign=third, note=third.add_note)
+        run = lambda name, args: agent_tools.run_tool(context, name, args)  # noqa: E731
+
+        def refused(name, args):
+            try:
+                run(name, args)
+            except ToolError as error:
+                return str(error)
+            return ""
+
+        # -- finding one
+        overview = run("list_campaigns", {})
+        ids = [row["campaign"] for row in overview["campaigns"]]
+        check("the earlier campaigns are listed, and this one is not",
+              first.state["id"] in ids and second.state["id"] in ids
+              and third.state["id"] not in ids
+              and overview["this_campaign"] == third.state["id"], str(ids))
+        row = next(r for r in overview["campaigns"] if r["campaign"] == first.state["id"])
+        check("each says what it was asked, what it left and which jobs it ran",
+              "rotor" in row["goal"] and row["results"] == ["rotor_c4_UNSEQUENCED.pdb"]
+              and row["jobs"] == [7] and row["notes"] == 1, str(row)[:160])
+        check("a query finds one by what it was about",
+              [r["campaign"] for r in run("list_campaigns", {"query": "pore closes"})["campaigns"]]
+              == [first.state["id"]])
+        check("and by what it left behind",
+              [r["campaign"] for r in run("list_campaigns", {"query": "not a motor"})["campaigns"]]
+              == [first.state["id"]])
+        check("a query that matches nothing says so, not an empty list",
+              "no earlier campaign" in run("list_campaigns", {"query": "zebra"}).get("note", ""))
+
+        # -- reading one
+        record = run("read_record", {"campaign": first.state["id"][:8]})
+        check("an earlier campaign's record can be read by the start of its id",
+              record["campaign"] == first.state["id"] and record["read_only"] is True)
+        check("with what it was asked, what it wrote down and how it ended",
+              "rotor" in record["goal"] and "pore closes up" in record["notes"]
+              and "the pore is shut" in record["last_words"], str(record)[:200])
+        check("and each result with the note its author left on it, and its job",
+              record["results"][0]["note"].startswith("Diagnostic")
+              and record["results"][0]["job"] == 7 and record["results"][0]["design"] == 2,
+              str(record["results"]))
+        check("a few words of the title name it too",
+              run("read_record", {"campaign": "design a rotor"})["campaign"] == first.state["id"])
+        check("without `campaign` it is this campaign's own record, as before",
+              "notes" in run("read_record", {}) and "read_only" not in run("read_record", {}))
+        check("naming this campaign gives its own record, not an error",
+              "read_only" not in run("read_record", {"campaign": third.state["id"]}))
+        said = refused("read_record", {"campaign": "mock dry run"})
+        check("words that fit several campaigns are refused, naming them",
+              "matches 2 earlier campaigns" in said and first.state["id"] in said
+              and second.state["id"] in said, said[:160])
+        said = refused("read_record", {"campaign": "zebra"})
+        check("one that fits none is refused, with what there is",
+              "no earlier campaign" in said and "list_campaigns" in said, said[:120])
+        check("a path is not a campaign",
+              "no earlier campaign" in refused("read_record", {"campaign": "../../etc"}))
+
+        # -- the library, with the story attached
+        shelf = run("list_library", {})
+        rows = [r for r in shelf["library"] if r["file"] == "rotor_c4_UNSEQUENCED.pdb"]
+        published = next(r for r in rows if r["kind"] == "result")
+        check("a result is listed with its note and the job that made it",
+              published["note"].startswith("Diagnostic") and published["job"] == 7
+              and published["campaign"] == first.state["id"], str(published))
+        check("and results come before working files, whatever campaign they are in",
+              [r["kind"] for r in shelf["library"]][0] == "result", str([r["kind"] for r in shelf["library"]]))
+        only = run("list_library", {"campaign": second.state["id"]})
+        check("`campaign` lists that one campaign's files and no others",
+              {r["file"] for r in only["library"]} == {"rotor_c4_UNSEQUENCED.pdb", "only_here.pdb"}
+              and only["total"] == 2, str(only["library"]))
+        check("`query` keeps the files whose name or note matches",
+              [r["file"] for r in run("list_library", {"query": "diagnostic"})["library"]]
+              == ["rotor_c4_UNSEQUENCED.pdb"])
+        small = run("list_library", {"limit": 1})
+        check("a short list says how much it left out and how to narrow it",
+              len(small["library"]) == 1 and small["total"] >= 3 and "more" in small,
+              str(small.get("more")))
+
+        # -- opening one
+        opened = run("open_structure", {"file": "rotor_c4_UNSEQUENCED"})
+        check("a name two campaigns share opens the published one",
+              opened["from"]["campaign"] == first.state["id"] and opened["from"]["kind"] == "result",
+              str(opened["from"]))
+        check("and says the other is not the same file",
+              opened["from"].get("also_in") == [second.state["id"]], str(opened["from"]))
+        check("a borrowed file brings its note, its job and what it was made from",
+              opened["from"]["note"].startswith("Diagnostic") and opened["from"]["job"] == 7
+              and opened["from"]["made_from"] == "ring_scratch.pdb", str(opened["from"]))
+        mine = third.read_file("rotor_c4_UNSEQUENCED.pdb")
+        check("the file lands in this campaign's workspace, unchanged", mine == axle)
+
+        again = run("open_structure", {"file": "rotor_c4_UNSEQUENCED",
+                                       "campaign": second.state["id"]})
+        check("naming the campaign gets that campaign's file, even though one is here already",
+              again["from"]["campaign"] == second.state["id"], str(again["from"]))
+        check("under a different name, so the first is not overwritten",
+              again["file"] != "rotor_c4_UNSEQUENCED.pdb"
+              and again["file"].startswith("rotor_c4_UNSEQUENCED-")
+              and "renamed" in again["from"] and third.read_file("rotor_c4_UNSEQUENCED.pdb") == axle,
+              again["file"])
+        check("and that file is the other structure",
+              third.read_file(again["file"]) == other)
+        said = refused("open_structure", {"file": "only_here", "campaign": first.state["id"]})
+        check("a file the named campaign does not have is refused with what it does have",
+              "ring_scratch.pdb" in said or "rotor_c4_UNSEQUENCED.pdb" in said, said[:140])
+        check("a file with no campaign named says there is more than one way to ask",
+              "list_campaigns" in refused("open_structure", {"file": "zebra_file"}))
+        here = run("open_structure", {"file": "rotor_c4_UNSEQUENCED.pdb",
+                                      "campaign": third.state["id"]})
+        check("naming this campaign is its own workspace, not a loan",
+              "from" not in here and here["file"] == "rotor_c4_UNSEQUENCED.pdb", str(here.get("from")))
+
+        # What is in front of the person is theirs before anyone's earlier work
+        # is. The viewer names a structure without its extension and a handed-over
+        # file is stored with one; the name missed the workspace, found an earlier
+        # campaign's file of the same name, and replaced the one on screen.
+        scene = harness.agents.start("improve what is on screen -- mock dry run")
+        harness.wait(scene, seconds=30)
+        scene.write_file("shared_name.pdb", axle)
+        first.write_file("shared_name.pdb", other)
+        scene_context = agent_tools.ToolContext(
+            config=harness.context.config, jobs=harness.context.jobs,
+            scans=harness.context.scans, campaign=scene, note=scene.add_note)
+        via = agent_tools.run_tool(scene_context, "measure_structure", {"file": "shared_name"})
+        check("a scene name with no extension is this campaign's own file, not an earlier one's",
+              via.get("atoms", 0) > 0 and scene.read_file("shared_name.pdb") == axle,
+              str(via.get("atoms")))
+        scene_opened = agent_tools.run_tool(scene_context, "open_structure",
+                                            {"file": "shared_name"})
+        check("and open_structure does not replace it either",
+              "from" not in scene_opened and scene.read_file("shared_name.pdb") == axle)
+        measured = run("measure_structure", {"file": "only_here"})
+        check("any tool taking a file resolves an earlier campaign's name too",
+              measured.get("atoms", 0) > 0 and third.read_file("only_here.pdb") == other)
+    finally:
+        harness.close()
+
+
 def test_hosted_gpu():
     """Borrowing the deployed deployment's GPU, rather than starting another."""
     section("the hosted GPU")
@@ -3317,6 +4258,9 @@ def test_instructions():
         ("scan_landscape", "a motor is judged by its landscape"),
         ("placeholder", "mock geometry has to be reported as mock geometry"),
         ("list_library", "stopping to ask for a file is not an answer"),
+        ("list_campaigns", "earlier work is found by what it was about, not by asking"),
+        ("dead ends", "an earlier campaign's record is why it stopped where it did"),
+        ("also_in", "two campaigns can each have a file of the same name"),
         ("place", "no design run can put a part anywhere"),
         ("membrane", "an ion gradient needs a bilayer to exist across"),
         ("states", "a motor is two shapes and one protein"),
@@ -4177,6 +5121,9 @@ def main() -> int:
     test_transport()
     test_no_key()
     test_providers()
+    test_claude()
+    test_claude_campaign()
+    test_queued_message_survives()
     test_model_list_is_whole()
     test_model_menu()
     test_agent_effort()
@@ -4188,6 +5135,7 @@ def main() -> int:
     test_link_lobes()
     test_rotor_not_binder()
     test_carries_work_forward()
+    test_earlier_campaigns()
     test_hosted_gpu()
     test_cannot_finish()
     test_density_map()
@@ -4207,6 +5155,7 @@ def main() -> int:
     test_tool_errors()
     test_truncated()
     test_cancel()
+    test_delete_campaign()
     test_api_routes()
 
     print(f"\n{passed} passed, {failed} failed")

@@ -1224,6 +1224,19 @@ section('the GPU cannot be driven by hand out here');
   const state = await tools.runTool(context, 'gpu_status', {});
   check('gpu_status still answers, so a plan can be made around it',
         state.controls === false);
+  check('and says what `absent` can mean, since the model reading it was not there for the history',
+        /either not published/.test(state.note) && /models\[\]\.availability/.test(state.note)
+        && /ligandmpnn_status/.test(state.note), state.note.slice(60, 200));
+
+  // What the machine says about LigandMPNN is passed through whole, not summarised.
+  const said = { state: 'ready', controls: false, models: [{ id: 'ligandmpnn', state: 'absent',
+    availability: 'not_published', note: 'run build.sh weights ligandmpnn' }],
+  ligandmpnn_status: { state: 'not_published', why: 'run build.sh weights ligandmpnn' } };
+  const passing = contextFor(campaign, { ...fakeApi(), async gpu() { return said; } });
+  const through = await tools.runTool(passing, 'gpu_status', {});
+  check('the per-model word and the LigandMPNN verdict reach the agent as the API sent them',
+        through.models[0].availability === 'not_published'
+        && through.ligandmpnn_status.state === 'not_published', JSON.stringify(through.ligandmpnn_status));
 
   // The deployment in `fakeApi` has one shape of machine, so the cardless
   // tool must say so rather than reporting a missing feature.
@@ -1411,6 +1424,1075 @@ section('the transcript the Messages API gets is legal');
         turns[turns.length - 1].content.some((b) => b.type === 'tool_result'));
   check('and consecutive blocks of one role merged',
         turns.every((turn, i) => i === 0 || turn.role !== turns[i - 1].role));
+}
+
+/* ------------------------------------------------------------------ claude */
+
+// A Messages endpoint that streams what each check tells it to: a reply with
+// `content`, or `{ refuse: [status, message] }`.
+function fakeClaude(script) {
+  const seen = [];
+  const stream = (turn, number) => {
+    let out = '';
+    const send = (type, data) => {
+      out += `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    };
+    send('message_start', { message: {
+      id: `msg_${number}`, role: 'assistant', content: [],
+      usage: { input_tokens: 10, cache_read_input_tokens: 900, output_tokens: 1 } } });
+    turn.content.forEach((block, index) => {
+      const start = { ...block };
+      const deltas = [];
+      if (block.type === 'text') {
+        start.text = '';
+        const half = Math.floor(block.text.length / 2);
+        deltas.push({ type: 'text_delta', text: block.text.slice(0, half) },
+                    { type: 'text_delta', text: block.text.slice(half) });
+      } else if (block.type === 'thinking') {
+        Object.assign(start, { thinking: '', signature: '' });
+        deltas.push({ type: 'thinking_delta', thinking: block.thinking },
+                    { type: 'signature_delta', signature: block.signature });
+      } else if (block.type === 'tool_use' || block.type === 'server_tool_use') {
+        start.input = {};
+        const written = JSON.stringify(block.input);
+        deltas.push({ type: 'input_json_delta', partial_json: written.slice(0, 5) },
+                    { type: 'input_json_delta', partial_json: written.slice(5) });
+      }
+      send('content_block_start', { index, content_block: start });
+      for (const delta of deltas) send('content_block_delta', { index, delta });
+      send('content_block_stop', { index });
+    });
+    if (!turn.cut) {
+      send('message_delta', { delta: { stop_reason: turn.stop_reason || 'end_turn',
+                                       stop_details: turn.stop_details || null },
+                              usage: { output_tokens: 40 } });
+      send('message_stop', {});
+    }
+    return out;
+  };
+  // Cut into pieces that split lines and events, as a network does.
+  const chunked = (text) => new ReadableStream({
+    start(controller) {
+      const bytes = new TextEncoder().encode(text);
+      for (let at = 0; at < bytes.length; at += 37) controller.enqueue(bytes.slice(at, at + 37));
+      controller.close();
+    },
+  });
+  const fetch = async (url, options) => {
+    seen.push({ url: String(url), headers: options.headers,
+                body: options.body ? JSON.parse(options.body) : null });
+    if (options.method === 'GET') {
+      if (String(url).includes('/models/')) {
+        return new Response('{"error":{"message":"not found"}}', { status: 404 });
+      }
+      return new Response(JSON.stringify({ data: [
+        { id: 'claude-sonnet-5-5' }, { id: 'claude-opus-5-5' }] }),
+        { headers: { 'content-type': 'application/json' } });
+    }
+    const turn = script.shift() || { content: [{ type: 'text', text: '(ran out)' }] };
+    if (turn.refuse) {
+      return new Response(JSON.stringify({ error: { message: turn.refuse[1] } }),
+                          { status: turn.refuse[0] });
+    }
+    return new Response(chunked(stream(turn, seen.length)),
+                        { headers: { 'content-type': 'text/event-stream' } });
+  };
+  return { fetch, seen };
+}
+
+async function withClaude(script, work) {
+  const fake = fakeClaude(script);
+  const real = globalThis.fetch;
+  globalThis.fetch = fake.fetch;
+  try {
+    await work(fake, llm.buildModel({ model: 'claude-opus-5-5' }, 'sk-ant-test'));
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+const THOUGHT = { type: 'thinking', thinking: '', signature: 'sig-1' };
+const SAID = { type: 'thinking', thinking: 'Looking first.', signature: 'sig-2' };
+
+section('claude is asked the way its current models expect');
+await withClaude([{ content: [THOUGHT, SAID, { type: 'text', text: 'Starting.' },
+  { type: 'tool_use', id: 'tu_1', name: 'list_files', input: { a: 1 } }],
+  stop_reason: 'tool_use' }], async (fake, model) => {
+  const reply = await model.respond({ instructions: 'I', tools: tools.schemas(),
+                                      items: [llm.userMessage('go')] });
+  const [{ body, headers }] = fake.seen;
+  check('adaptive thinking, and no token budget',
+        body.thinking.type === 'adaptive' && body.thinking.budget_tokens === undefined);
+  check('effort where the API reads it', body.output_config.effort === 'high');
+  check('streamed, with a fallback for a declined turn',
+        body.stream === true && body.fallbacks === 'default'
+        && headers['anthropic-beta'].includes(llm.FALLBACK_BETA));
+  check('cached at three points',
+        body.cache_control && body.system[0].cache_control.ttl === '1h'
+        && body.tools.some((t) => t.cache_control));
+  check('a reply cut anywhere across the wire is put back together',
+        reply.text === 'Starting.' && reply.calls[0].arguments === '{"a":1}'
+        && reply.updates[0] === 'Looking first.', JSON.stringify([reply.text, reply.updates]));
+  check('with the signatures kept for next time',
+        reply.thread.messages[1].content.filter((b) => b.signature).length === 2);
+});
+
+section('what goes wrong with claude');
+await withClaude([{ refuse: [400, 'messages.1: thinking blocks cannot be modified'] }],
+  async (fake, model) => {
+    const held = { id: 'm', messages: llm.toMessages([llm.userMessage('x')]) };
+    let gone = false;
+    try {
+      await model.respond({ instructions: 'I', tools: [], previousId: 'm', thread: held,
+                            items: [llm.userMessage('y')] });
+    } catch (error) { gone = error instanceof llm.LlmThreadGone; }
+    check('a thread the API will not take is replayed, and nothing is switched off',
+          gone && model.settings.dropped.length === 0 && fake.seen.length === 1);
+  });
+await withClaude([{ content: [], stop_reason: 'refusal', stop_details: { category: 'bio' } }],
+  async (fake, model) => {
+    let said = '';
+    try {
+      await model.respond({ instructions: 'I', tools: [], items: [llm.userMessage('x')] });
+    } catch (error) { said = error.message; }
+    check('a refusal says so', /declined this request \(bio/.test(said), said.slice(0, 60));
+  });
+await withClaude([
+  { content: [{ type: 'server_tool_use', id: 's', name: 'web_search', input: {} }],
+    stop_reason: 'pause_turn' },
+  { content: [{ type: 'web_search_tool_result', tool_use_id: 's', content: [] },
+              { type: 'text', text: 'Found.' }] },
+], async (fake, model) => {
+  const reply = await model.respond({ instructions: 'I', tools: tools.schemas(),
+                                      items: [llm.userMessage('x')] });
+  check('a paused search is resumed and read as one turn',
+        fake.seen.length === 2 && reply.text === 'Found.' && reply.searches === 1);
+});
+await withClaude([{ content: [{ type: 'text', text: 'half' }], cut: true },
+                  { content: [{ type: 'text', text: 'whole' }] }], async (fake, model) => {
+  const reply = await model.respond({ instructions: 'I', tools: [],
+                                      items: [llm.userMessage('x')] });
+  check('a stream that stops early is asked for again',
+        reply.text === 'whole' && fake.seen.length === 2);
+});
+await withClaude([], async (fake, model) => {
+  const verdict = await model.check();
+  check('the whole model list is asked for, in the order given',
+        fake.seen[0].url.endsWith('/models?limit=1000') && verdict.ok
+        && verdict.models[0] === 'claude-sonnet-5-5');
+});
+
+section('a whole campaign on claude, in the browser');
+await withClaude([
+  { content: [THOUGHT, SAID, { type: 'tool_use', id: 'tu_1', name: 'list_files', input: {} }],
+    stop_reason: 'tool_use' },
+  { content: [{ type: 'text', text: 'Nothing there yet.' }] },
+  { content: [{ type: 'text', text: 'Still nothing.' }] },
+], async (fake, model) => {
+  const campaign = await freshCampaign('what is in the workspace');
+  await campaign.writeFile('kept.pdb', RING);
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).run();
+  check('it finishes', campaign.state.status === 'idle', campaign.state.error || '');
+  const events = await campaign.events(0, 100);
+  check('the progress update is in the record', events.some((e) => e.type === 'update'));
+  const listed = (await campaign.listFiles()).map((f) => f.name);
+  check('the conversation is stored, but is not a file in the workspace',
+        Boolean(await campaign.loadThread()) && listed.join() === 'kept.pdb', listed.join());
+  check('and is not in what the panel polls',
+        !JSON.stringify(campaign.toDict()).includes('sig-1'));
+
+  campaign.state.unsent = [llm.userMessage('and now?')];
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).run();
+  const sent = fake.seen[2].body.messages;
+  check('a follow-up continues the same conversation',
+        sent.length === 5 && sent[1].content[0].signature === 'sig-1', `${sent.length} turns`);
+
+  campaign.state.batch = [{ call_id: 'c', name: 'x', arguments: '{}', output: '{}' }];
+  campaign.state.unsent = [llm.userMessage('also this')];
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).finishBatch();
+  check('a message sent while a tool ran is not overwritten by its result',
+        campaign.state.unsent.map((i) => i.type).join() === 'function_call_output,message');
+});
+
+/* ------------------------------------------------------- earlier campaigns */
+
+// The browser agent's half of `test_earlier_campaigns` in check_agent.py: the
+// same campaigns, the same questions, the same answers, against the real
+// store and the real `BrowserAgent` methods that feed the tools.
+
+section('earlier campaigns can be found, read and built on');
+{
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const owner = 'user-earlier';
+  const agent = new BrowserAgent({ owner, hosted: true });
+  await agent.ready;
+
+  const axle = RING;
+  const other = `REMARK a different structure under the same name\n${RING}`;
+  const made = async (goal) => {
+    const campaign = await store.Campaign.create(owner, goal);
+    await campaign.append({ type: 'goal', text: goal });
+    return campaign;
+  };
+  const first = await made('design a rotor -- mock dry run');
+  await first.writeFile('ring_scratch.pdb', axle);
+  await first.addArtifact('rotor_c4_UNSEQUENCED.pdb', axle, {
+    job: 7, design: 2, atoms: 54, source: 'ring_scratch.pdb',
+    note: 'Diagnostic backbone only: no sequence, not a motor.', metrics: { chains: 2 } });
+  await first.addNote('dead-end', 'the pore closes up at 8 A, so the ring is too tight');
+  first.state.jobs = [7];
+  await first.save();
+  await first.append({ type: 'message', role: 'assistant', text: 'It did not work: the pore is shut.' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const second = await made('a second try -- mock dry run');
+  await second.writeFile('rotor_c4_UNSEQUENCED.pdb', other);
+  await second.writeFile('only_here.pdb', other);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const third = await made('build on the rotor from last time -- mock dry run');
+  const context = {
+    ...contextFor(third),
+    earlier: () => agent.earlier(third),
+    borrow: (id, file, kind) => agent.borrow(id, file, kind),
+    lastWords: (id) => agent.lastWords(id),
+  };
+  const run = (tool, args = {}) => tools.runTool(context, tool, args);
+  const refused = async (tool, args) => {
+    try { await run(tool, args); } catch (error) { return String(error.message); }
+    return '';
+  };
+
+  // -- finding one
+  const overview = await run('list_campaigns');
+  const ids = overview.campaigns.map((row) => row.campaign);
+  check('the earlier campaigns are listed, and this one is not',
+        ids.includes(first.state.id) && ids.includes(second.state.id)
+        && !ids.includes(third.state.id) && overview.this_campaign === third.state.id, ids.join());
+  const row = overview.campaigns.find((r) => r.campaign === first.state.id);
+  check('each says what it was asked, what it left and which jobs it ran',
+        /rotor/.test(row.goal) && row.results.join() === 'rotor_c4_UNSEQUENCED.pdb'
+        && row.jobs.join() === '7' && row.notes === 1, JSON.stringify(row).slice(0, 160));
+  check('a query finds one by what it was about',
+        (await run('list_campaigns', { query: 'pore closes' })).campaigns
+          .map((r) => r.campaign).join() === first.state.id);
+  check('and by what it left behind',
+        (await run('list_campaigns', { query: 'not a motor' })).campaigns
+          .map((r) => r.campaign).join() === first.state.id);
+  check('a query that matches nothing says so, not an empty list',
+        /no earlier campaign/.test((await run('list_campaigns', { query: 'zebra' })).note || ''));
+
+  // -- reading one
+  const record = await run('read_record', { campaign: first.state.id.slice(0, 8) });
+  check("an earlier campaign's record can be read by the start of its id",
+        record.campaign === first.state.id && record.read_only === true);
+  check('with what it was asked, what it wrote down and how it ended',
+        /rotor/.test(record.goal) && /pore closes up/.test(record.notes)
+        && /the pore is shut/.test(record.last_words), JSON.stringify(record).slice(0, 200));
+  check('and each result with the note its author left on it, and its job',
+        record.results[0].note.startsWith('Diagnostic') && record.results[0].job === 7
+        && record.results[0].design === 2 && record.results[0].file === 'rotor_c4_UNSEQUENCED.pdb'
+        && record.results[0].download === undefined, JSON.stringify(record.results));
+  check('a few words of the title name it too',
+        (await run('read_record', { campaign: 'design a rotor' })).campaign === first.state.id);
+  const own = await run('read_record');
+  check("without `campaign` it is this campaign's own record, as before",
+        'notes' in own && !('read_only' in own));
+  check('naming this campaign gives its own record, not an error',
+        !('read_only' in await run('read_record', { campaign: third.state.id })));
+  let said = await refused('read_record', { campaign: 'mock dry run' });
+  check('words that fit several campaigns are refused, naming them',
+        /matches 2 earlier campaigns/.test(said) && said.includes(first.state.id)
+        && said.includes(second.state.id), said.slice(0, 160));
+  said = await refused('read_record', { campaign: 'zebra' });
+  check('one that fits none is refused, with what there is',
+        /no earlier campaign/.test(said) && /list_campaigns/.test(said), said.slice(0, 120));
+  check('a path is not a campaign',
+        /no earlier campaign/.test(await refused('read_record', { campaign: '../../etc' })));
+
+  // -- the library, with the story attached
+  const shelf = await run('list_library');
+  const published = shelf.library.find((r) => r.file === 'rotor_c4_UNSEQUENCED.pdb'
+                                              && r.kind === 'result');
+  check('a result is listed with its note and the job that made it',
+        published && published.note.startsWith('Diagnostic') && published.job === 7
+        && published.campaign === first.state.id, JSON.stringify(published));
+  check('and results come before working files, whatever campaign they are in',
+        shelf.library[0].kind === 'result', shelf.library.map((r) => r.kind).join());
+  const only = await run('list_library', { campaign: second.state.id });
+  check("`campaign` lists that one campaign's files and no others",
+        only.library.map((r) => r.file).sort().join() === 'only_here.pdb,rotor_c4_UNSEQUENCED.pdb'
+        && only.total === 2, JSON.stringify(only.library.map((r) => r.file)));
+  check('`query` keeps the files whose name or note matches',
+        (await run('list_library', { query: 'diagnostic' })).library
+          .map((r) => r.file).join() === 'rotor_c4_UNSEQUENCED.pdb');
+  const small = await run('list_library', { limit: 1 });
+  check('a short list says how much it left out and how to narrow it',
+        small.library.length === 1 && small.total >= 3 && Boolean(small.more), small.more);
+
+  // -- opening one
+  const opened = await run('open_structure', { file: 'rotor_c4_UNSEQUENCED' });
+  check('a name two campaigns share opens the published one',
+        opened.from.campaign === first.state.id && opened.from.kind === 'result',
+        JSON.stringify(opened.from));
+  check('and says the other is not the same file',
+        opened.from.also_in && opened.from.also_in.join() === second.state.id);
+  check('a borrowed file brings its note, its job and what it was made from',
+        opened.from.note.startsWith('Diagnostic') && opened.from.job === 7
+        && opened.from.made_from === 'ring_scratch.pdb');
+  check("the file lands in this campaign's workspace, unchanged",
+        (await third.readFile('rotor_c4_UNSEQUENCED.pdb')) === axle);
+
+  const again = await run('open_structure', { file: 'rotor_c4_UNSEQUENCED',
+                                              campaign: second.state.id });
+  check('naming the campaign gets that campaign\'s file, even though one is here already',
+        again.from.campaign === second.state.id, JSON.stringify(again.from));
+  check('under a different name, so the first is not overwritten',
+        again.file !== 'rotor_c4_UNSEQUENCED.pdb' && again.file.startsWith('rotor_c4_UNSEQUENCED-')
+        && Boolean(again.from.renamed)
+        && (await third.readFile('rotor_c4_UNSEQUENCED.pdb')) === axle, again.file);
+  check('and that file is the other structure', (await third.readFile(again.file)) === other);
+  said = await refused('open_structure', { file: 'only_here', campaign: first.state.id });
+  check('a file the named campaign does not have is refused with what it does have',
+        /ring_scratch\.pdb|rotor_c4_UNSEQUENCED\.pdb/.test(said), said.slice(0, 140));
+  check('a file nobody has points at the other ways to ask',
+        /list_campaigns/.test(await refused('open_structure', { file: 'zebra_file' })));
+  const here = await run('open_structure', { file: 'rotor_c4_UNSEQUENCED.pdb',
+                                             campaign: third.state.id });
+  check('naming this campaign is its own workspace, not a loan',
+        !here.from && here.file === 'rotor_c4_UNSEQUENCED.pdb');
+
+  // Every tool that takes a `file`, not just open_structure -- the hosted agent
+  // used to read the workspace only, so this worked on a laptop and not here.
+  const measured = await run('measure_structure', { file: 'only_here' });
+  check('any tool taking a file resolves an earlier campaign\'s name too',
+        measured.atoms > 0 && (await third.readFile('only_here.pdb')) === other,
+        String(measured.atoms));
+
+  // What is in front of the person is theirs before anyone's earlier work is.
+  const scene = await made('improve what is on screen');
+  await scene.writeFile('shared_name.pdb', axle);
+  await first.writeFile('shared_name.pdb', other);
+  const sceneContext = { ...context, campaign: scene, earlier: () => agent.earlier(scene) };
+  const viaScene = await tools.runTool(sceneContext, 'measure_structure', { file: 'shared_name' });
+  check("a scene name with no extension is this campaign's own file, not an earlier one's",
+        viaScene.atoms > 0 && (await scene.readFile('shared_name.pdb')) === axle,
+        String(viaScene.atoms));
+  const openedScene = await tools.runTool(sceneContext, 'open_structure', { file: 'shared_name' });
+  check('and open_structure does not replace it either',
+        !openedScene.from && (await scene.readFile('shared_name.pdb')) === axle);
+}
+
+section('the reason a key was refused reaches the panel');
+{
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const keys = await import('../web/src/agent/key.js');
+  const agent = new BrowserAgent({ owner: 'user-claude', hosted: true });
+  await agent.ready;
+  // Written straight in: the two stores above share one map, so `setKey`
+  // clearing the other one would clear this.
+  storage.setItem('proteincad.agent.key.anthropic', 'sk-ant-test');
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ error: { message: 'Your credit balance is too low.' } }), { status: 400 });
+  try {
+    await agent.setModel('claude-opus-5-5');
+    const verdict = await agent.check();
+    check('a failed test says why, in words',
+          verdict.ok === false && /no API credit/.test(verdict.why), verdict.why.slice(0, 60));
+    check('and offers claude its own efforts', verdict.efforts.includes('max'));
+  } finally {
+    globalThis.fetch = real;
+    keys.forget('anthropic');
+    await agent.setModel(llm.DEFAULT_MODEL);
+  }
+}
+
+section('two providers, two keys, and they are not mixed up');
+{
+  const keys = await import('../web/src/agent/key.js');
+  check('an Anthropic key is refused by the OpenAI box',
+        /Anthropic key/.test(keys.looksRight('openai', 'sk-ant-abc')));
+  check('and accepted by its own', keys.looksRight('anthropic', 'sk-ant-abc') === '');
+  check('each has its own effort dial',
+        llm.clampEffort('max', 'openai') === 'high'
+        && llm.clampEffort('none', 'anthropic') === 'low'
+        && new llm.Settings({ model: 'claude-opus-5-5', effort: 'max' }).public().effort === 'max');
+}
+
+section('a key kept with the account follows the person');
+{
+  const keys = await import('../web/src/agent/key.js');
+  const OPENAI = 'sk-proj-Zq8vLm3xT7rYw2nKd9bHc4fAeP6uJs1G';
+  const CLAUDE = 'sk-ant-api03-Qw7eRt5yUi3oPl1kJh9gFd2sAz8xCv4b';
+  // This harness gives `sessionStorage` and `localStorage` one shared map, so
+  // `setKey` clearing "the other store" clears what it has just written. A
+  // real browser has two, and this section is about telling them apart, so it
+  // gets its own.
+  const realSession = window.sessionStorage;
+  const tabMemory = new Map();
+  window.sessionStorage = {
+    getItem: (k) => (tabMemory.has(k) ? tabMemory.get(k) : null),
+    setItem: (k, v) => tabMemory.set(k, String(v)),
+    removeItem: (k) => tabMemory.delete(k),
+  };
+  const wipe = () => {
+    for (const name of ['openai', 'anthropic']) keys.forget(name);
+    storage.removeItem('proteincad.agent.key.where');
+    keys.detach();
+  };
+  // A server, in the three calls the page makes of it.
+  const server = (held = {}, { failSave = false, failRemove = false, failLoad = '' } = {}) => ({
+    held, saved: [], removed: [],
+    async load() {
+      if (failLoad) throw new Error(failLoad);
+      const out = {};
+      for (const [name, key] of Object.entries(this.held)) out[name] = { key, saved: 1_800_000_000 };
+      return { keys: out };
+    },
+    async save(provider, key) {
+      if (failSave) throw new Error('the API returned 500');
+      this.saved.push([provider, key]);
+      this.held[provider] = key;
+    },
+    async remove(provider) {
+      if (failRemove) throw new Error('the API returned 500');
+      this.removed.push(provider);
+      delete this.held[provider];
+    },
+  });
+
+  wipe();
+  check('with no account, nothing is attached and nothing is promised',
+        !keys.accountState().attached && keys.whereIs('openai') === '');
+  const lonely = await keys.saveKey('openai', OPENAI, keys.ACCOUNT);
+  check('asking for the account with none keeps it for this tab, and says so',
+        lonely.where === keys.SESSION && /no account/.test(lonely.problem)
+        && keys.keyFor('openai') === OPENAI, JSON.stringify(lonely));
+  wipe();
+
+  // A second laptop: the account has a key this device has never seen.
+  const remote = server({ openai: OPENAI });
+  keys.attach(remote);
+  check('attaching fetches nothing by itself', remote.saved.length === 0
+        && keys.keyFor('openai') === '');
+  const synced = await keys.sync();
+  check('syncing brings the account\'s key here', keys.keyFor('openai') === OPENAI
+        && synced.loaded && keys.whereIs('openai') === keys.ACCOUNT);
+  check('and says when it was saved, never what it is',
+        synced.saved.openai === 1_800_000_000 && !JSON.stringify(synced).includes(OPENAI)
+        && !JSON.stringify(keys.accountState()).includes('sk-'));
+  check('a provider the account has nothing for stays empty', keys.keyFor('anthropic') === '');
+
+  // Saving to it.
+  const kept = await keys.saveKey('anthropic', CLAUDE, keys.ACCOUNT);
+  check('a key can be kept with the account', kept.where === keys.ACCOUNT && kept.problem === ''
+        && remote.saved.some(([p, k]) => p === 'anthropic' && k === CLAUDE));
+  check('and is used from there', keys.keyFor('anthropic') === CLAUDE
+        && keys.whereIs('anthropic') === keys.ACCOUNT);
+  check('leaving no copy on this device, which could go stale',
+        storage.getItem('proteincad.agent.key.anthropic') === null
+        && window.sessionStorage.getItem('proteincad.agent.key.anthropic') === null);
+  check('and remembers that was the choice', keys.keptWhere() === keys.ACCOUNT);
+
+  // A save the server refuses must not lose a key the person just typed.
+  const broken = server({}, { failSave: true });
+  keys.attach(broken);
+  await keys.sync();
+  const lost = await keys.saveKey('openai', OPENAI, keys.ACCOUNT);
+  check('a save that fails keeps the key for this tab rather than dropping it',
+        lost.where === keys.SESSION && keys.keyFor('openai') === OPENAI, JSON.stringify(lost));
+  check('and says what happened, without repeating the key',
+        /could not be kept with your account/.test(lost.problem)
+        && !lost.problem.includes(OPENAI));
+  check('and the account is not claimed to hold it', !keys.accountState().saved.openai);
+  keys.forget('openai');
+
+  // Forgetting.
+  keys.attach(server({ openai: OPENAI, anthropic: CLAUDE }));
+  await keys.sync();
+  const gone = await keys.forgetKey('openai');
+  check('forgetting removes it from the account too', gone.problem === ''
+        && keys.keyFor('openai') === '' && keys.keyFor('anthropic') === CLAUDE);
+  const stubborn = server({ openai: OPENAI }, { failRemove: true });
+  keys.attach(stubborn);
+  await keys.sync();
+  const stuck = await keys.forgetKey('openai');
+  check('a forget the server refuses says so, and is not called done',
+        /could not be removed from your account/.test(stuck.problem), stuck.problem.slice(0, 60));
+
+  // An account that cannot be reached.
+  keys.attach(server({}, { failLoad: 'could not reach the API' }));
+  storage.setItem('proteincad.agent.key.openai', OPENAI);
+  const down = await keys.sync();
+  check('an account that will not answer leaves this device\'s keys working',
+        keys.keyFor('openai') === OPENAI && !down.loaded);
+  check('and says why, so the panel can', /could not reach/.test(down.problem));
+  check('and offers no move to an account it could not read', !keys.movable('openai'));
+  keys.forget('openai');
+
+  // Moving a key that was typed before there was an account.
+  const empty = server({});
+  keys.attach(empty);
+  await keys.sync();
+  storage.setItem('proteincad.agent.key.openai', OPENAI);
+  check('a key on this device that the account lacks can be moved', keys.movable('openai'));
+  const moved = await keys.promote('openai');
+  check('and moving it keeps it with the account and takes it off the device',
+        moved.where === keys.ACCOUNT && empty.saved.length === 1
+        && storage.getItem('proteincad.agent.key.openai') === null
+        && window.sessionStorage.getItem('proteincad.agent.key.openai') === null
+        && !keys.movable('openai'));
+
+  // Signing out.
+  keys.detach();
+  check('signing out drops the account\'s keys from memory at once',
+        keys.keyFor('openai') === '' && keys.keyFor('anthropic') === ''
+        && !keys.accountState().attached);
+
+  // The agent's own view of it.
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const agent = new BrowserAgent({ owner: 'user-keys', hosted: true });
+  await agent.ready;
+  const shown = (await agent.status()).key;
+  check('with nobody signed in the status says there is no account, and holds no key',
+        shown.account && shown.account.attached === false && shown.account.movable === false
+        && !JSON.stringify(shown).includes('sk-'));
+  check('and a sign-in change with nothing to do does not redraw the panel',
+        (await agent.syncKeys()) === false);
+  wipe();
+  window.sessionStorage = realSession;
+}
+
+section('campaigns follow the account to another laptop');
+{
+  const { Mirror } = await import('../web/src/agent/sync.js');
+  const { Campaign } = store;
+
+  // The account, in the calls the page makes of it. One of these is shared by
+  // two "laptops" below, which differ only in the owner they key their local
+  // copies by -- which is exactly what a second browser is.
+  const account = (limit = 1e12) => {
+    const objects = new Map();
+    const index = new Map();
+    const prefs = { values: {}, updated: 0 };
+    const calls = [];
+    const state = { now: 10_000, failPost: 0, failRemove: false, failIndex: false };
+    const used = () => [...objects.values()].reduce((sum, body) => sum + body.length, 0);
+    const under = (id) => [...objects.keys()].filter((key) => key.startsWith(`${id}/`));
+    return {
+      objects, index, prefs, calls, state,
+      client: {
+        async index() {
+          if (state.failIndex) throw new Error('no answer');
+          return { campaigns: [...index.values()], usage: { bytes: used(), limit }, now: state.now };
+        },
+        async tickets(id, wanted) {
+          calls.push(['tickets', id, wanted.map((o) => o.name)]);
+          const total = wanted.reduce((sum, o) => sum + o.bytes, 0);
+          if (used() + total > limit) throw new Error('this would take the account over its limit');
+          return {
+            posts: wanted.map((o) => ({ name: o.name, url: `s3/${id}/${o.name}`,
+                                       fields: { key: `${id}/${o.name}` }, limit: o.bytes })),
+            usage: { bytes: used(), limit },
+          };
+        },
+        async commit(id, row) {
+          if (!objects.has(`${id}/state.json`)) throw new Error('state.json first');
+          const bytes = under(id).reduce((sum, key) => sum + objects.get(key).length, 0);
+          index.set(id, { id, ...row, bytes, committed: state.now });
+          calls.push(['commit', id]);
+          return { id, bytes, committed: state.now, usage: { bytes: used(), limit } };
+        },
+        async manifest(id) {
+          const keys = under(id);
+          if (!keys.length) throw new Error('this account has no such campaign');
+          return { objects: keys.map((key) => ({ name: key.slice(id.length + 1),
+                                                 bytes: objects.get(key).length,
+                                                 url: `s3/${key}` })) };
+        },
+        async remove(id) {
+          if (state.failRemove) throw new Error('the API returned 500');
+          for (const key of under(id)) objects.delete(key);
+          index.delete(id);
+        },
+        async prefs() { return { values: { ...prefs.values }, updated: prefs.updated }; },
+        async savePrefs(values) {
+          prefs.values = { ...values };
+          prefs.updated = (prefs.updated || 0) + 1;
+          return { updated: prefs.updated };
+        },
+      },
+      transfer: {
+        async post(post, body) {
+          if (state.failPost > 0) { state.failPost -= 1; throw new Error('the upload was refused (403)'); }
+          if (body.length > post.limit) throw new Error('too large for its ticket');
+          objects.set(post.fields.key, body);
+        },
+        async get(url) { return objects.get(url.slice(3)); },
+      },
+    };
+  };
+  const memory = () => {
+    const held = new Map();
+    return { held, get: (k) => (held.has(k) ? held.get(k) : null), set: (k, v) => held.set(k, String(v)),
+             remove: (k) => held.delete(k), keys: () => [...held.keys()] };
+  };
+  const laptop = (online, owner, writer) => {
+    const mirror = new Mirror({ client: online.client, transfer: online.transfer, owner, writer,
+                                memory: memory(), settle: 600_000, retries: [600_000] });
+    return mirror;
+  };
+  const dec = (bytes) => new TextDecoder().decode(bytes);
+  const stop = [];
+
+  // --- a campaign made on laptop A reaches the account ---------------------
+  const online = account();
+  const A = laptop(online, 'laptop-a', 'tab-a');
+  stop.push(A);
+  await A.enable();
+  const made = await Campaign.create('laptop-a', 'build a ring around an axle', { mirror: A });
+  await made.append({ type: 'goal', text: 'build a ring around an axle' });
+  await made.append({ type: 'message', role: 'assistant', text: 'on it' });
+  await made.writeFile('axle.pdb', 'ATOM  axle');
+  await made.writeBinary('ring.bin', new Uint8Array([0, 1, 2, 250, 251]));
+  await made.addArtifact('ring.pdb', 'ATOM  ring', { kind: 'design' });
+  await made.addNote('finding', 'the ring closes at 12 subunits');
+  await made.saveThread({ messages: [{ role: 'user', content: 'hi' }] });
+  made.state.status = 'idle';
+  await made.save();
+  await A.flush(made);
+
+  const names = [...online.objects.keys()].map((k) => k.slice(made.id.length + 1)).sort();
+  check('every part of a campaign is kept', JSON.stringify(names) === JSON.stringify([
+    'artifacts/ring.pdb', 'events/000000001-000000003.json', 'files/axle.pdb',
+    'files/ring.bin', 'state.json', 'thread.json']), names.join(' '));
+  const row = online.index.get(made.id);
+  check('and recorded, with who saved it and which revision', row && row.writer === 'tab-a'
+        && row.rev === made.state.rev && row.title.startsWith('build a ring'), JSON.stringify(row).slice(0, 90));
+  check('nothing the browser holds is in the object names beyond the campaign\'s own',
+        [...online.objects.keys()].every((key) => key.startsWith(`${made.id}/`)));
+  check('and no API key went with it', ![...online.objects.values()].some((body) => /sk-/.test(dec(body))));
+  check('the watermark moved, so the same things are not sent again',
+        A.mark(made.key).rev === made.state.rev && A.mark(made.key).seq === 3);
+
+  // --- laptop B has nothing, signs in, and continues -----------------------
+  const B = laptop(online, 'laptop-b', 'tab-b');
+  stop.push(B);
+  await B.enable();
+  check('a laptop with no local copy is told what the account holds',
+        B.stubs([]).length === 1 && B.stubs([])[0].id === made.id && B.stubs([])[0].remote === true);
+  check('and nothing it already has is listed twice', B.stubs([made.id]).length === 0);
+  const there = await B.ensure(made.id);
+  check('opening it restores it', there && there.state.goal === 'build a ring around an axle');
+  check('with every event, in order',
+        JSON.stringify((await there.events(0)).map((e) => e.seq)) === '[1,2,3]');
+  check('and a text file as text', (await there.readFile('axle.pdb')) === 'ATOM  axle');
+  check('a binary file as the same bytes',
+        JSON.stringify([...(await there.readBinary('ring.bin'))]) === '[0,1,2,250,251]');
+  check('a result with what it was recorded as', (await there.readArtifact('ring.pdb')) === 'ATOM  ring'
+        && (await there.listArtifacts())[0].kind === 'design');
+  check('the notes the agent wrote', there.notes().includes('12 subunits'));
+  check('and the saved conversation', JSON.stringify(await there.loadThread())
+        === JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }));
+  check('and the file index, so the panel lists the workspace',
+        there.toDict().files.map((f) => f.name).sort().join() === 'axle.pdb,ring.bin');
+  check('it is in step, so opening it uploaded nothing', online.calls.filter((c) => c[0] === 'tickets').length === 1);
+
+  // --- carrying on from B sends only what is new ---------------------------
+  online.calls.length = 0;
+  online.state.now += 600;
+  await there.append({ type: 'message', role: 'user', text: 'make it bigger' });
+  await there.append({ type: 'message', role: 'assistant', text: 'done' });
+  await there.writeFile('bigger.pdb', 'ATOM  bigger');
+  await B.flush(there);
+  const sent = online.calls.find((c) => c[0] === 'tickets');
+  check('only what changed is sent: the record, the new events, the new file',
+        sent && JSON.stringify(sent[2].slice().sort()) === JSON.stringify([
+          'events/000000004-000000005.json', 'files/bigger.pdb', 'state.json']), String(sent && sent[2]));
+  check('the events are a segment of their own, so the first is untouched',
+        online.objects.has(`${made.id}/events/000000001-000000003.json`)
+        && online.objects.has(`${made.id}/events/000000004-000000005.json`));
+
+  // --- and A, which did not do that, finds out -----------------------------
+  await A.refreshIndex({ force: true });
+  check('the first laptop sees the second has moved on', A.newerRemote(made));
+  const caught = await A.ensure(made.id);
+  check('and opening it again gives it the second laptop\'s work',
+        (await caught.events(0)).length === 5 && (await caught.readFile('bigger.pdb')) === 'ATOM  bigger');
+  check('without a campaign that was unsaved here being overwritten',
+        !A.newerRemote(caught));
+
+  // --- unsaved work is never replaced by someone else's -------------------
+  await caught.append({ type: 'message', role: 'user', text: 'offline thought' });   // not flushed
+  await B.flush(there);                                                              // no change
+  online.state.now += 10;
+  await there.append({ type: 'message', role: 'user', text: 'B moves on' });
+  await B.flush(there);
+  await A.refreshIndex({ force: true });
+  check('a laptop with unsaved work is not told to throw it away', !A.newerRemote(caught));
+  const kept = await A.ensure(made.id);
+  check('it keeps its own copy, and says that both changed',
+        (await kept.events(0)).some((e) => e.text === 'offline thought')
+        && /changed on another device while this one had changes not yet saved/.test(A.status().problem));
+  await A.flush(kept);
+  check('and the next save replaces the account\'s, which is what it said',
+        !A.status().problem);
+
+  // --- one device at a time ------------------------------------------------
+  const live = await Campaign.create('laptop-a', 'a long one', { mirror: A });
+  await live.append({ type: 'goal', text: 'a long one' });
+  live.state.status = 'thinking';
+  await live.save();
+  await A.flush(live);
+  online.state.now += 20;
+  await B.refreshIndex({ force: true });
+  let refused = '';
+  try { await B.assertFree(live.id); } catch (error) { refused = error.message; }
+  check('another laptop is stopped from driving a campaign that is running', /another device/.test(refused), refused.slice(0, 80));
+  check('and told how long ago it last saved', /last saved \d+ s ago/.test(refused));
+  let own = '';
+  try { await A.assertFree(live.id); } catch (error) { own = error.message; }
+  check('the laptop that is running it is not stopped', own === '');
+  online.state.now += 400;
+  await B.refreshIndex({ force: true });
+  let later = '';
+  try { await B.assertFree(live.id); } catch (error) { later = error.message; }
+  check('once that laptop has gone quiet for minutes, it may be taken over', later === '');
+  live.state.status = 'idle';
+  await live.save();
+  await A.flush(live);
+  await B.refreshIndex({ force: true });
+  let idle = '';
+  try { await B.assertFree(live.id); } catch (error) { idle = error.message; }
+  check('and a campaign that has stopped is free at once', idle === '');
+
+  // --- when the account will not take it ----------------------------------
+  const fragile = await Campaign.create('laptop-a', 'flaky network', { mirror: A });
+  await fragile.append({ type: 'goal', text: 'flaky network' });
+  await fragile.writeFile('keep.pdb', 'ATOM  keep');
+  online.state.failPost = 1;
+  await A.flush(fragile);
+  check('a refused upload is reported in words', /could not be saved to your account/.test(A.status().problem)
+        && /refused/.test(A.status().problem), A.status().problem.slice(0, 90));
+  check('and the watermark did not move, so nothing is marked as sent that was not',
+        A.mark(fragile.key).rev === undefined && !online.index.has(fragile.id));
+  check('a retry is waiting, not forgotten', A.status().waiting >= 1);
+  await A.flush(fragile);
+  check('the retry sends all of it', online.index.has(fragile.id)
+        && online.objects.has(`${fragile.id}/files/keep.pdb`) && online.objects.has(`${fragile.id}/state.json`));
+  check('and the report clears', !A.status().problem);
+
+  const bounded = account(300);
+  const C = laptop(bounded, 'laptop-c', 'tab-c');
+  stop.push(C);
+  await C.enable();
+  const heavy = await Campaign.create('laptop-c', 'too much', { mirror: C });
+  await heavy.append({ type: 'goal', text: 'too much' });
+  await heavy.writeFile('big.pdb', 'A'.repeat(2000));
+  await C.flush(heavy);
+  check('an account over its limit says so, and says it is the account', /over its limit/.test(C.status().problem),
+        C.status().problem.slice(0, 90));
+  check('and the campaign is still whole on this laptop', (await heavy.readFile('big.pdb')).length === 2000);
+
+  // --- a file too large to keep -------------------------------------------
+  const huge = await Campaign.create('laptop-a', 'one enormous file', { mirror: A });
+  await huge.append({ type: 'goal', text: 'one enormous file' });
+  await huge.writeFile('small.pdb', 'ATOM  small');
+  await huge.writeBinary('enormous.bin', new Uint8Array(26 * 1024 * 1024));
+  await A.flush(huge);
+  check('a file over 25 MB stays on this laptop and the rest is kept',
+        online.objects.has(`${huge.id}/files/small.pdb`) && !online.objects.has(`${huge.id}/files/enormous.bin`));
+  check('and the panel is told which', /1 file\(s\) are over 25 MB/.test(A.status().problem), A.status().problem.slice(0, 80));
+  const restored = await laptop(online, 'laptop-d', 'tab-d').pull(huge.id);
+  check('a laptop restoring it does not list a file it was never sent',
+        restored.toDict().files.map((f) => f.name).join() === 'small.pdb');
+
+  // --- deleting -------------------------------------------------------------
+  const doomed = await Campaign.create('laptop-a', 'delete me', { mirror: A });
+  await doomed.append({ type: 'goal', text: 'delete me' });
+  await A.flush(doomed);
+  online.state.failRemove = true;
+  let failed = '';
+  try { await A.remove(doomed.id); } catch (error) { failed = error.message; }
+  check('a delete the account refuses throws, so the caller can leave everything as it was',
+        /500/.test(failed) && online.index.has(doomed.id));
+  online.state.failRemove = false;
+  await A.remove(doomed.id);
+  check('a delete the account takes removes its objects and its mark',
+        !online.index.has(doomed.id) && !online.objects.has(`${doomed.id}/state.json`)
+        && A.mark(doomed.key).rev === undefined);
+
+  // --- the agent: list, get, delete ---------------------------------------
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const phone = laptop(online, 'laptop-e', 'tab-e');
+  stop.push(phone);
+  const agent = new BrowserAgent({ owner: 'laptop-e', hosted: true });
+  await agent.ready;
+  agent.mirror = phone;
+  await phone.enable();
+  const listed = await agent.list();
+  check('a laptop that has never seen a campaign lists the account\'s, among its own',
+        listed.some((c) => c.id === made.id && c.remote === true) && listed.length >= 3);
+  check('newest first', listed.every((c, i) => i === 0 || (listed[i - 1].updated || 0) >= (c.updated || 0)));
+  check('the status carries what is kept and whether it worked',
+        (await agent.status()).sync.enabled === true && (await agent.status()).sync.campaigns >= 3);
+  const opened = await agent.get(made.id);
+  check('opening one downloads it', opened && (await opened.readFile('bigger.pdb')) === 'ATOM  bigger');
+  check('and it is no longer a stub', (await agent.list()).find((c) => c.id === made.id).remote === undefined);
+  const earlier = await agent.earlier({ id: 'none' });
+  check('the agent reading earlier work sees campaigns that exist only on the account',
+        earlier.some((state) => state.id === live.id));
+  const kind = await agent.borrow(made.id, 'axle.pdb', 'file');
+  check('and can borrow a file from one', kind && kind.text === 'ATOM  axle');
+
+  online.state.failRemove = true;
+  let nothing = '';
+  try { await agent.delete(opened); } catch (error) { nothing = error.message; }
+  check('deleting a campaign the account cannot remove deletes nothing here either',
+        /500/.test(nothing) && (await Campaign.load('laptop-e', made.id)) !== null);
+  online.state.failRemove = false;
+  const gone = await agent.delete(opened);
+  check('and when it can, deletes both', gone.deleted === made.id && !online.index.has(made.id)
+        && (await Campaign.load('laptop-e', made.id)) === null);
+
+  // --- signed out: nothing leaves ------------------------------------------
+  const quiet = account();
+  const Q = laptop(quiet, 'laptop-q', 'tab-q');          // never enabled
+  const local = await Campaign.create('laptop-q', 'private', { mirror: Q });
+  await local.append({ type: 'goal', text: 'private' });
+  await Q.flush(local);
+  check('with nobody signed in a campaign is not sent anywhere',
+        quiet.objects.size === 0 && quiet.calls.length === 0);
+  Q.enable();
+  Q.disable();
+  check('and signing out forgets what was learned about the account',
+        Q.status().enabled === false && Q.status().campaigns === 0);
+
+  // --- what was here before the account existed ----------------------------
+  const early = account();
+  const E1 = laptop(early, 'laptop-f', 'tab-f');
+  const before = await Campaign.create('laptop-f', 'made before signing in', { mirror: E1 });
+  await before.append({ type: 'goal', text: 'made before signing in' });
+  await before.writeFile('old.pdb', 'ATOM  old');
+  stop.push(E1);
+  await E1.enable();
+  await E1.reconcile();
+  check('reconcile queues a campaign made before signing in, and does not send it unasked',
+        E1.status().waiting === 1 && early.objects.size === 0);
+  await E1.flush(before);
+  check('campaigns already on this laptop are carried to the account when it first signs in',
+        early.index.has(before.id) && early.objects.has(`${before.id}/files/old.pdb`));
+  const E2 = laptop(early, 'laptop-f2', 'tab-f2');
+  stop.push(E2);
+  const mine = await Campaign.restore('laptop-f2', before.id, {
+    state: JSON.parse(JSON.stringify(before.state)), events: await before.events(0),
+    files: [], artifacts: [] });
+  await E2.enable();
+  await E2.reconcile();
+  check('one the account already holds at least as new is adopted, not sent again',
+        E2.mark(mine.key).rev === before.state.rev
+        && early.calls.filter((c) => c[0] === 'tickets' && c[1] === before.id).length === 1);
+
+  // --- settings, which are not keys ---------------------------------------
+  const prefsAccount = account();
+  const P1 = laptop(prefsAccount, 'p1', 'tab-p1');
+  P1.memory.set('proteincad.agent.model', 'claude-opus-5-5');
+  P1.memory.set('proteincad.theme', 'light');
+  P1.memory.set('proteincad.agent.lastModel.openai', 'gpt-5.1');
+  P1.memory.set('proteincad.agent.key.openai', 'sk-proj-should-never-leave-the-browser');
+  P1.memory.set('proteincad.agent.key.where', 'device');
+  P1.memory.set('proteincad.session', '{"id":"token"}');
+  P1.memory.set('proteincad.sync.writer', 'x');
+  stop.push(P1);
+  await P1.enable();
+  await P1.pushPrefs();
+  check('settings are kept', prefsAccount.prefs.values['proteincad.theme'] === 'light'
+        && prefsAccount.prefs.values['proteincad.agent.model'] === 'claude-opus-5-5'
+        && prefsAccount.prefs.values['proteincad.agent.lastModel.openai'] === 'gpt-5.1');
+  check('and an API key is not one of them, nor a sign-in, nor the sync\'s own bookkeeping',
+        JSON.stringify(prefsAccount.prefs.values).indexOf('sk-') === -1
+        && Object.keys(prefsAccount.prefs.values).every((name) => !/key|session|sync/.test(name)),
+        Object.keys(prefsAccount.prefs.values).join());
+  check('nothing is sent again when nothing changed', (await P1.pushPrefs()) === false);
+  const P2 = laptop(prefsAccount, 'p2', 'tab-p2');
+  stop.push(P2);
+  await P2.enable();
+  check('a new laptop takes them', (await P2.pullPrefs()) === true
+        && P2.memory.get('proteincad.theme') === 'light'
+        && P2.memory.get('proteincad.agent.model') === 'claude-opus-5-5');
+  check('and gets no key from it', P2.memory.get('proteincad.agent.key.openai') === null);
+  P2.memory.set('proteincad.theme', 'dark');
+  check('a setting changed here is not overwritten by pulling the same version again',
+        (await P2.pullPrefs()) === false && P2.memory.get('proteincad.theme') === 'dark');
+  await P2.pushPrefs();
+  check('and is kept, for the next laptop', prefsAccount.prefs.values['proteincad.theme'] === 'dark');
+
+  // --- a page pushed before the backend: no routes, no noise ----------------
+  const absent = account();
+  const missing = (status) => async () => {
+    const failure = new Error(`listing the campaigns: the API returned ${status}`);
+    failure.status = status;
+    throw failure;
+  };
+  for (const status of [404, 501]) {
+    absent.client.index = missing(status);
+    const M = laptop(absent, `laptop-m${status}`, 'tab-m');
+    await M.enable();
+    check(`a deployment that answers ${status} is treated as not set up, quietly`,
+          M.status().enabled === false && M.status().unavailable === true && M.status().problem === ''
+          && M.status().problems.length === 0, JSON.stringify(M.status()));
+    const quiet = await Campaign.create(`laptop-m${status}`, 'works as before', { mirror: M });
+    await quiet.append({ type: 'goal', text: 'works as before' });
+    await M.flush(quiet);
+    check('and a campaign saves locally and sends nothing, with nothing waiting to retry',
+          absent.calls.length === 0 && M.status().waiting === 0 && M.status().problem === ''
+          && (await Campaign.load(`laptop-m${status}`, quiet.id)) !== null);
+    check('and the agent lists only its own', (await M.refreshIndex({ force: true })).size === 0);
+  }
+  absent.client.index = missing(500);
+  const broken = laptop(absent, 'laptop-m500', 'tab-m');
+  await broken.enable();
+  check('but a 500 is a fault: it is reported, and the mirror stays on to retry',
+        broken.status().enabled === true && /could not be reached/.test(broken.status().problem)
+        && broken.status().unavailable === false);
+  stop.push(broken);
+
+  // The same, through the real client and a real Response, so what carries the
+  // status is checked and not assumed: a missing route on API Gateway is a
+  // 404 with a body that has no `error` in it.
+  {
+    const { accountCampaigns } = await import('../web/src/agent/hosted.js');
+    const real = globalThis.fetch;
+    const answer = (status, body) => async () => new Response(JSON.stringify(body), { status });
+    try {
+      for (const [status, body] of [[404, { message: 'Not Found' }], [501, { error: 'nowhere to keep it' }]]) {
+        globalThis.fetch = answer(status, body);
+        let failure = null;
+        try { await accountCampaigns().index(); } catch (error) { failure = error; }
+        check(`the real client carries a ${status} as a status, not only as words`,
+              failure && failure.status === status, failure && failure.message);
+      }
+      globalThis.fetch = answer(200, { campaigns: [], usage: { bytes: 0, limit: 1 }, now: 5 });
+      check('and an answer is passed through', (await accountCampaigns().index()).now === 5);
+    } finally {
+      globalThis.fetch = real;
+    }
+  }
+
+  for (const mirror of stop) mirror.disable();
+}
+
+section('a campaign can be deleted, and only that one');
+{
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const { browserRoutes } = await import('../web/src/agent/route.js');
+  const owner = 'user-delete';
+  const agent = new BrowserAgent({ owner, hosted: true });
+  await agent.ready;
+  const routes = browserRoutes(agent);
+
+  // What is filed under a campaign, counted in the store itself rather than
+  // through the campaign: the point of deleting is that nothing is left behind.
+  const rows = async (id) => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('proteincad-agent', 1);
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const count = {};
+    for (const name of ['events', 'files', 'artifacts']) {
+      count[name] = await new Promise((resolve, reject) => {
+        const request = db.transaction([name], 'readonly').objectStore(name)
+          .index('key').getAll(IDBKeyRange.only(`${owner}/${id}`));
+        request.onsuccess = () => resolve(request.result.length);
+        request.onerror = () => reject(request.error);
+      });
+    }
+    return count;
+  };
+
+  const made = async (goal) => {
+    const campaign = await store.Campaign.create(owner, goal);
+    await campaign.append({ type: 'goal', text: goal });
+    return campaign;
+  };
+  const stays = await made('a campaign that stays');
+  await stays.writeFile('stays.pdb', RING);
+  await stays.addArtifact('stays_result.pdb', RING, { note: 'kept' });
+  const goes = await made('a campaign that goes');
+  await goes.writeFile('ring.pdb', RING);
+  await goes.writeFile('ring2.pdb', RING);
+  await goes.addArtifact('ring_result.pdb', RING, { note: 'diagnostic' });
+  await goes.addNote('lesson', 'the pore closes at 8 A');
+  await goes.saveThread({ items: [{ role: 'user', content: 'hi' }] });
+  // Others hold a reference to it the way the panel does, by going through `get`.
+  await agent.get(goes.state.id);
+
+  const before = await rows(goes.state.id);
+  before.thread = (await goes.loadThread()) !== null;
+  check('what is filed under it is there to begin with',
+        before.events >= 2 && before.files >= 2 && before.artifacts === 1, JSON.stringify(before));
+
+  // -- while it is working, nothing is removed
+  agent.driver.running.set(goes.state.id, { agent: {}, promise: Promise.resolve() });
+  const refusal = await routes.post(`agent/${goes.state.id}/delete`, {});
+  const said = (await refusal.json()).error || '';
+  check('a campaign that is working is refused, with a way forward',
+        !refusal.ok && /stop it first/i.test(said), `${refusal.status} ${said}`);
+  const intact = await rows(goes.state.id);
+  check('and nothing was removed', intact.files === before.files && intact.events === before.events
+        && !!(await store.Campaign.load(owner, goes.state.id)));
+  agent.driver.running.delete(goes.state.id);
+
+  // -- when it is not
+  const answer = await routes.post(`agent/${goes.state.id}/delete`, {});
+  const gone = await answer.json();
+  check('deleting says what went', answer.ok && gone.deleted === goes.state.id
+        && gone.results === 1 && gone.files === 2 && gone.notes === 1, JSON.stringify(gone));
+  const after = await rows(goes.state.id);
+  check('its events, files and results are all gone',
+        after.events === 0 && after.files === 0 && after.artifacts === 0, JSON.stringify(after));
+  check('the campaign record is gone', (await store.Campaign.load(owner, goes.state.id)) === null);
+  check('and so is the saved conversation, which is the largest thing in it',
+        before.thread === true && (await goes.loadThread()) === null);
+  check('it is no longer listed, and the other still is',
+        !(await agent.list()).some((row) => row.id === goes.state.id)
+        && (await agent.list()).some((row) => row.id === stays.state.id));
+  const asked = await routes.get(`agent/${goes.state.id}`);
+  check('asking for it is a 404, and so is deleting it twice',
+        asked.status === 404 && (await routes.post(`agent/${goes.state.id}/delete`, {})).status === 404);
+  const kept = await rows(stays.state.id);
+  check('the other campaign is untouched',
+        kept.events >= 1 && kept.files === 1 && kept.artifacts === 1
+        && (await stays.readFile('stays.pdb')) === RING, JSON.stringify(kept));
+
+  // -- somebody else's campaign with the same id is not reachable through this account
+  const stranger = await store.Campaign.create('someone-else', 'theirs');
+  await stranger.writeFile('theirs.pdb', RING);
+  const aimed = await routes.post(`agent/${stranger.state.id}/delete`, {});
+  check("one account cannot delete another's campaign", aimed.status === 404
+        && !!(await store.Campaign.load('someone-else', stranger.state.id)));
+
+  // -- the agent has no way to do it, and the earlier-campaign tools stop offering it
+  const names = tools.schemas().map((tool) => tool.name);
+  check('there is no agent tool that deletes a campaign',
+        !names.some((name) => /delete|forget|remove_campaign/.test(name)), names.join());
+  const watcher = await made('what did the others do');
+  const context = {
+    ...contextFor(watcher),
+    earlier: () => agent.earlier(watcher),
+    borrow: (id, file, kind) => agent.borrow(id, file, kind),
+    lastWords: (id) => agent.lastWords(id),
+  };
+  const offered = (await tools.runTool(context, 'list_campaigns', {})).campaigns.map((r) => r.campaign);
+  check('an earlier-campaign listing no longer offers the deleted one',
+        !offered.includes(goes.state.id) && offered.includes(stays.state.id), offered.join());
+  let refusedRead = '';
+  try { await tools.runTool(context, 'read_record', { campaign: goes.state.id }); }
+  catch (error) { refusedRead = error.message; }
+  check('and reading it by id says there is no such campaign', /no earlier campaign/.test(refusedRead),
+        refusedRead.slice(0, 90));
 }
 
 section('a decline is an answer');
@@ -2341,6 +3423,53 @@ section('choosing the sequence goes through the browser agent too');
         said(python, 'LIGANDMPNN_READING = (', '"').slice(0, 80));
 }
 
+/* 1 Dec 2026: Bob named `runner: "ligandmpnn"` on the hosted site, which has no such
+   runner. The argument was dropped, the job queued on the GPU, the reply said
+   `runner: 'cloud'`, and the failure read as that runner having failed. */
+section('a runner that is not on the hosted site is refused, not dropped');
+{
+  const campaign = await freshCampaign();
+  const api = fakeApi();
+  const context = contextFor(campaign, api);
+  await campaign.writeFile('closed.pdb', readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8'));
+  const attempt = async (args, approve = false) => {
+    if (approve) context.approved.add(tools.approvalKey('fold_design', args));
+    try { return { out: await tools.runTool(context, 'fold_design', args) }; }
+    catch (error) { return { error }; }
+  };
+  const before = api.sent.length;
+
+  const named = await attempt({ file: 'closed.pdb', chains: ['A'], runner: 'ligandmpnn',
+                                sequencer: 'ligandmpnn' });
+  const said = (named.error && named.error.message) || '';
+  check('naming the local `ligandmpnn` runner out here is a refusal, not a queued job',
+        named.error instanceof tools.ToolError && api.sent.length === before, said.slice(0, 90));
+  check('and it comes before the approval, which nothing the GPU says would change',
+        !(named.error instanceof tools.NeedsApproval));
+  check('and says LigandMPNN is a sequencer here, and what to leave out',
+        /sequencer: "ligandmpnn"/.test(said) && /leave `runner` out/.test(said), said.slice(0, 160));
+
+  const other = await attempt({ file: 'closed.pdb', chains: ['A'], runner: 'mock' });
+  check('any other name is refused with the way out', other.error instanceof tools.ToolError
+        && /Leave `runner` out/.test(other.error.message) && api.sent.length === before,
+        other.error && other.error.message.slice(0, 90));
+
+  for (const runner of [undefined, '', 'cloud', 'ec2']) {
+    const args = { file: 'closed.pdb', chains: ['A'], ...(runner === undefined ? {} : { runner }) };
+    const ran = await attempt(args, true);
+    check(`${runner === undefined ? 'no runner' : `\`${runner || '(blank)'}\``} is the one runner there is, and queues`,
+          ran.out && ran.out.job !== undefined, ran.error && ran.error.message.slice(0, 90));
+  }
+
+  const exported = JSON.parse(readFileSync(join(root, 'web/agent-tools.json'), 'utf8'));
+  const listed = Array.isArray(exported) ? exported : exported.tools;
+  const fold = listed.find((t) => t.name === 'fold_design');
+  const runner = ((fold.parameters || fold.input_schema || {}).properties || {}).runner || {};
+  check('and the schema Bob is shown says what `runner` is, and where LigandMPNN is chosen',
+        /sequencer/.test(runner.description || '') && /hosted/.test(runner.description || ''),
+        JSON.stringify(runner).slice(0, 120));
+}
+
 /* per-state weights: what turns multi-state compatibility into a preference */
 section('a state can be weighted, and negatively');
 {
@@ -2906,6 +4035,93 @@ section('an ion is placed, and the readers read the file it writes');
   check('and the floors quoted are the ones that ion has, not calcium’s',
         /Zn\(II\)/.test(buried) && !/Ca\(II\)/.test(buried));
 
+  // A typed `position` that misses is told where the nearest room is. The first
+  // point is the shape of a refusal seen from a live run: a zinc 2.42 A from a
+  // lysine's CG, 0.08 A inside the 2.5 A that carbon is held off to.
+  const NEAR = /nearest clear point is \[([-\d., ]+)\], ([\d.]+) A from the one you gave, with (NO|\d+) donor/;
+  const suggestedBy = (text) => {
+    const got = NEAR.exec(text);
+    return got ? { point: got[1].split(',').map(Number), moved: Number(got[2]),
+                   donors: got[3] === 'NO' ? 0 : Number(got[3]) } : null;
+  };
+  const LYSINE_CG = [-2.4, 37, 30.3];
+  const lysine = await refusalOf({ ion: 'ZN', position: LYSINE_CG });
+  check('a zinc typed 2.42 A from a lysine CG is refused by the carbon floor',
+        /too close to 1 atom: A13 LYS CG at 2.42 A \(floor 2.5\)/.test(lysine)
+        && /1.83 A for S/.test(lysine), lysine.slice(0, 100));
+  const lysineWay = suggestedBy(lysine);
+  check('and the refusal names the nearest clear point, how far it is, and its donors',
+        lysineWay !== null && lysineWay.moved > 0 && lysineWay.moved < 0.5,
+        lysine.slice(lysine.indexOf('The nearest') || 0, 260));
+  check('the distance it gives is the real one between the two points',
+        lysineWay !== null
+        && Math.abs(Math.hypot(...lysineWay.point.map((v, i) => v - LYSINE_CG[i])) - lysineWay.moved) < 0.011,
+        JSON.stringify(lysineWay));
+  const lysineTaken = lysineWay && await put({ ion: 'ZN', position: lysineWay.point, name: 'moved.pdb' });
+  check('sent back as `position`, that point is accepted: it is not refused by the floor it was made for',
+        Boolean(lysineTaken) && !lysineTaken.refused && (lysineTaken.ion || {}).label === 'A-ZN-301',
+        lysineTaken ? (lysineTaken.refused || '').slice(0, 120) : 'no suggestion');
+  check('and the donor count it quoted is the one the placed ion reads',
+        Boolean(lysineTaken) && lysineWay !== null
+        && lysineWay.donors === ((lysineTaken.donors_within || {}).count),
+        JSON.stringify([lysineWay && lysineWay.donors, lysineTaken && lysineTaken.donors_within]));
+  check('with no donor near it, it says an ion there would be in empty space, not a site',
+        lysineWay !== null && lysineWay.donors === 0 && /NO donor atom within 3 A of it, so an ion there would sit in empty space/.test(lysine),
+        lysine.slice(lysine.indexOf('with NO') >= 0 ? lysine.indexOf('with NO') : 0, 300));
+  check('and says plainly that it is only the nearest clear point, not a better site',
+        /nearest point that nothing overlaps and not a better site/.test(lysine));
+
+  // A longer move, near a real site. Nothing nearer may be clear: points drawn
+  // at random closer than the move, by a different method than the search uses,
+  // are all refused.
+  const MISSED = [1.1, 46.4, 22.8];
+  const missed = await refusalOf({ ion: 'CA', position: MISSED });
+  const missedWay = suggestedBy(missed);
+  check('a calcium 2 A from the first site is refused and given a point',
+        missedWay !== null && missedWay.moved > 1.0, missed.slice(0, 120));
+  check('a move over 1 A says the point was probably not where it was meant, and to use `at`',
+        /was probably not where you meant -- take it again from the atoms that coordinate, with `at`/.test(missed)
+        && !/far enough/.test(lysine), missed.slice(-260));
+  // A grid, not random points: it is the same every run, and it leaves no gap
+  // wider than 0.2 A, which a few hundred random points in a ball do not
+  // promise. The suggestion is the nearest to within a few tenths of an angstrom
+  // -- its steps are 0.05 A and its directions about 0.3 A apart at this
+  // distance -- so the scan stops 0.15 A short of it rather than claiming more.
+  const inner = missedWay ? missedWay.moved - 0.15 : 0;
+  let scanned = 0;
+  let clearCloser = null;
+  const grid = 0.2;
+  for (let i = -Math.floor(inner / grid); i <= Math.floor(inner / grid) && !clearCloser; i++) {
+    for (let j = -Math.floor(inner / grid); j <= Math.floor(inner / grid) && !clearCloser; j++) {
+      for (let k = -Math.floor(inner / grid); k <= Math.floor(inner / grid) && !clearCloser; k++) {
+        if (Math.hypot(i, j, k) * grid > inner) continue;
+        const spot = [MISSED[0] + i * grid, MISSED[1] + j * grid, MISSED[2] + k * grid]
+          .map((v) => Math.round(v * 100) / 100);
+        scanned++;
+        if (!(await refusalOf({ ion: 'CA', position: spot }))) clearCloser = spot;
+      }
+    }
+  }
+  check('no point on a 0.2 A grid closer than the suggestion (less 0.15 A) is clear, so it is the nearest',
+        inner > 0 && scanned > 500 && clearCloser === null,
+        `${scanned} points scanned, ${clearCloser ? `clear: ${clearCloser}` : 'none clear'}`);
+  const missedTaken = missedWay && await put({ ion: 'CA', position: missedWay.point, name: 'missed.pdb' });
+  check('the longer suggestion is accepted when sent back too, with the donors it quoted',
+        Boolean(missedTaken) && !missedTaken.refused
+        && missedWay.donors === (missedTaken.donors_within || {}).count,
+        missedTaken ? (missedTaken.refused || '').slice(0, 100) : 'no suggestion');
+
+  // And the ways it must stay quiet.
+  const inside = await refusalOf({ ion: 'ZN', position: [-6.7, 22, 26.4] });
+  check('a point inside the protein gets no suggestion, and is told it is inside',
+        !NEAR.test(inside) && /No point within 2 A of it is clear of every atom/.test(inside)
+        && /inside the protein and not beside a site/.test(inside), inside.slice(-200));
+  check('a centroid is never moved: `at` refusals carry no suggestion, only their hint',
+        !NEAR.test(wholeResidues) && !NEAR.test(oneCarboxylate) && !NEAR.test(buried),
+        wholeResidues.slice(-120));
+  check('and nothing is written by a refusal that suggested a point',
+        (await campaign.readFile('apo-zn.pdb')) === null && (await campaign.readFile('apo-ca.pdb')) === null);
+
   for (const [what, args, pattern] of [
     ['no ion at all', {}, /`ion` is which ion to place/],
     ['an iron that does not say which', { ion: 'FE', at: ['A20'] },
@@ -3092,8 +4308,162 @@ section('a tied job on a pair that only turned is refused, unless a weight is ne
   }
 }
 
-console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed ? 1 : 0);
+
+/* a ligand is taken out, and nothing else is */
+
+section('a ligand can be taken out, and the polymer is not touched');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign, fakeApi());
+  const cam = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  await campaign.writeFile('cam.pdb', cam);
+  const tried = async (tool, args) => {
+    try { return await tools.runTool(context, tool, args); }
+    catch (error) {
+      if (!(error instanceof tools.ToolError)) throw error;
+      return { refused: error.message };
+    }
+  };
+  const lines = (text, prefix) => text.split('\n').filter((line) => line.startsWith(prefix));
+  const sameAs = (a, b) => a.length === b.length && a.every((line, i) => line === b[i]);
+
+  const altlocs = lines(cam, 'ATOM  ').filter((line) => line[16] === 'B');
+  check('the fixture has alternate conformers, which is what makes the next checks mean anything',
+        altlocs.length === 3, String(altlocs.length));
+
+  // The reason this tool exists. If the parser ever starts keeping alternate
+  // conformers this stops being true, and so does a sentence in the description:
+  // better that this fails than that the description goes on saying it.
+  const cropped = await tried('crop_structure', {
+    file: 'cam.pdb', site: 'chain A', radius: 200, name: 'cam-crop.pdb' });
+  const croppedAtoms = lines((await campaign.readFile('cam-crop.pdb')) || '', 'ATOM  ').length;
+  check('cropping the whole protein with the ligands off loses the alternate conformers',
+        croppedAtoms === lines(cam, 'ATOM  ').length - 3,
+        `${croppedAtoms} of ${lines(cam, 'ATOM  ').length} atoms${cropped.refused ? ` ${cropped.refused}` : ''}`);
+
+  const all = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'CA' });
+  const holo = (await campaign.readFile(all.file || 'nothing.pdb')) || '';
+  check('stripping CA writes the copy under a name that says what is missing',
+        all.file === 'cam-no-ca.pdb' && all.from === 'cam.pdb', all.file || all.refused);
+  check('it removed four calciums and says where each one was',
+        (all.removed || []).length === 4 && all.atoms_removed === 4
+        && all.removed.every((one) => one.kind === 'ion' && one.at.length === 3
+          && one.residue.startsWith('A-CA-')),
+        JSON.stringify((all.removed || []).map((one) => one.residue)));
+  check('every ATOM line, alternate conformers included, is the line it was',
+        sameAs(lines(cam, 'ATOM  '), lines(holo, 'ATOM  ')),
+        `${lines(holo, 'ATOM  ').length} of ${lines(cam, 'ATOM  ').length}`);
+  check('and the reply says the polymer is unchanged, counting the records it compared',
+        all.polymer && all.polymer.unchanged === true && all.polymer.atom_records === 1133,
+        JSON.stringify(all.polymer));
+  check('the ethanol and the waters it was not asked about are still there, line for line',
+        sameAs(lines(cam, 'HETATM').filter((line) => line.slice(17, 20).trim() !== 'CA'),
+               lines(holo, 'HETATM'))
+        && all.still_in_it && all.still_in_it.EOH === 1 && all.still_in_it.HOH === 4,
+        JSON.stringify(all.still_in_it));
+  check('and no calcium is', !lines(holo, 'HETATM').some((line) => line.slice(17, 20).trim() === 'CA'));
+
+  const one = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'A-149', name: 'one.pdb' });
+  const oneText = (await campaign.readFile('one.pdb')) || '';
+  check('a residue spelled chain-number removes that one and leaves the other three',
+        (one.removed || []).length === 1 && one.removed[0].number === 149
+        && lines(oneText, 'HETATM').filter((line) => line.slice(17, 20).trim() === 'CA').length === 3,
+        JSON.stringify(one.still_in_it));
+  const long = await tried('strip_ligand', { file: 'cam.pdb', ligand: ['A-CA-150'], name: 'long.pdb' });
+  check('and so does chain-name-number, which is what score_site calls it',
+        (long.removed || []).length === 1 && long.removed[0].number === 150,
+        long.refused || '');
+
+  const two = await tried('strip_ligand', { file: 'cam.pdb', ligand: ['EOH', 'HOH'], name: 'two.pdb' });
+  check('several names go in one call, and waters are ligands to be named like any other',
+        two.atoms_removed === 7 && two.still_in_it && two.still_in_it.CA === 4,
+        JSON.stringify(two.still_in_it));
+
+  // What it will not do, each as a refusal that says what to do instead.
+  const asp = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'ASP', name: 'x.pdb' });
+  check('a name that is part of the chain is refused, not stripped out of it',
+        /part of the polymer/.test(asp.refused || ''), (asp.refused || '').slice(0, 80));
+  const byNumber = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'A-118', name: 'x.pdb' });
+  check('and so is a residue number that lands on the chain',
+        /part of the polymer/.test(byNumber.refused || ''), (byNumber.refused || '').slice(0, 80));
+  const absent = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'ZN', name: 'x.pdb' });
+  check('a ligand that is not there is refused, naming what is',
+        /no ligand `ZN`/.test(absent.refused || '') && /CA x4/.test(absent.refused || '')
+        && /EOH/.test(absent.refused || ''), absent.refused);
+  const spelled = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'A149', name: 'x.pdb' });
+  check('a spelling it cannot read is refused with the three it can',
+        /A-149/.test(spelled.refused || '') && /A-CA-149/.test(spelled.refused || ''),
+        (spelled.refused || '').slice(0, 80));
+  const none = await tried('strip_ligand', { file: 'cam.pdb' });
+  check('naming nothing removes nothing', /Nothing is removed that was not named/.test(none.refused || ''),
+        none.refused);
+  const clobber = await tried('strip_ligand', { file: 'cam.pdb', ligand: 'CA', name: 'cam.pdb' });
+  check('a copy will not take its source\'s name',
+        /file this copy is made from/.test(clobber.refused || ''), (clobber.refused || '').slice(0, 80));
+  check('and the source is as it was', (await campaign.readFile('cam.pdb')) === cam);
+
+  // The records that only exist to point at an atom. A real fixture with none
+  // of them tests nothing about them, so this one is made.
+  const rec = (serial, name, resn, seq, x, kind = 'ATOM  ', alt = ' ', element = '') => (
+    `${kind}${String(serial).padStart(5)} ${name.padEnd(4)}${alt}${resn.padStart(3)} A${String(seq).padStart(4)}    `
+    + `${x.toFixed(3).padStart(8)}${(0).toFixed(3).padStart(8)}${(0).toFixed(3).padStart(8)}`
+    + `${(1).toFixed(2).padStart(6)}${(10).toFixed(2).padStart(6)}          ${element.padStart(2)}`);
+  const synthetic = [
+    'HEADER    SYNTHETIC',
+    rec(1, ' N  ', 'ALA', 1, 0), rec(2, ' CA ', 'ALA', 1, 1.5), rec(3, ' C  ', 'ALA', 1, 2.5),
+    rec(4, ' O  ', 'ALA', 1, 3.2),
+    rec(5, ' N  ', 'HIS', 2, 3.8), rec(6, ' CA ', 'HIS', 2, 5.2), rec(7, ' C  ', 'HIS', 2, 6.3),
+    rec(8, ' NE2', 'HIS', 2, 7),
+    'TER       9      HIS A   2',
+    rec(10, 'ZN  ', 'ZN', 101, 7.2, 'HETATM', ' ', 'ZN'),
+    'ANISOU   10 ZN    ZN A 101      100    100    100      0      0      0      ZN',
+    rec(11, ' C1 ', 'LIG', 102, 20, 'HETATM', ' ', 'C'), rec(12, ' C2 ', 'LIG', 102, 21.4, 'HETATM', ' ', 'C'),
+    'TER      13      LIG A 102',
+    // HIS 2 NE2 to the zinc, placed by column as the format has it: 13-16 name1,
+    // 18-20 resName1, 22 chain1, 23-26 seq1, 43-46 name2, 48-50 resName2, 52 chain2,
+    // 53-56 seq2. A line typed by eye was off by two and tested nothing.
+    (() => {
+      const row = Array(80).fill(' ');
+      const put = (column, text) => [...text].forEach((c, i) => { row[column - 1 + i] = c; });
+      put(1, 'LINK'); put(13, ' NE2'); put(18, 'HIS'); put(22, 'A'); put(23, '   2');
+      put(43, 'ZN  '); put(48, ' ZN'); put(52, 'A'); put(53, ' 101');
+      return row.join('').trimEnd();
+    })(),
+    'CONECT    8   10',
+    'CONECT   10    8',
+    'CONECT   11   12',
+    'CONECT   12   11   10',
+    'END',
+  ].join('\n');
+  await campaign.writeFile('syn.pdb', synthetic);
+  const synthStrip = await tried('strip_ligand', { file: 'syn.pdb', ligand: 'ZN', name: 'syn-holo-less.pdb' });
+  const synthText = (await campaign.readFile('syn-holo-less.pdb')) || '';
+  const link = lines(synthText, 'LINK');
+  check('a LINK to the zinc goes with it', link.length === 0 && synthStrip.lines_dropped
+        && synthStrip.lines_dropped.link === 1, JSON.stringify(synthStrip.lines_dropped || synthStrip.refused));
+  check('so does its ANISOU, and only that one',
+        synthStrip.lines_dropped && synthStrip.lines_dropped.anisou === 1 && lines(synthText, 'ANISOU').length === 0);
+  check('a CONECT that starts at the zinc is dropped, and one that mentions it loses the entry',
+        lines(synthText, 'CONECT').includes('CONECT   12   11')
+        && !lines(synthText, 'CONECT').some((line) => /\b10\b/.test(line)),
+        lines(synthText, 'CONECT').join(' | '));
+  check('a CONECT with nothing left to point at disappears, and the unrelated one is untouched',
+        !lines(synthText, 'CONECT').some((line) => line.startsWith('CONECT    8'))
+        && lines(synthText, 'CONECT').includes('CONECT   11   12')
+        && lines(synthText, 'CONECT').length === 2,
+        lines(synthText, 'CONECT').join(' | '));
+  check('the TER that closes the other ligand, which was not named, stays',
+        lines(synthText, 'TER').length === 2, String(lines(synthText, 'TER').length));
+  check('and the polymer is exactly what it was',
+        sameAs(lines(synthetic, 'ATOM  '), lines(synthText, 'ATOM  '))
+        && lines(synthText, 'HETATM').length === 2, String(lines(synthText, 'HETATM').length));
+
+  // The same two files, read the other way round, by the tool that exists for it.
+  const same = await tried('sequence_identity', { file_a: 'cam.pdb', file_b: 'cam-no-ca.pdb' });
+  check('a holo and the apo made from it have the identical sequence, by the tool that asks',
+        same.identity === 1 && same.aligned === 144, JSON.stringify([same.identity, same.aligned]));
+}
+
 section('two lobes can be merged into one chain, through the browser agent');
 {
   const campaign = await freshCampaign();
@@ -3168,3 +4538,411 @@ section('two lobes can be asked of one design, through the browser agent');
   check('against without split is refused', /needs `split`/.test(wrong), wrong.slice(0, 70));
 }
 
+section('identity is position for position, and says when it cannot be');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign, fakeApi());
+  const cam = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  await campaign.writeFile('parent.pdb', cam);
+  const tried = async (args) => {
+    try { return await tools.runTool(context, 'sequence_identity', args); }
+    catch (error) {
+      if (!(error instanceof tools.ToolError)) throw error;
+      return { refused: error.message };
+    }
+  };
+  // Every ATOM record of residue `seq` renamed -- a point mutation, with the
+  // side chain left as it was, which is all the sequence reader looks at.
+  const mutate = (text, seqs, to) => text.split('\n').map((line) => (
+    line.startsWith('ATOM  ') && seqs.includes(parseInt(line.slice(22, 26), 10))
+      ? `${line.slice(0, 17)}${to}${line.slice(20)}` : line)).join('\n');
+
+  const self = await tried({ file_a: 'parent.pdb', file_b: 'parent.pdb' });
+  check('a structure against itself is exactly 1, over every residue it has',
+        self.identity === 1 && self.identical === 144 && self.aligned === 144
+        && self.chains[0].paired_by === 'residue number', JSON.stringify([self.identity, self.aligned]));
+
+  const query = cam.split('\n').find((line) => line.startsWith('ATOM  ') && line.slice(17, 20) === 'LEU');
+  const at = parseInt(query.slice(22, 26), 10);
+  await campaign.writeFile('mutant.pdb', mutate(cam, [at], 'ALA'));
+  const point = await tried({ file_a: 'parent.pdb', file_b: 'mutant.pdb' });
+  check('one residue changed is one position fewer in 144, and the reply names the position',
+        point.identical === 143 && point.chains[0].differences.length === 1
+        && point.chains[0].differences[0].at === `A${at}`
+        && point.chains[0].differences[0].was === 'L' && point.chains[0].differences[0].now === 'A',
+        JSON.stringify(point.chains && point.chains[0].differences));
+  check('and the identity is the ratio, not a rounded guess at it',
+        point.identity === Math.round((143 / 144) * 10000) / 10000, String(point.identity));
+  check('the reading says nothing was aligned, so nobody quotes it as homology',
+        /Nothing was aligned/.test(point.how_to_read || ''));
+
+  // A design that is a piece of its parent, numbered as the parent is.
+  const piece = cam.split('\n').filter((line) => !/^(ATOM  |HETATM|TER)/.test(line)
+    || (line.startsWith('ATOM  ') && parseInt(line.slice(22, 26), 10) <= 80)).join('\n');
+  await campaign.writeFile('piece.pdb', piece);
+  const cut = await tried({ file_a: 'parent.pdb', file_b: 'piece.pdb' });
+  check('a piece with the parent\'s numbering is compared where they overlap, and counts what it lacks',
+        cut.identity === 1 && cut.aligned === cut.chains[0].length_b && cut.chains[0].only_in_a > 0
+        && cut.chains[0].only_in_b === 0, JSON.stringify(cut.chains && cut.chains[0]).slice(0, 160));
+
+  // The same residues under other numbers: a rebuilt model, a design renumbered from 1.
+  const shifted = cam.split('\n').map((line) => {
+    if (!/^(ATOM  |HETATM)/.test(line)) return line;
+    const seq = parseInt(line.slice(22, 26), 10) + 1000;
+    return `${line.slice(0, 22)}${String(seq).padStart(4)}${line.slice(26)}`;
+  }).join('\n');
+  await campaign.writeFile('shifted.pdb', shifted);
+  const moved = await tried({ file_a: 'parent.pdb', file_b: 'shifted.pdb' });
+  check('numbered apart but the same length, it pairs by index and says that is what it did',
+        moved.identity === 1 && moved.chains[0].paired_by === 'index', JSON.stringify(moved.chains && moved.chains[0].paired_by));
+
+  const shiftedShort = shifted.split('\n').filter((line) => !line.startsWith('ATOM  ')
+    || parseInt(line.slice(22, 26), 10) <= 1080).join('\n');
+  await campaign.writeFile('shifted-short.pdb', shiftedShort);
+  const lost = await tried({ file_a: 'parent.pdb', file_b: 'shifted-short.pdb' });
+  check('neither numbered alike nor the same length is a refusal, not an alignment',
+        /neither numbered alike nor the same length/.test(lost.refused || ''), (lost.refused || '').slice(0, 100));
+
+  // Chains.
+  const renamed = cam.split('\n').map((line) => (/^(ATOM  |HETATM)/.test(line)
+    ? `${line.slice(0, 21)}B${line.slice(22)}` : line)).join('\n');
+  await campaign.writeFile('chain-b.pdb', renamed);
+  const apart = await tried({ file_a: 'parent.pdb', file_b: 'chain-b.pdb' });
+  check('chains with no id in common are refused, with the two arguments that fix it',
+        /chain_a and chain_b/.test(apart.refused || ''), (apart.refused || '').slice(0, 100));
+  const named = await tried({ file_a: 'parent.pdb', file_b: 'chain-b.pdb', chain_a: 'A', chain_b: 'B' });
+  check('and naming them compares them', named.identity === 1 && named.chains[0].chain_b === 'B',
+        named.refused || '');
+  const missing = await tried({ file_a: 'parent.pdb', file_b: 'parent.pdb', chain_a: 'Z' });
+  check('a chain that is not there is refused, naming the ones that are',
+        /no polymer chain Z/.test(missing.refused || '') && /A/.test(missing.refused || ''), missing.refused);
+}
+
+/* ------------------------------- the bench test, through the tool surface
+
+   The geometry of `coupling_plan` is checked in tools/check.mjs, against the
+   action. What is checked here is the half that differs between the two
+   agents: the schema the model is handed, the keys this file hand-writes on
+   the way in, and whether the brief tells the model the tool exists. The last
+   block sends ONE request through both agents and compares the replies key by
+   key, because this file is where the browser agent's copy of the arguments
+   lives and it is the copy that drifts.                                     */
+
+section('coupling_plan: the tool both agents are handed');
+{
+  const entry = TABLE.tools.find((t) => t.name === 'coupling_plan');
+  check('coupling_plan is exported, and costs cpu rather than a card',
+        entry && entry.cost === 'cpu', entry && entry.cost);
+  check('and the page has a body for it', tools.TOOLS.has('coupling_plan'));
+  const schema = entry.parameters;
+  check('the three numbers with no default are required of the model',
+        ['r0', 'reach', 'kd_tolerance_fold'].every((key) => schema.required.includes(key)),
+        schema.required.join(', '));
+  check('and so are the two selections, and the ion',
+        ['across', 'hold_still', 'ion'].every((key) => schema.required.includes(key)));
+  check('the optional arguments are the ones the plan listed, and no others',
+        Object.keys(schema.properties).filter((key) => !schema.required.includes(key))
+          .join(',') === 'label_sites,cutoff,shell_clearance,buried_sasa,min_samples,limit',
+        Object.keys(schema.properties).filter((key) => !schema.required.includes(key)).join(','));
+  check('the description tells the model a dye pair by name is refused',
+        /dye pair BY NAME is refused/.test(entry.description));
+  check('and that the reply is a checklist for a bench scientist, not a protocol',
+        /checklist for a\s+bench scientist/.test(entry.description)
+        && /not a validated\s+protocol/.test(entry.description));
+  check('and that nothing in it claims the mutant loses the site',
+        /PRE-REGISTERED PREDICTION/.test(entry.description));
+  check('and that there are no populations in it',
+        /no populations in it/.test(entry.description));
+  check('the brief tells the model the tool exists and when to reach for it',
+        /coupling_plan/.test(INSTRUCTIONS)
+        && /COUPLED, NOT OBSERVED SEPARATELY/.test(INSTRUCTIONS));
+  check('and that the brief puts its section after the switch gate, and names it in '
+        + 'the build order before that',
+        INSTRUCTIONS.indexOf('WHETHER IT SWITCHED')
+          < INSTRUCTIONS.indexOf('COUPLED, NOT OBSERVED SEPARATELY')
+        && INSTRUCTIONS.indexOf('coupling_plan, before you write the report')
+          < INSTRUCTIONS.indexOf('WHETHER IT SWITCHED'));
+}
+
+section('coupling_plan: the same request through both agents');
+{
+  const campaign = await freshCampaign('design a real zinc-gated hinge');
+  const context = contextFor(campaign, fakeApi());
+  // The same synthetic hinge tools/check.mjs uses, built here so the two
+  // agents are handed byte-identical files.
+  const hinge = (angle, ion, jitter, seed) => {
+    let state = (seed * 2654435761) % 2147483647;
+    const noise = () => {
+      state = (state * 48271) % 2147483647;
+      return ((state / 2147483647) - 0.5) * 2 * jitter;
+    };
+    const lines = ['HEADER    SYNTHETIC HINGE'];
+    const od = [];
+    let serial = 0;
+    const atom = (name, resName, seq, element, p) => {
+      if (name === 'OD1') od.push(p);
+      serial++;
+      lines.push(`ATOM  ${String(serial).padStart(5)} ${name.padEnd(4)} ${resName.padEnd(3)} `
+        + `A${String(seq).padStart(4)}    `
+        + `${(p[0] + noise()).toFixed(3).padStart(8)}${(p[1] + noise()).toFixed(3).padStart(8)}`
+        + `${(p[2] + noise()).toFixed(3).padStart(8)}  1.00  0.00          `
+        + `${element.padStart(2)}  `);
+    };
+    const PIVOT = [4, 0, 0];
+    const turn = (p) => {
+      const t = (angle * Math.PI) / 180;
+      const dx = p[0] - PIVOT[0];
+      const dy = p[1] - PIVOT[1];
+      return [PIVOT[0] + dx * Math.cos(t) - dy * Math.sin(t),
+              PIVOT[1] + dx * Math.sin(t) + dy * Math.cos(t), p[2]];
+    };
+    const backbone = (seq, resName, ca, rotate) => {
+      const place = (offset) => {
+        const p = [ca[0] + offset[0], ca[1] + offset[1], ca[2] + offset[2]];
+        return rotate ? turn(p) : p;
+      };
+      atom('N', resName, seq, 'N', place([-1.2, 0.5, 0]));
+      atom('CA', resName, seq, 'C', place([0, 0, 0]));
+      atom('C', resName, seq, 'C', place([1.2, 0.5, 0]));
+      atom('O', resName, seq, 'O', place([1.4, 0.6, 1.1]));
+      atom('CB', resName, seq, 'C', place([0, -1.5, 0.2]));
+    };
+    for (let i = 1; i <= 12; i++) {
+      backbone(i, i === 12 ? 'ASP' : (i % 3 === 0 ? 'SER' : 'LEU'), [-(12 - i) * 3.8, 0, 0], false);
+      if (i === 12) {
+        atom('CG', 'ASP', i, 'C', [1.0, -2.6, 0.2]);
+        atom('OD1', 'ASP', i, 'O', [2.4, -1.1, 0.2]);
+        atom('OD2', 'ASP', i, 'O', [1.2, -3.8, 0.2]);
+      }
+    }
+    for (let j = 51; j <= 62; j++) {
+      backbone(j, j === 51 ? 'ASP' : (j % 4 === 0 ? 'THR' : 'ALA'),
+               [PIVOT[0] + (j - 50) * 3.8, 0, 0], true);
+      if (j === 51) {
+        atom('CG', 'ASP', j, 'C', turn([PIVOT[0] + 3.8 + 1.0, -2.6, 0.2]));
+        atom('OD1', 'ASP', j, 'O', turn([PIVOT[0] + 3.8 - 1.9, -1.1, 0.2]));
+        atom('OD2', 'ASP', j, 'O', turn([PIVOT[0] + 3.8 + 1.2, -3.8, 0.2]));
+      }
+    }
+    if (ion) {
+      const at = [0, 1, 2].map((k) => (od[0][k] + od[1][k]) / 2);
+      serial++;
+      lines.push(`HETATM${String(serial).padStart(5)} ZN   ZN  A 301    `
+        + `${at[0].toFixed(3).padStart(8)}${at[1].toFixed(3).padStart(8)}`
+        + `${at[2].toFixed(3).padStart(8)}  1.00  0.00          ZN  `);
+    }
+    lines.push('END');
+    return lines.join('\n');
+  };
+
+  const files = {
+    'closed.pdb': hinge(15, true, 0, 1),
+    'open.pdb': hinge(105, false, 0, 1),
+    'zinc-1.pdb': hinge(15, true, 0.25, 1),
+    'zinc-2.pdb': hinge(16, true, 0.25, 2),
+    'zinc-3.pdb': hinge(14, true, 0.25, 3),
+    'apo-1.pdb': hinge(105, false, 0.25, 4),
+    'apo-2.pdb': hinge(103, false, 0.25, 5),
+    'apo-3.pdb': hinge(107, false, 0.25, 6),
+  };
+  for (const [name, text] of Object.entries(files)) await campaign.writeFile(name, text);
+
+  const args = {
+    states: [{ name: 'closed', file: 'closed.pdb' }, { name: 'open', file: 'open.pdb' }],
+    predictions: [
+      { condition: 'zinc', expect: 'closed', file: 'zinc-1.pdb' },
+      { condition: 'zinc', expect: 'closed', file: 'zinc-2.pdb' },
+      { condition: 'zinc', expect: 'closed', file: 'zinc-3.pdb' },
+      { condition: 'apo', expect: 'open', file: 'apo-1.pdb' },
+      { condition: 'apo', expect: 'open', file: 'apo-2.pdb' },
+      { condition: 'apo', expect: 'open', file: 'apo-3.pdb' },
+    ],
+    ion: 'ZN', across: 'resi 1-12', hold_still: 'resi 1-12',
+    r0: 54, reach: 10, kd_tolerance_fold: 3,
+  };
+  const browser = await tools.runTool(context, 'coupling_plan', args);
+  check('the browser agent runs it over its own workspace files',
+        browser.pairs[0].separable === true && browser.states.holo === 'closed',
+        browser.pairs[0].pair.join('/'));
+  check('the samples are labelled from the file names when nothing else names them',
+        Object.keys(browser.predictions_select_states.per_condition).join(',') === 'zinc,apo');
+
+  // And now the same request, through the Python tool. The files are written
+  // where that tool can read them; everything else about the request is the
+  // same object, serialised once.
+  const { execFileSync } = await import('node:child_process');
+  // The files go down the pipe rather than into a temp directory: the Python
+  // tool only ever asks its campaign for a name, so a workspace it can read is
+  // two methods, and a check that writes outside the tree is a check that
+  // needs somewhere to write.
+  const driver = 'import json, sys\n'
+    + 'sys.path.insert(0, ".")\n'
+    + 'from proteincad import agent_tools\n'
+    + 'class Named:\n'
+    + '    def __init__(self, there): self.there = there\n'
+    + '    def is_file(self): return self.there\n'
+    + 'class Bag:\n'
+    + '    def __init__(self, files): self.files = files\n'
+    + '    def file_path(self, n): return Named(n in self.files)\n'
+    + '    def read_file(self, n): return self.files[n]\n'
+    + '    def write_file(self, n, t): self.files[n] = t; return n\n'
+    + 'sent = json.load(sys.stdin)\n'
+    + 'context = agent_tools.ToolContext(config=None, jobs=None, scans=None,\n'
+    + '                                  campaign=Bag(sent["files"]))\n'
+    + 'try:\n'
+    + '    print(json.dumps(agent_tools.run_tool(context, "coupling_plan", sent["args"])))\n'
+    + 'except agent_tools.ToolError as error:\n'
+    + '    print(json.dumps({"refused": str(error)}))\n';
+  const throughPython = (sent) => JSON.parse(execFileSync(
+    'python3', ['-c', driver], { cwd: root, encoding: 'utf8',
+      input: JSON.stringify({ files, args: sent }), maxBuffer: 64 * 1024 * 1024 }));
+  const python = throughPython(args);
+  const drift = [];
+  const compare = (a, b, path) => {
+    const left = a === undefined ? 'absent' : (a === null ? 'null' : typeof a);
+    const right = b === undefined ? 'absent' : (b === null ? 'null' : typeof b);
+    if (left !== right) { drift.push(`${path}: ${left} / ${right}`); return; }
+    if (Array.isArray(a) !== Array.isArray(b)) { drift.push(`${path}: array / not`); return; }
+    if (a && typeof a === 'object') {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        compare(a[key], b[key], `${path}.${key}`);
+      }
+      return;
+    }
+    if (a !== b) drift.push(`${path}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`);
+  };
+  compare(browser, python, 'reply');
+  check('TWO AGENTS, ONE CONTRACT: the same request comes back identical from both',
+        drift.length === 0, drift.slice(0, 4).join(' | '));
+
+  // And the same for a request that must be refused, because a refusal that
+  // differs between the two agents is a tool that behaves differently.
+  for (const [what, missing] of [['r0', 'r0'], ['reach', 'reach'],
+    ['kd_tolerance_fold', 'kd_tolerance_fold'], ['across', 'across'],
+    ['hold_still', 'hold_still']]) {
+    const sent = { ...args };
+    delete sent[missing];
+    let browserSaid = '';
+    try { await tools.runTool(context, 'coupling_plan', sent); }
+    catch (error) { browserSaid = error.message; }
+    const pythonSaid = (throughPython(sent).refused || '').replace(/^`/, '`');
+    check(`and so does the refusal when \`${what}\` is left out`,
+          browserSaid.length > 40 && browserSaid === pythonSaid,
+          `${browserSaid.slice(0, 40)} / ${pythonSaid.slice(0, 40)}`);
+  }
+}
+
+/* --------------------------- the strain check, through the tool surface
+
+   The geometry is checked in tools/check.mjs against the action. Here: the
+   schema the model is handed, the keys this file hand-writes, whether the brief
+   says the tool exists, and the one thing that genuinely differs between the
+   two agents -- the page cannot run a binary or a Python library, so it reports
+   the canonical backends as not asked rather than as absent.               */
+
+section('stereochemistry: the tool both agents are handed');
+{
+  const entry = TABLE.tools.find((t) => t.name === 'stereochemistry');
+  check('stereochemistry is exported, and costs cpu rather than a card',
+        entry && entry.cost === 'cpu', entry && entry.cost);
+  check('and the page has a body for it', tools.TOOLS.has('stereochemistry'));
+  check('only the file is required: every threshold has a default and is echoed',
+        entry.parameters.required.join(',') === 'file');
+  check('the thresholds the plan listed are all settable',
+        ['min_overlap', 'bond_separation', 'buried_atom_sasa', 'hbond_distance', 'cis_limit',
+          'twist_limit', 'eclipsed_limit', 'limit', 'interface']
+          .every((key) => key in entry.parameters.properties));
+  check('the description refuses the three words before it says anything else',
+        /no clashscore, no Ramachandran outlier percentage/i.test(entry.description)
+        && /and those words are not used/.test(entry.description));
+  check('and warns that a backbone with no side chains cannot fail a side-chain test',
+        /NOTHING TO CHECK/.test(entry.description)
+        && /a reply full of zeros reads as a\s+pass/.test(entry.description));
+  check('and says nothing is substituted while a backend is absent',
+        /Nothing is\s+substituted/.test(entry.description)
+        && /Neither has ever run in this project/.test(entry.description));
+  check('the brief tells the model the tool exists, and when it is worth running',
+        /stereochemistry/.test(INSTRUCTIONS)
+        && /STRAIN, CLASHES AND BURIED UNSATS/.test(INSTRUCTIONS));
+}
+
+section('stereochemistry: the same request through both agents');
+{
+  const campaign = await freshCampaign('check a design for strain');
+  const context = contextFor(campaign, fakeApi());
+  const cam = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  await campaign.writeFile('cam.pdb', cam);
+
+  const args = { file: 'cam.pdb', interface: { between: 'resi 1-75', and: 'resi 82-146' } };
+  const browser = await tools.runTool(context, 'stereochemistry', args);
+  check('the browser agent runs it over its own workspace file',
+        browser.torsions.counts.eclipsed_chi1 === 21
+        && browser.buried_unsatisfied_polars.at_the_interface.buried_by_the_closure > 0,
+        JSON.stringify(browser.torsions.counts));
+
+  const { execFileSync } = await import('node:child_process');
+  const driver = 'import json, sys\n'
+    + 'sys.path.insert(0, ".")\n'
+    + 'from proteincad import agent_tools\n'
+    + 'class Named:\n'
+    + '    def __init__(self, there): self.there = there\n'
+    + '    def is_file(self): return self.there\n'
+    + 'class Bag:\n'
+    + '    def __init__(self, files): self.files = files\n'
+    + '    def file_path(self, n): return Named(n in self.files)\n'
+    + '    def read_file(self, n): return self.files[n]\n'
+    + '    def write_file(self, n, t): self.files[n] = t; return n\n'
+    + 'sent = json.load(sys.stdin)\n'
+    + 'context = agent_tools.ToolContext(config=None, jobs=None, scans=None,\n'
+    + '                                  campaign=Bag(sent["files"]))\n'
+    + 'try:\n'
+    + '    print(json.dumps(agent_tools.run_tool(context, "stereochemistry", sent["args"])))\n'
+    + 'except agent_tools.ToolError as error:\n'
+    + '    print(json.dumps({"refused": str(error)}))\n';
+  const throughPython = (sent) => JSON.parse(execFileSync(
+    'python3', ['-c', driver], { cwd: root, encoding: 'utf8',
+      input: JSON.stringify({ files: { 'cam.pdb': cam }, args: sent }),
+      maxBuffer: 64 * 1024 * 1024 }));
+  const python = throughPython(args);
+
+  const drift = [];
+  const compare = (a, b, path) => {
+    const left = a === undefined ? 'absent' : (a === null ? 'null' : typeof a);
+    const right = b === undefined ? 'absent' : (b === null ? 'null' : typeof b);
+    if (left !== right) { drift.push(`${path}: ${left} / ${right}`); return; }
+    if (a && typeof a === 'object') {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        compare(a[key], b[key], `${path}.${key}`);
+      }
+      return;
+    }
+    if (a !== b) drift.push(`${path}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`);
+  };
+  const { backends: fromPage, verdict: pageVerdict, ...pageRest } = browser;
+  const { backends: fromServer, verdict: serverVerdict, ...serverRest } = python;
+  compare(pageRest, serverRest, 'reply');
+  check('TWO AGENTS, ONE CONTRACT: every measured number is identical in both',
+        drift.length === 0, drift.slice(0, 4).join(' | '));
+  check('and the backends block has the same rows, in the same order, both sides',
+        fromPage.map((row) => row.id).join(',') === fromServer.map((row) => row.id).join(',')
+        && fromPage.every((row, i) => row.available === fromServer[i].available),
+        `${fromPage.map((r) => r.id)} / ${fromServer.map((r) => r.id)}`);
+  check('the page says it cannot ask them; the server says what is missing from it',
+        fromPage.every((row) => /not asked here/.test(row.why))
+        && /none of them is on PATH/.test(fromServer.find((row) => row.id === 'probe').why)
+        && /PyRosetta is not installed/
+          .test(fromServer.find((row) => row.id === 'rosetta').why),
+        fromServer.map((row) => row.why.slice(0, 40)).join(' | '));
+  check('neither side reports a clashscore, because neither can compute one',
+        fromPage.concat(fromServer).every((row) => row.clashscore === undefined));
+  check('and the server\u2019s rows carry the one command each backend needs',
+        fromServer.find((row) => row.id === 'rosetta').how_to_install
+          === 'python3 -m proteincad.landscape setup-rosetta'
+        && /reduce/.test(fromServer.find((row) => row.id === 'probe').how_to_install));
+  check('both verdicts end on no canonical backend having answered',
+        /No canonical backend answered/.test(pageVerdict)
+        && /No canonical backend answered/.test(serverVerdict));
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

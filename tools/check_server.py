@@ -6593,10 +6593,15 @@ def _letters(pdb, kind):
     return sorted({line[21] for line in pdb.splitlines() if line.startswith(kind)})
 
 
+# Two atoms each, so these are ligands. They were one atom apiece, which was
+# fine until a lone atom stopped being something PLACER's `ligand` protocol will
+# be asked about; a stand-in for a haem has to be at least a molecule.
 _shared = _plain(_chain("A", ["ALA", "SER", "LEU"])
                  + [_atom("HETATM", 99, "C1", "HEM", "A", "142", 4.0, 4.0),
-                    _atom("HETATM", 100, "C1", "HEM", "B", "148", 40.0, 4.0),
-                    _atom("HETATM", 101, "O", "HOH", "A", "201", 8.0, 8.0)])
+                    _atom("HETATM", 100, "C2", "HEM", "A", "142", 5.4, 4.0),
+                    _atom("HETATM", 101, "C1", "HEM", "B", "148", 40.0, 4.0),
+                    _atom("HETATM", 102, "C2", "HEM", "B", "148", 41.4, 4.0),
+                    _atom("HETATM", 103, "O", "HOH", "A", "201", 8.0, 8.0)])
 _pdb, _site, _back, _notes = placer_prepare(_shared, {"predictLigand": ["A-HEM-142"]})
 check("a ligand on a protein's chain gets a letter of its own",
       not set(_letters(_pdb, "ATOM")) & set(_letters(_pdb, "HETATM")),
@@ -6700,7 +6705,7 @@ check("2.9 A is not described as above 4",
       "Above" not in placer_verdict({"prmsd_best": 2.9, "plddt_best": 0.6})["reading"])
 check("the atoms are counted from the file",
       placer_pose([{"rmsd": 1.25}], _shared, {"predictLigand": ["A-HEM-142"]})
-      == {"ligand_atoms": 1, "pose_rmsd": 1.25})
+      == {"ligand_atoms": 2, "pose_rmsd": 1.25})
 check("side chains have no pose", placer_pose([{"rmsd": 0.0}], _ubq, {"targetRes": "A-20"}) == {})
 
 # -- where a Mac puts it ----------------------------------------------------
@@ -6785,8 +6790,12 @@ check("a residue that is there is not", not site_absences(_ubq, {"targetRes": "A
 check("a ligand that is not in the file is refused by name",
       "no ligand HEM" in "; ".join(site_absences(_ubq, {"predictLigand": ["HEM"]})),
       "; ".join(site_absences(_ubq, {"predictLigand": ["HEM"]}))[:90])
+# Two atoms, so that it is a molecule: one atom is an ion, and an ion is refused
+# by name (below), which is a different question from whether the name is there.
 _with_hem = _ubq + ("HETATM 9001 FE   HEM B 500      10.000  10.000  10.000  1.00 20.00"
-                    "          FE\n")
+                    "          FE\n"
+                    "HETATM 9003 NA   HEM B 500      12.000  10.000  10.000  1.00 20.00"
+                    "           N\n")
 check("and one that is, in any of the three spellings PLACER takes",
       not any(site_absences(_with_hem, {"predictLigand": [name]})
               for name in ("HEM", "B-500", "B-HEM-500")),
@@ -6797,11 +6806,69 @@ check("the wrong order of the three is not a match, because it is not PLACER's",
 # leaves solvent out; the check a *name* gets must not, or this would be
 # refused for a structure that plainly has one.
 _with_so4 = _ubq + ("HETATM 9002  S   SO4 A 200       5.000   5.000   5.000  1.00 20.00"
-                    "           S\n")
+                    "           S\n"
+                    "HETATM 9004  O1  SO4 A 200       6.400   5.000   5.000  1.00 20.00"
+                    "           O\n")
 check("solvent is excluded from the menu but not from what can be named",
       not any(e["name"] == "SO4" for e in ligand_residues(_with_so4))
       and not site_absences(_with_so4, {"predictLigand": ["SO4"]}),
       str([e["id"] for e in ligand_residues(_with_so4, solvent=True)][:4]))
+
+# -- a single atom is not something PLACER judges ----------------------------
+#
+# Upstream nudge a lone atom rather than placing it, so the prmsd is about 0.2
+# wherever it is. That number used to be bought with a machine and a pull of the
+# classic image; it is refused where the spec is made instead, by every route
+# that reaches PLACER, and the refusal says what to ask in its place.
+from proteincad.colab_worker import PLACER_RESIDUE_SHAPE, placer_residues  # noqa: E402
+
+_cam = (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text()
+_lone_text = "; ".join(site_absences(_cam, {"predictLigand": ["A-CA-149"]}))
+check("naming a lone calcium is refused where the site is checked, by its own name",
+      _lone_text.startswith("A-CA-149 is a single atom") and "0.2" in _lone_text, _lone_text[:90])
+check("and the refusal lists the residues that hold it, nearest donor first, in PLACER's spelling",
+      "`A-26-THR`" in _lone_text and _lone_text.index("`A-26-THR`") < _lone_text.index("`A-22-ASP`")
+      and all(PLACER_RESIDUE_SHAPE.fullmatch(label) for label in
+              re.findall(r"`(A-\d+-[A-Z]+)`", _lone_text)), _lone_text[110:230])
+check("and says what the protocol it points at leaves out, so it is not read as judging the ion",
+      "leaves the ligand out" in _lone_text and "preorganisation" in _lone_text)
+check("a name that picks out four ions is refused for all four, not drawn from at random",
+      "A-CA-152" in "; ".join(site_absences(_cam, {"predictLigand": ["CA"]})).split(" are a single")[0])
+check("a molecule is not refused, and neither is a name that is not there refused for this reason",
+      not site_absences(_cam, {"predictLigand": ["EOH"]})
+      and "single atom" not in "; ".join(site_absences(_cam, {"predictLigand": ["ZN"]})))
+
+
+def _ion(serial, alt, x, occupancy=1.0):
+    return (f"HETATM{serial:5d} {'ZN':<4}{alt}{'ZN':>3} A{300:4d}    {x:8.3f}{90.0:8.3f}"
+            f"{90.0:8.3f}{occupancy:6.2f}{10.0:6.2f}          ZN  \n")
+
+
+_two_conformers = _cam + _ion(2000, "A", 90.0, 0.5) + _ion(2001, "B", 90.5, 0.5)
+check("an ion drawn in two positions is still one atom, because PLACER is shown one",
+      "A-ZN-300 is a single atom" in "; ".join(site_absences(_two_conformers,
+                                                           {"predictLigand": ["ZN"]})),
+      str(len(placer_residues(_two_conformers)[("A", "300", "ZN")]["atoms"])))
+_stranded = _cam + _ion(2000, " ", 90.0)
+_stranded_text = "; ".join(site_absences(_stranded, {"predictLigand": ["ZN"]}))
+check("an ion nothing holds is refused too, and the refusal says nothing holds it",
+      "No nitrogen, oxygen or sulfur" in _stranded_text and "within 3.2 A" in _stranded_text,
+      _stranded_text[-120:])
+check("placer_prepare says the same, for a job that reached the worker another way",
+      "single atom" in str(_raises(lambda: placer_prepare(_cam, {"predictLigand": ["A-CA-150"]}))))
+check("an ion that is held where it is, rather than predicted, is not refused",
+      bool(placer_prepare(_cam, {"targetRes": "A-20", "fixedLigand": ["A-CA-149"]})))
+check("the standalone score is refused at submission",
+      "single atom" in str(_raises(lambda: validate_spec(build_placer_spec_for_text(
+          _cam, "cam.pdb", {"predictLigand": ["CA"]}, {"mode": "ligand", "model": "mock"})))
+          or ""))
+check("and so is the fold job's own, which never calls placer_prepare",
+      "single atom" in str(_raises(lambda: fold_scoring(
+          {"siteLigand": ["A-CA-149"]}, _cam, [])) or ""))
+check("the pocket protocol on a residue that holds it is accepted, which is where it points",
+      validate_spec(build_placer_spec_for_text(
+          _cam, "cam.pdb", {"targetRes": "A-20"}, {"mode": "pocket", "model": "mock"}))["mode"]
+      == "pocket")
 check("a named ligand is checked against the whole structure, not just one chain",
       bool(ligand_matches(ligand_residues(_with_hem, solvent=True), "HEM")))
 _absent = str(_raises(lambda: build_fold_spec(
@@ -7153,6 +7220,69 @@ check("a ligand whose code belongs to something else is sent under no code at al
       and _custom["ligands"][0]["name"] == "HEM")
 check("a hydrogen-bond condition must name atoms", "name the atoms" in " ".join(
     _doc("ligand", _both, ligand="A201", run={"hbondDonor": "HEM"})[1]))
+
+# An ion and the atoms that coordinate it, asked for in the protocol that keeps
+# no protein. 30 Nov: three attempts, each refused with "there is no chain A in
+# the file sent (it has none)" -- about a structure that has a chain A -- and the
+# campaign stopped to ask whether `motif` would do. It would. The refusal now
+# says so, once, whichever way the file arrived.
+_site = _pdb(_protein("A", 12), _lig("ZN", "A", 302, 20, ("ZN",)),
+             _lig("ZN", "A", 303, 40, ("ZN",)))
+_alone = _pdb(_lig("ZN", "A", 302, 20, ("ZN",)), _lig("ZN", "A", 303, 40, ("ZN",)))
+_donors = "A3: OH\nA5: OH\nA7: OH"
+for _how, _file in (("with the protein still in it", _site), ("as the browser sends it", _alone)):
+    _p = _doc("ligand", _file, ligand="A302", run={"fixedAtoms": _donors})[1]
+    check(f"donor atoms of residues in the ligand protocol are refused, {_how}, "
+          "and the way out is named",
+          len(_p) == 1 and "keeps none of the protein" in _p[0]
+          and "`enzyme`" in _p[0] and "`motif`" in _p[0], str(_p))
+    check(f"and it does not say the structure has no chain, {_how}",
+          "no chain" not in " ".join(_p) and "nothing to hold" not in " ".join(_p), str(_p))
+check("every setting that names atoms says it the same way",
+      all("keeps none of the protein" in " ".join(
+          _doc("ligand", _site, ligand="A302", run={key: _donors})[1])
+          for key in ("hotspotAtoms", "buried", "partiallyBuried", "exposed",
+                      "hbondDonor", "hbondAcceptor")))
+check("six residues are one sentence, with all of them in it",
+      len(_doc("ligand", _site, ligand="A302", run={"fixedAtoms": "A1: OH\nA2: OH\nA3: OH\n"
+                                                   "A4: OH\nA5: OH\nA6: OH"})[1]) == 1)
+check("a second ion that is in the file is still called what it is, not a residue",
+      "is in the file but this job is not about it" in " ".join(
+          _doc("ligand", _site, ligand="A302", run={"fixedAtoms": "A303"})[1]))
+check("the ligand's own atoms are still conditions the protocol takes",
+      _doc("ligand", _site, ligand="A302", run={"buried": "A302: ZN"})[0]
+      .get("select_buried") == {"Z1": "ZN"})
+for _use, _extra in (("enzyme", {}),
+                     ("motif", {"contigs": "6-6,A3,4-4,A5,4-4,A7,6-6"})):
+    _d, _p, _plan = _doc(_use, _site, 30, 30, ligand="A302", picked=["A3", "A5", "A7"],
+                         run={"fixedAtoms": _donors}, **_extra)
+    check(f"the same ion and donors are accepted by {_use}, the ion held whole",
+          not _p and _d["select_fixed_atoms"] == {"A3": "OH", "A5": "OH", "A7": "OH", "Z1": "ALL"}
+          and _d["ligand"] == "Z1", str((_d, _p)))
+check("and only the ion that was named travels with them",
+      _plan["pdb"].count("HETATM") == 1 and " Z   1 " in _plan["pdb"],
+      _plan["pdb"].count("HETATM"))
+check("a contig typed into the ligand protocol points at the one that takes it",
+      "`motif`" in " ".join(_doc("ligand", _site, ligand="A302", contigs="A1-3,6")[1]))
+
+# Two placed domains with a linker to build, which was the next wall. The agent
+# typed a contig into `enzyme`, was refused, and called the protocol unable to
+# keep two domains. It can: `unindex` takes the order, and a number in it is a
+# gap. The refusal now says so; this is the thing it says being true.
+_two = _pdb(_protein("A", 12), _protein("B", 12, x=300))
+_d, _p, _plan = _doc("enzyme", _two, 30, 30, picked=["A1", "B1"],
+                     run={"unindex": "A1-12,6,B1-12", "motifAtoms": "all"})
+check("enzyme keeps two whole domains with a gap between them, through `unindex`",
+      not _p and _d["unindex"] == "A1-12,6,B1-12" and "contig" not in _d, str((_d, _p)))
+check("and holds every atom of both, because nothing narrows it",
+      "select_fixed_atoms" not in _d
+      and len(_plan["fixed"]["A1"]) == 12 and len(_plan["fixed"]["B12"]) == 12,
+      str({k: len(v) for k, v in list(_plan["fixed"].items())[:3]}))
+_refused = " ".join(_doc("enzyme", _two, 30, 30, picked=["A1", "B1"],
+                         contigs="A1-12,6,B1-12")[1])
+check("a contig typed into enzyme is refused, and the refusal names the field that takes it",
+      "takes a length and no contig" in _refused and "`unindex`" in _refused
+      and "A1-66,12,B1-66" in _refused and "a number is a gap" in _refused, _refused[:140])
 
 _d, _p, _plan = _doc("enzyme", _both, ligand="A201", picked=["A3", "A7"])
 check("an active site is unindexed, with only its functional ends held",

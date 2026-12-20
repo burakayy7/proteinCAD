@@ -1,0 +1,402 @@
+{
+  "cam A-CA-149": {
+    "reply": {
+      "ion": {
+        "label": "A-CA-149",
+        "name": "CA",
+        "read_as": "Ca(II)",
+        "formal_charge": 2
+      },
+      "cutoff": 3,
+      "donors": [
+        {
+          "residue": "A26",
+          "residue_name": "THR",
+          "atom": "O",
+          "element": "O",
+          "distance": 2.35,
+          "bond_valence": 0.359
+        },
+        {
+          "residue": "A31",
+          "residue_name": "GLU",
+          "atom": "OE2",
+          "element": "O",
+          "distance": 2.38,
+          "bond_valence": 0.327
+        },
+        {
+          "residue": "A24",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.39,
+          "bond_valence": 0.316
+        },
+        {
+          "residue": "A20",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.42,
+          "bond_valence": 0.297
+        },
+        {
+          "residue": "A31",
+          "residue_name": "GLU",
+          "atom": "OE1",
+          "element": "O",
+          "distance": 2.43,
+          "bond_valence": 0.289
+        },
+        {
+          "residue": "A22",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.5,
+          "bond_valence": 0.238
+        },
+        {
+          "residue": "A181",
+          "residue_name": "HOH",
+          "atom": "O",
+          "element": "O",
+          "distance": 2.62,
+          "bond_valence": 0.169,
+          "water": true
+        }
+      ],
+      "coordination_number": 7,
+      "bond_valence_sum": 2,
+      "bond_valence": {
+        "B": 0.37,
+        "R0": {
+          "O": 1.967,
+          "N": 2.14,
+          "S": 2.45
+        },
+        "source": "R0 from Brese & O'Keeffe (1991), Acta Cryst. B47, 192-197 -- Table 2 for oxygen, Table 3 for nitrogen and sulfur; B = 0.37 A from Brown & Altermatt (1985), Acta Cryst. B41, 244-247. Sum of exp((R0 - Ri) / B) over the donors within 3 A."
+      },
+      "waters_among_donors": 1,
+      "waters_note": "1 of these donors are water. They count in the sum, and they should -- a real site is often completed by water. But a designed backbone has no water in it, so a design whose shell is made up by water here is a design whose shell is short by that many protein donors.",
+      "bond_valence_band": {
+        "acceptable": [
+          1.7,
+          2.3
+        ],
+        "borderline": [
+          1.4,
+          2.6
+        ],
+        "verdict": "acceptable",
+        "source": "CheckMyMetal -- Zheng, Chordia, Cooper, Chruszcz, Muller, Sheldrick & Minor (2014), Nature Protocols 9, 156-170."
+      },
+      "verdict": [
+        "No `across` was given, so nothing here says whether this shell spans anything. For an ion meant to hold two parts together that is the question, and it is the one measurement this reply does not contain: pass `across` naming one side of the boundary.",
+        "Bond-valence sum 2, inside CheckMyMetal's acceptable 1.7 to 2.3 for Ca(II). The shell is the right size at the right distances.",
+        "Coordination number 7 within 3 A, 1 of them water. Read it after the two above: the count alone does not say the donors are at the right distances, and the sum does."
+      ],
+      "not_computed": [
+        "No binding affinity. A bond-valence sum says the geometry of this shell is or is not what that ion makes; it is not a dissociation constant and does not become one. There is no affinity number anywhere in this build.",
+        "A geometrically ideal shell is NOT evidence that the ion binds. Whether the site is formed in the first place, what it costs to desolvate the ion, and what the protein pays to hold the donors in place are all free energies, and none of them is in these coordinates.",
+        "Whether this geometry is an input. If the ion and its donors were held by `fixedAtoms` or `motifAtoms` in the run that made this file, these distances are the ones that were pinned and this tool is measuring its own input. That cannot be read off a structure -- those are run settings, and they live in the job spec rather than in the file -- so check the job before reading any of this as a property of the design."
+      ]
+    }
+  },
+  "cam A-CA-149 across lobe one": {
+    "reply": {
+      "ion": {
+        "label": "A-CA-149",
+        "name": "CA",
+        "read_as": "Ca(II)",
+        "formal_charge": 2
+      },
+      "cutoff": 3,
+      "donors": [
+        {
+          "residue": "A26",
+          "residue_name": "THR",
+          "atom": "O",
+          "element": "O",
+          "distance": 2.35,
+          "bond_valence": 0.359,
+          "side": "in"
+        },
+        {
+          "residue": "A31",
+          "residue_name": "GLU",
+          "atom": "OE2",
+          "element": "O",
+          "distance": 2.38,
+          "bond_valence": 0.327,
+          "side": "in"
+        },
+        {
+          "residue": "A24",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.39,
+          "bond_valence": 0.316,
+          "side": "in"
+        },
+        {
+          "residue": "A20",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.42,
+          "bond_valence": 0.297,
+          "side": "in"
+        },
+        {
+          "residue": "A31",
+          "residue_name": "GLU",
+          "atom": "OE1",
+          "element": "O",
+          "distance": 2.43,
+          "bond_valence": 0.289,
+          "side": "in"
+        },
+        {
+          "residue": "A22",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.5,
+          "bond_valence": 0.238,
+          "side": "in"
+        },
+        {
+          "residue": "A181",
+          "residue_name": "HOH",
+          "atom": "O",
+          "element": "O",
+          "distance": 2.62,
+          "bond_valence": 0.169,
+          "side": "out",
+          "water": true
+        }
+      ],
+      "coordination_number": 7,
+      "bond_valence_sum": 2,
+      "bond_valence": {
+        "B": 0.37,
+        "R0": {
+          "O": 1.967,
+          "N": 2.14,
+          "S": 2.45
+        },
+        "source": "R0 from Brese & O'Keeffe (1991), Acta Cryst. B47, 192-197 -- Table 2 for oxygen, Table 3 for nitrogen and sulfur; B = 0.37 A from Brown & Altermatt (1985), Acta Cryst. B41, 244-247. Sum of exp((R0 - Ri) / B) over the donors within 3 A."
+      },
+      "waters_among_donors": 1,
+      "waters_note": "1 of these donors are water. They count in the sum, and they should -- a real site is often completed by water. But a designed backbone has no water in it, so a design whose shell is made up by water here is a design whose shell is short by that many protein donors.",
+      "bond_valence_band": {
+        "acceptable": [
+          1.7,
+          2.3
+        ],
+        "borderline": [
+          1.4,
+          2.6
+        ],
+        "verdict": "acceptable",
+        "source": "CheckMyMetal -- Zheng, Chordia, Cooper, Chruszcz, Muller, Sheldrick & Minor (2014), Nature Protocols 9, 156-170."
+      },
+      "across": "resi 1-75",
+      "across_split": {
+        "resi 1-75": 6,
+        "elsewhere": 0,
+        "water": 1,
+        "spans": false
+      },
+      "verdict": [
+        "EVERY protein donor is on one side of resi 1-75: 6 in, 0 out, and 1 water. An ion coordinated from one side only cannot staple a hinge shut however well it is coordinated -- it is bound to one part and the other is not holding it. Whatever the sum below says, this site does not couple the two parts. The water does not change that: a water is not the other side of a hinge, and it is not in a designed backbone at all.",
+        "Bond-valence sum 2, inside CheckMyMetal's acceptable 1.7 to 2.3 for Ca(II). The shell is the right size at the right distances.",
+        "Coordination number 7 within 3 A, 1 of them water. Read it after the two above: the count alone does not say the donors are at the right distances, and the sum does."
+      ],
+      "not_computed": [
+        "No binding affinity. A bond-valence sum says the geometry of this shell is or is not what that ion makes; it is not a dissociation constant and does not become one. There is no affinity number anywhere in this build.",
+        "A geometrically ideal shell is NOT evidence that the ion binds. Whether the site is formed in the first place, what it costs to desolvate the ion, and what the protein pays to hold the donors in place are all free energies, and none of them is in these coordinates.",
+        "Whether this geometry is an input. If the ion and its donors were held by `fixedAtoms` or `motifAtoms` in the run that made this file, these distances are the ones that were pinned and this tool is measuring its own input. That cannot be read off a structure -- those are run settings, and they live in the job spec rather than in the file -- so check the job before reading any of this as a property of the design."
+      ]
+    }
+  },
+  "cam A-CA-149 at 2.6": {
+    "reply": {
+      "ion": {
+        "label": "A-CA-149",
+        "name": "CA",
+        "read_as": "Ca(II)",
+        "formal_charge": 2
+      },
+      "cutoff": 2.6,
+      "donors": [
+        {
+          "residue": "A26",
+          "residue_name": "THR",
+          "atom": "O",
+          "element": "O",
+          "distance": 2.35,
+          "bond_valence": 0.359
+        },
+        {
+          "residue": "A31",
+          "residue_name": "GLU",
+          "atom": "OE2",
+          "element": "O",
+          "distance": 2.38,
+          "bond_valence": 0.327
+        },
+        {
+          "residue": "A24",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.39,
+          "bond_valence": 0.316
+        },
+        {
+          "residue": "A20",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.42,
+          "bond_valence": 0.297
+        },
+        {
+          "residue": "A31",
+          "residue_name": "GLU",
+          "atom": "OE1",
+          "element": "O",
+          "distance": 2.43,
+          "bond_valence": 0.289
+        },
+        {
+          "residue": "A22",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.5,
+          "bond_valence": 0.238
+        }
+      ],
+      "coordination_number": 6,
+      "bond_valence_sum": 1.83,
+      "bond_valence": {
+        "B": 0.37,
+        "R0": {
+          "O": 1.967,
+          "N": 2.14,
+          "S": 2.45
+        },
+        "source": "R0 from Brese & O'Keeffe (1991), Acta Cryst. B47, 192-197 -- Table 2 for oxygen, Table 3 for nitrogen and sulfur; B = 0.37 A from Brown & Altermatt (1985), Acta Cryst. B41, 244-247. Sum of exp((R0 - Ri) / B) over the donors within 2.6 A."
+      },
+      "bond_valence_band": {
+        "acceptable": [
+          1.7,
+          2.3
+        ],
+        "borderline": [
+          1.4,
+          2.6
+        ],
+        "verdict": "acceptable",
+        "source": "CheckMyMetal -- Zheng, Chordia, Cooper, Chruszcz, Muller, Sheldrick & Minor (2014), Nature Protocols 9, 156-170."
+      },
+      "verdict": [
+        "No `across` was given, so nothing here says whether this shell spans anything. For an ion meant to hold two parts together that is the question, and it is the one measurement this reply does not contain: pass `across` naming one side of the boundary.",
+        "Bond-valence sum 1.83, inside CheckMyMetal's acceptable 1.7 to 2.3 for Ca(II). The shell is the right size at the right distances.",
+        "Coordination number 6 within 2.6 A. Read it after the two above: the count alone does not say the donors are at the right distances, and the sum does."
+      ],
+      "not_computed": [
+        "No binding affinity. A bond-valence sum says the geometry of this shell is or is not what that ion makes; it is not a dissociation constant and does not become one. There is no affinity number anywhere in this build.",
+        "A geometrically ideal shell is NOT evidence that the ion binds. Whether the site is formed in the first place, what it costs to desolvate the ion, and what the protein pays to hold the donors in place are all free energies, and none of them is in these coordinates.",
+        "Whether this geometry is an input. If the ion and its donors were held by `fixedAtoms` or `motifAtoms` in the run that made this file, these distances are the ones that were pinned and this tool is measuring its own input. That cannot be read off a structure -- those are run settings, and they live in the job spec rather than in the file -- so check the job before reading any of this as a property of the design."
+      ]
+    }
+  },
+  "cam A-CA-5": {
+    "refused": "this structure has no ion called \"A-CA-5\". It holds CA."
+  },
+  "zinc beside two carboxylate oxygens": {
+    "reply": {
+      "ion": {
+        "label": "A-ZN-100",
+        "name": "ZN",
+        "read_as": "Zn(II)",
+        "formal_charge": 2
+      },
+      "cutoff": 3,
+      "donors": [
+        {
+          "residue": "A1",
+          "residue_name": "ASP",
+          "atom": "OD1",
+          "element": "O",
+          "distance": 2.3,
+          "bond_valence": 0.2,
+          "side": "in"
+        },
+        {
+          "residue": "A1",
+          "residue_name": "ASP",
+          "atom": "OD2",
+          "element": "O",
+          "distance": 2.3,
+          "bond_valence": 0.2,
+          "side": "in"
+        }
+      ],
+      "coordination_number": 2,
+      "bond_valence_sum": 0.4,
+      "bond_valence": {
+        "B": 0.37,
+        "R0": {
+          "O": 1.704,
+          "N": 1.77,
+          "S": 2.09
+        },
+        "source": "R0 from Brese & O'Keeffe (1991), Acta Cryst. B47, 192-197 -- Table 2 for oxygen, Table 3 for nitrogen and sulfur; B = 0.37 A from Brown & Altermatt (1985), Acta Cryst. B41, 244-247. Sum of exp((R0 - Ri) / B) over the donors within 3 A."
+      },
+      "bond_valence_band": null,
+      "bond_valence_band_note": "the published CheckMyMetal band for Zn(II) is not in this build -- its bands are set per ion and are NOT a fixed fraction of the formal charge, so calcium's cannot be scaled to this ion without inventing a threshold. Read 0.4 against the formal charge of 2 yourself, and against CheckMyMetal if you have it.",
+      "across": "resi 1",
+      "across_split": {
+        "resi 1": 2,
+        "elsewhere": 0,
+        "water": 0,
+        "spans": false
+      },
+      "verdict": [
+        "EVERY protein donor is on one side of resi 1: 2 in, 0 out. An ion coordinated from one side only cannot staple a hinge shut however well it is coordinated -- it is bound to one part and the other is not holding it. Whatever the sum below says, this site does not couple the two parts.",
+        "Bond-valence sum 0.4 against a formal charge of 2. the published CheckMyMetal band for Zn(II) is not in this build -- its bands are set per ion and are NOT a fixed fraction of the formal charge, so calcium's cannot be scaled to this ion without inventing a threshold. Read 0.4 against the formal charge of 2 yourself, and against CheckMyMetal if you have it.",
+        "Coordination number 2 within 3 A. Read it after the two above: the count alone does not say the donors are at the right distances, and the sum does."
+      ],
+      "not_computed": [
+        "No binding affinity. A bond-valence sum says the geometry of this shell is or is not what that ion makes; it is not a dissociation constant and does not become one. There is no affinity number anywhere in this build.",
+        "A geometrically ideal shell is NOT evidence that the ion binds. Whether the site is formed in the first place, what it costs to desolvate the ion, and what the protein pays to hold the donors in place are all free energies, and none of them is in these coordinates.",
+        "Whether this geometry is an input. If the ion and its donors were held by `fixedAtoms` or `motifAtoms` in the run that made this file, these distances are the ones that were pinned and this tool is measuring its own input. That cannot be read off a structure -- those are run settings, and they live in the job spec rather than in the file -- so check the job before reading any of this as a property of the design."
+      ]
+    }
+  },
+  "refusal: no ion named": {
+    "refused": "`ion` names the metal: its residue name (`CA`), or a particular one as chain-name-number (`A-CA-301`) when the file holds several"
+  },
+  "refusal: four calciums": {
+    "refused": "this structure holds 4 of CA: A-CA-149, A-CA-150, A-CA-151, A-CA-152. Name one of them, as chain-name-number, because a shell measured over the wrong one is a shell measured over the wrong one and nothing in the answer would say so."
+  },
+  "refusal: not in the file": {
+    "refused": "this structure has no ion called \"ZN\". It holds CA."
+  },
+  "refusal: a cutoff that is not one": {
+    "refused": "`cutoff` is a distance in angstroms, not \"wide\""
+  },
+  "refusal: oxidation state unsaid": {
+    "refused": "FE does not say which oxidation state this is, and the bond-valence parameters differ between FE2 and FE3. A sum computed with the wrong one is a plausible number that is wrong, so this is refused rather than guessed. Name the ion as FE2 or FE3 in the file."
+  },
+  "refusal: no parameters here": {
+    "refused": "no bond-valence parameters here for HG. This build ships NA, K, MG, CA, MN, FE2, FE3, CO, NI, CU, CU1, ZN, CD, read from Brese & O'Keeffe (1991). The nearest value is NOT substituted, because a bond-valence sum computed with the wrong R0 looks exactly like one computed with the right one. Measure the distances with `measure` and read them yourself, or add the parameters."
+  }
+}
