@@ -2,59 +2,61 @@
 
 Goal: A de novo two-lobe hinge in one chain, built by construction, then gated with zinc
 
-Opened 20 Dec 2026, after the zinc-gated campaigns (`380486715fca555d`, `42470105eab5eda4`).
-Nothing has been submitted under this campaign; no GPU job has run.
+Round 1 ran in the browser (Bob campaign `3e82c1be758f8e5c`, 20 Dec 2026): 4 GPU jobs, no
+ion, no ligand, no trigger. Job ids are in that campaign's record; no worker hash was
+captured here, so nothing is in this ledger.
 
 ## What we believe now
 
-- **Build by construction, not by conjunction.** The 2 Dec zinc stage passed 0 of 52:
-  11/52 four donors within 3 A, 2/52 two separated lobes, 3/52 a collective softest mode,
-  about 1 in 2,100 if independent, 0.02 expected hits. Two lobes designed apart, placed,
-  then joined with `link_lobes` replaces that with four stages each passing most of what
-  enters it. ROUND 1 CARRIES NO TRIGGER.
-- **The gates are calibrated, on calmodulin 1CLL, free (20 Dec).** `measure_structure`
-  split `resi 5-75` against `resi 82-147`: separation 37.8 A, radii 12.17 and 11.56, bar
-  21.36, `separate` true. `normal_modes` `hinge {fixed, moving, pivot: resi 76-81}`,
-  `iterations: 140`: **`best_mode_overlap` 0.9911 against `typical_axis.best_mode_overlap`
-  0.8216** -- it discriminates, while cumulative `overlap` (0.9913 vs 0.9906) does not.
-  Mode-1 collectivity is only **0.7181**, so a 0.6 bar is a label, never a door.
-- **Do not change the trigger metal.** LigandMPNN has never run hosted (weights not in the
-  bucket), so a sugar or nucleotide pocket gets designed away by blind ProteinMPNN;
-  calcium's EF-hand mechanism is allosteric and there is no energy function here, and
-  calcium already failed (insertion_rmsd 1.63-2.64 A against a 1 A bar, seven donors
-  pinned). Zinc His2Cys2 is the only trigger that is a geometric crosslink.
-- **Throughput is not the limit.** RFd3 on the hosted T4: ~35 s a design (2, 3 and 6
-  designs in 86, 156, 217 s at 140 residues, 200 steps). The quota counts **jobs, not
-  designs**, 20 a day. Ask for 8-16 designs a job. ESM3 `generate` has no held-atom
-  control, Proteina-Complexa has never produced a design.
-- **Order checks by evidence strength:** sequence and fold-check early, screen later. Two
-  campaigns spent 9 and 6 GPU jobs on backbone gates and designed no sequence.
-- **Retracted gates, do not reinstate:** pivot must sit in the linker; lobes clearly
-  unequal in `per_chain`. A pivot at the domain boundary is not a failure, and equal lobe
-  amplitudes are what two near-equal counter-rotating lobes look like.
+- **Round 1 delivered a de novo two-lobe chain, and it is a TETHER, not yet a hinge with
+  two states.** `hinge_seq01_sep28.4A_hingeovl0.981_lobeRMSD_0.43_1.42.pdb`: 147 residues,
+  lobes refold 0.43 and 1.42 A at pLDDT 86.5, separation 28.37 A against a 19.97 A bar,
+  `best_mode_overlap` 0.9811 against a typical axis's 0.7175. **The lobes never touch** --
+  no interface, 4 polars buried by the closure, 0 unsatisfied. There is nowhere for an ion
+  to bridge, and the gates as written cannot reject a floppy tether.
+- **Put `min_contacts` across the pair in the `find_placement` `require` sweep.** What gets
+  linked has to be a CLOSED arrangement with a real interface; the open state is then
+  sampled, never typed.
+- **Gate the predicted inter-lobe orientation too.** All three sequences refolded each lobe
+  under 1.5 A while the whole chain came back 9.6-12.1 A away, `moving_part.rotation`
+  59-75 degrees: the sequence encodes the lobes, not the arrangement they were linked in.
+  Per-lobe refold is evidence about lobes only.
+- **Fold one chain per job.** Four lobes merged 150 A apart came back with six real
+  ProteinMPNN sequences and `folded: false` on all of them -- the hosted folder predicts one
+  chain at a time -- so the lobe gate read 0 of 4 for instrument reasons.
+- **The gates are calibrated both ways now.** Calmodulin 1CLL (control, never an input):
+  separation 37.8 vs bar 21.36, `best_mode_overlap` 0.9911 vs typical 0.8216, mode-1
+  collectivity 0.7181. Decoys, an arbitrary split inside one lobe: `separate: false`,
+  `best_mode_overlap` 0.23-0.31. The exact 0.85 and +0.10 lines still rest on one control.
+  Collectivity 0.6 stays a LABEL: real calmodulin is 0.72 and the round-1 linkers 0.60-0.62.
+- **`link_lobes` works end to end on a GPU** (job 3, contig `A1-73/4-4/A78-147`, 8 designs,
+  lobes returned unmoved, numbering held). The placement sweep needs a pre-rotation of the
+  second lobe about its own long axis in `merge_structures`, or no arrangement aims its
+  N-terminus at the first lobe's C-terminus (closest 26.94 A in 600; 486 clash-free of 1377
+  after the fix).
+- **Do not change the trigger metal.** LigandMPNN has never run hosted, calcium's EF-hand
+  mechanism is allosteric and there is no energy function here (and it failed at
+  insertion_rmsd 1.63-2.64 A against a 1 A bar). Zinc His2Cys2 is the only trigger that is a
+  geometric crosslink.
+- **Throughput is not the limit.** ~35 s a design on the hosted T4; the quota counts JOBS,
+  20 a day. Ask 8-16 designs a job. A campaign started from the Bob chat box was silently
+  capped at 4 jobs whatever the prompt approved (fixed on branch
+  `claude/project-thread-22b37n`, test in `tools/check_bob.mjs`).
 
 ## What failed and why
 
-- **His146 zinc candidate is not an MD target (20 Dec).** Apo/holo lobe separations
-  20.71-21.17 vs 22.87-24.22 A differ inside replicate noise and in the direction opposite
-  to the hypothesis; His146 is the C-terminal residue, so the bridge tethers a tail; the
-  independent apo model has a 2.35 A Cys36 SG to His146 carbonyl clash and fails the
-  two-lobe screen, so it is not an open endpoint.
-- The earlier calcium hinge typed `merge_structures turn: 40` as its open state: all six
-  kept designs failed `architecture` (centres 3-18 A, radii summing 22-29 A).
+- Round 1's stage 2 lobe gate: 0 of 4, instrument not design (see above).
+- Earlier zinc stage: 0 of 52, a ~1 in 2,100 conjunction; earlier calcium hinge: all six
+  kept designs failed `architecture` (centres 3-18 A against radii summing 22-29 A).
+- His146 zinc candidate is not an MD target: apo/holo separations 20.71-21.17 vs
+  22.87-24.22 A differ inside replicate noise and the wrong way, His146 is the C-terminal
+  residue, and the independent apo model has a 2.35 A clash and fails the two-lobe screen.
 
 ## Open questions
 
-- Has `link_lobes` ever run on a GPU? No job in any campaign. The dry run is free; the real
-  run is unproven end to end.
-- What fraction of RFd3 `monomer` designs at 70-75 residues refold under 2.0 A? Unmeasured
-  here; it sets the whole budget.
-- Round 2 only: can four donors span the split with a site that cannot form in the open
-  state? Read `across_split` first.
-
-## The route, as written for Bob
-
-`research/hinge-v2/bob-prompt.md` in the project files: positive control first, one
-`monomer` job (12 designs), one `fold_design`, free placement and `link_lobes` dry run, one
-`link_lobes` job (8 designs), free gates on all 8, one `fold_design` holding the lobes.
-8 GPU jobs. Unrun.
+- Can a closed arrangement with a real lobe-lobe interface be linked at all, with a linker
+  short enough that the interface survives the diffusion? Unrun.
+- Can a sequence hold a designed inter-lobe orientation through an independent prediction?
+  Nothing here has.
+- Round 2 only: four donors spanning the split, with a site that cannot form in the open
+  state. Read `across_split` first.

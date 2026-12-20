@@ -28,6 +28,7 @@
 
 import { el, clear } from './dom.js';
 import { budgetStop } from './agent.js';
+import { BUDGET } from '../agent/store.js';
 
 /**
  * The face: an alpha helix seen from the side, drawn in the current colour so
@@ -177,7 +178,14 @@ export function createBob(app, container, { showTab = () => {} } = {}) {
           // interrupt, and `startCampaign` is the one place a person could
           // silently sign away the question "shall I spend a GPU job?".
           autoApprove: false,
-          budget: { turns: 40, gpu_jobs: 4 },
+          // The shared default, not a lower number of this box's own. A prompt
+          // that approves eight jobs and a record that caps them at four is a
+          // budget the person cannot see: the 20 Dec hinge campaign planned
+          // four stages against the four it was given and had no job spare for
+          // the re-run one stage needed. The daily quota still clamps this
+          // (`browser.js`), and every real job still stops for approval, which
+          // is the control that matters.
+          budget: { ...BUDGET },
         });
       }
     } catch (failure) {

@@ -250,5 +250,36 @@ check('the offer goes away once the budget is raised', !bubble().onScreen);
         .some((b) => /older/.test(b.textContent)), jobs().length);
 }
 
+/* ------------------------------------- the budget the box starts a campaign on */
+
+// A prompt that approves eight GPU jobs and a record capped at four is a budget
+// the person cannot see: the 20 Dec hinge campaign planned four stages against
+// the four it was given. The box starts on the shared default, and the daily
+// quota clamps it later (`browser.js`), not here.
+{
+  const { BUDGET } = await import('../web/src/agent/store.js');
+  const started = [];
+  const box = document.createElement('div');
+  root.appendChild(box);
+  const chatty = {
+    ...app,
+    agent: { status: { configured: true, campaigns: [] }, campaign: null, log: [], error: '' },
+    handlers: {},
+    async startCampaign(text, options) { started.push({ text, options }); },
+  };
+  createBob(chatty, box, { showTab: () => {} });
+  const input = box.querySelector('.bob-input');
+  input.value = 'build a de novo hinge';
+  box.querySelector('.bob-send').fire('click');
+  await new Promise((r) => setImmediate(r));
+  check('the chat box starts a campaign', started.length === 1, started.length);
+  check('on the shared GPU-job budget, not a lower one of its own',
+        started[0].options.budget.gpu_jobs === BUDGET.gpu_jobs,
+        JSON.stringify(started[0].options.budget));
+  check('and never signs away the approval gate',
+        started[0].options.autoApprove === false, started[0].options.autoApprove);
+}
+
+
 console.log(bad ? `\n${bad} failed` : '\nall good');
 process.exit(bad ? 1 : 0);
