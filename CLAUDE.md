@@ -38,3 +38,8 @@ What earlier sessions learned lives in `campaigns/<id>/`. Do all four steps.
    `./campaign brief -c <id> --write < new-brief.md`. Rewrite it rather than
    appending: what we believe now, what failed and why, and open questions. It
    is capped at about 2000 tokens. If the write fails, cut it down.
+
+## Website updates
+
+Only when the owner asks you to log a change for the website, read `docs/site-updates.md`: it says
+what belongs there and the format. Do not add entries on your own.
