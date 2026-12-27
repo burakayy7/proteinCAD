@@ -390,7 +390,7 @@
     },
     {
       "name": "design_catalogue",
-      "description": "What this build can actually be asked to design: the engines\n(RFdiffusion, ESM3, Proteina-Complexa, RFdiffusionAA, RFdiffusion3), the protocols each one\nhas, what each protocol needs from the scene, and -- when you name a protocol --\nevery setting it takes, with its help text and default. Read this before\nsubmitting a design; it is the same table the server validates against and the\nsame one the Design panel draws itself from, so a setting that is not in here\ndoes not exist.\n\nEngines are not interchangeable, in three ways that matter before you pick one.\nProteina-Complexa needs a newer GPU than the cheapest on offer, and\n`gpu_cannot_run` in `gpu_status` says whether the machine that is up can run\nit. Only RFdiffusion3 and RFdiffusionAA condition on something that is not a\nprotein: they design around a ligand, a cofactor or a metal ion with its own\natoms in the denoising, where the others can be aimed at a pocket and cannot see\nwhat is in it. And only RFdiffusion3 takes conditions per atom, works against\nDNA and RNA, makes a cyclic peptide, or builds a symmetric ring around an axle\nthat is not symmetric. It is the broadest engine here and has a manual of its\nown: `rfd3_guide`.",
+      "description": "What this build can actually be asked to design: the engines\n(RFdiffusion, ESM3, Proteina-Complexa, RFdiffusionAA, RFdiffusion3, ProDiT), the protocols\neach one has, what each protocol needs from the scene, and -- when you name a protocol --\nevery setting it takes, with its help text and default. Read this before\nsubmitting a design; it is the same table the server validates against and the\nsame one the Design panel draws itself from, so a setting that is not in here\ndoes not exist.\n\nEngines are not interchangeable, in three ways that matter before you pick one.\nProteina-Complexa needs a newer GPU than the cheapest on offer, and\n`gpu_cannot_run` in `gpu_status` says whether the machine that is up can run\nit. Only RFdiffusion3 and RFdiffusionAA condition on something that is not a\nprotein: they design around a ligand, a cofactor or a metal ion with its own\natoms in the denoising, where the others can be aimed at a pocket and cannot see\nwhat is in it. And only RFdiffusion3 takes conditions per atom, works against\nDNA and RNA, makes a cyclic peptide, or builds a symmetric ring around an axle\nthat is not symmetric. It is the broadest engine here and has a manual of its\nown: `rfd3_guide`. ProDiT alone takes a GO term rather than a shape, writes its\nown sequence, and HAS NEVER BEEN RUN: `load_skill` prodit-reference first.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -401,7 +401,8 @@
               "esm3",
               "proteina",
               "rfdiffusion_aa",
-              "rfdiffusion3"
+              "rfdiffusion3",
+              "prodit"
             ]
           },
           "mode": {
@@ -465,7 +466,8 @@
               "esm3",
               "proteina",
               "rfdiffusion_aa",
-              "rfdiffusion3"
+              "rfdiffusion3",
+              "prodit"
             ]
           },
           "mode": {
@@ -543,7 +545,8 @@
               "esm3",
               "proteina",
               "rfdiffusion_aa",
-              "rfdiffusion3"
+              "rfdiffusion3",
+              "prodit"
             ]
           },
           "mode": {
@@ -779,9 +782,10 @@
             "enum": [
               "auto",
               "proteinmpnn",
-              "ligandmpnn"
+              "ligandmpnn",
+              "dynamicmpnn"
             ],
-            "description": "What chooses the amino acids. `ligandmpnn` sees the ligands, ions and nucleic acid around the backbone; `proteinmpnn` does not. `auto` (default) is LigandMPNN where the structure has something for it to see and the machine has it. Say which ran from `source`."
+            "description": "What chooses the amino acids. `ligandmpnn` sees the ligands, ions and nucleic acid around the backbone; `proteinmpnn` does not. `auto` (default) is LigandMPNN where the structure has something for it to see and the machine has it. `dynamicmpnn` takes `states`, EXACTLY TWO, no `weight`/`hold`, NO SCORE on its designs, NOT RUN: playbook `two-state-sequence-design` before using it. Say which ran from `source`."
           },
           "noise": {
             "type": "number",
@@ -802,9 +806,10 @@
             "enum": [
               "auto",
               "boltz1",
+              "boltz2",
               "esmfold"
             ],
-            "description": "What checks the fold. `auto` (default) is Boltz-1 where the machine has it. ESMFold folds one chain; Boltz-1 folds an assembly, so it is the one for a ring or a binder of several chains. The numbers of the two are not comparable: say which, from `source`."
+            "description": "What checks the fold. `auto` (default) is Boltz-1 where the machine has it. ESMFold folds one chain; Boltz-1 folds an assembly, so it is the one for a ring or a binder of several chains. `boltz2` is the same program's newer checkpoint, never chosen by `auto` and NOT RUN here. No two give comparable numbers: say which, from `source`."
           },
           "fold_with": {
             "type": "string",
@@ -947,7 +952,7 @@
     },
     {
       "name": "predict_structure",
-      "description": "Predict the structure of a complex (Boltz-1): the only check here that looks at an interface. Costs GPU. Give a `job` and `design`, or a `file`; `chains` / `binder` and `with_target` (or `entities`) say what is predicted together; `smiles` / `ligands` add small molecules; `cyclic`; `pocket` and `pocket_chain` bias the pocket; `msa` for a natural target (a designed protein needs none); `samples`, `recycles`, `steps`, `potentials`, `seed`, `runner`.\nRead `reading` first. `target_rmsd` over 4 A = the target was not reproduced = NO EVIDENCE, not a failure. ipTM 0.8 and over is confident, under 0.6 is not, between is the grey zone: say that, never round up. Not an affinity; it does not rank by tightness. Boltz-1 has NO TEMPLATES: a miss on both states of a switch proves nothing; use several `samples`.\n`mutate` (`{\"A-45\": \"TRP\"}`, `A:L45W`, a list; needs `file`) predicts the mutant AND its wild type: two jobs, same non-zero `seed`, chains, recycles and `samples` (default 2: one wild-type sample cannot show the predictor's own noise), approved and counted as two. `mutate_residue` `scan` first; `wait_for` both; `compare_mutant`. `baseline_job` reuses a finished unmutated prediction of the same file and settings: one job per extra mutant. Never send the same wild type twice.\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
+      "description": "Predict the structure of a complex (Boltz-1): the only check here that looks at an interface. Costs GPU. Give a `job` and `design`, or a `file`; `chains` / `binder` and `with_target` (or `entities`) say what is predicted together; `smiles` / `ligands` add small molecules; `cyclic`; `pocket` and `pocket_chain` bias the pocket; `msa` for a natural target (a designed protein needs none); `samples`, `recycles`, `steps`, `potentials`, `seed`, `runner`.\nRead `reading` first. `target_rmsd` over 4 A = the target was not reproduced = NO EVIDENCE, not a failure. ipTM 0.8 and over is confident, under 0.6 is not, between is the grey zone: say that, never round up. Not an affinity; it does not rank by tightness. Boltz-1 has NO TEMPLATES: a miss on both states of a switch proves nothing; use several `samples`. `predictor` `boltz2` takes `templates` and `affinity_binder`, and has NOT RUN here.\n`mutate` (`{\"A-45\": \"TRP\"}`, `A:L45W`, a list; needs `file`) predicts the mutant AND its wild type: two jobs, same non-zero `seed`, chains, recycles and `samples` (default 2: one wild-type sample cannot show the predictor's own noise), approved and counted as two. `mutate_residue` `scan` first; `wait_for` both; `compare_mutant`. `baseline_job` reuses a finished unmutated prediction of the same file and settings: one job per extra mutant. Never send the same wild type twice.\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1119,6 +1124,62 @@
           "runner": {
             "type": "string"
           },
+          "predictor": {
+            "type": "string",
+            "enum": [
+              "boltz1",
+              "boltz2"
+            ],
+            "description": "Which checkpoint. `boltz1` (default) is what has run here; `boltz2` takes `templates` and `affinity_binder` and has NOT RUN here. Never mix their numbers."
+          },
+          "templates": {
+            "type": "array",
+            "description": "boltz2 only: structures to aim at, each {`file`, `chains` (of THIS job), `template_chains` (inside that file)}. How a two-state design is screened: against EACH endpoint, then `templated_on` in `switch_evidence`. A prediction sitting on its own template is the predictor holding its input, not evidence.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "chains": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "template_chains": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "force": {
+                  "type": "boolean"
+                },
+                "threshold": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "affinity_binder": {
+            "type": "string",
+            "description": "boltz2 only: ONE small-molecule ligand chain to predict an affinity for (log10 IC50 in uM, lower tighter). NOT an interface affinity. Refused for a protein chain, a bare ion, or a second ligand."
+          },
           "mutate": {
             "description": "Residues to change, predicted beside the wild type: `{\"A-45\": \"TRP\"}`, `\"A:L45W\"` or a list. Needs `file`.",
             "anyOf": [
@@ -1225,7 +1286,7 @@
     },
     {
       "name": "dock_structures",
-      "description": "Fit proteins you already have together into a symmetric arrangement (RPXDock): a ring from a monomer (`architecture`), a ring onto an axle (`AXLE_1_3_8`), axle copies packed into a ring's hole (`PLUG_C3`), a cage, a sheet, one protein against another. `components` are the files; `dry_run: true` first, always: free, and says which ring it found in each component (an oligomer must be given whole, and a PDB entry often is not). The manual is the `dock_guide` tool: read `overview` and `components` first.\nA DOCK IS A SHAPE, NOT A DESIGN: its score is not an energy and compares docks of the same parts only; a runner-up within 10% means several arrangements fit: report that. The tables see helices only: near-zero `helix` on a component means nothing to score, not \"cannot assemble\". Then `fold_design(job, design)` designs the new interface. No GPU; free where RPXDock is installed. Settings: `num_docks`, `table`, `beam`, `apart`, `clash`, `radius`, `slide`, `flat`, `lie_flat`, `max_height`, `max_trim`, `trim_ends`, `termini_within`, `score_ss`, `several`, `function`, `leave_out`, `contact_weight`, `pair_weight`, `keep_clashes`, `runner`.\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
+      "description": "Fit proteins you already have together into a symmetric arrangement (RPXDock): a ring from a monomer (`architecture`), a ring onto an axle (`AXLE_1_3_8`), axle copies packed into a ring's hole (`PLUG_C3`), a cage, a sheet, one protein against another. `components` are the files; `dry_run: true` first, always: free, and says which ring it found in each component (an oligomer must be given whole, and a PDB entry often is not). The manual is the `dock_guide` tool: read `overview` and `components` first.\nA DOCK IS A SHAPE, NOT A DESIGN: its score is not an energy and compares docks of the same parts only; a runner-up within 10% means several arrangements fit: report that. The tables see helices only: near-zero `helix` on a component means nothing to score, not \"cannot assemble\". Then `fold_design(job, design)` designs the new interface. No GPU; free where RPXDock is installed. Its settings are the parameters below.\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2068,7 +2129,7 @@
     },
     {
       "name": "switch_evidence",
-      "description": "Whether one sequence reaches both states: the last gate before reporting a two-state design, and the one that is about YOUR design (`compare_states` compares two files: geometry). Free, no GPU. Inputs: `states` (the two files), `predictions` (each with its `condition` and `expect`: predictions of the sequence under each condition, several samples each, from `predict_structure`), `decoys`, `hold_still`.\nReturns `sc_rmsd_switch`, the WORSE state's number (over 5 A is not evidence; never lead with the state that worked), and `selects_expected` (each condition must pick its own state: two predictions that merely differ are not a switch). `decoys` = a screen that has been shown to reject something (the site mutated out, a scrambled sequence of the same composition, or the states swapped): without one the reply says it has not shown it can fail.\n`not_computed` carries two limits into the report: Boltz-1 has no templates (a prediction on neither state may only mean nothing told it what to aim at), and reaching both states is compatibility, not a switch (the coupling is a free energy not computed here).\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
+      "description": "Whether one sequence reaches both states: the last gate before reporting a two-state design, and the one that is about YOUR design (`compare_states` compares two files: geometry). Free, no GPU. Inputs: `states` (the two files), `predictions` (each with its `condition` and `expect`: predictions of the sequence under each condition, several samples each, from `predict_structure`), `decoys`, `hold_still`.\nReturns `sc_rmsd_switch`, the WORSE state's number (over 5 A is not evidence; never lead with the state that worked), and `selects_expected` (each condition must pick its own state: two predictions that merely differ are not a switch). `decoys` = a screen that has been shown to reject something (the site mutated out, a scrambled sequence of the same composition, or the states swapped): without one the reply says it has not shown it can fail.\n`not_computed` carries two limits into the report: how the prediction was conditioned (untemplated, a prediction on neither state may only mean nothing told it what to aim at; with `templated_on` the reply measures drift from each template instead), and reaching both states is compatibility, not a switch (the coupling is a free energy not computed here).\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2114,6 +2175,10 @@
                 "name": {
                   "type": "string",
                   "description": "A label for this sample. Optional."
+                },
+                "templated_on": {
+                  "type": "string",
+                  "description": "The state this prediction was given as a TEMPLATE (`predictor` `boltz2`). Then the reply measures drift from that template. Leave it out for an untemplated prediction; never claim it for one."
                 }
               },
               "required": [
@@ -2140,6 +2205,10 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "templated_on": {
+                  "type": "string",
+                  "description": "As above, and it must match the designs': refused otherwise."
                 }
               },
               "required": [
@@ -2162,8 +2231,65 @@
       "cost": "cpu"
     },
     {
+      "name": "ensemble_check",
+      "description": "Read a sampled ensemble (BioEmu): spread, clusters, how many samples sit near `reference`. Free, no GPU. `samples` is one multi-model file or several files. NOT MD and not free energies. `control` -- the same run on a scrambled sequence of the same length -- is required before any claim; without it the reply says nothing has been shown. Playbook `bioemu-ensemble`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "samples": {
+            "description": "The ensemble: one workspace file holding MODEL records, or a list of files, one per sample.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "reference": {
+            "type": "string",
+            "description": "The structure the samples are measured against: the designed state, or the fold Boltz-2 predicted."
+          },
+          "control": {
+            "description": "The control ensemble, same spelling as `samples`.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "control_is": {
+            "type": "string",
+            "description": "What the control was, in a few words, e.g. `the same sequence scrambled, 32 samples`."
+          },
+          "cluster_rmsd": {
+            "type": "number",
+            "description": "Angstroms of Calpha RMSD at which two samples are the same state. Default 2; the reply also reports the count at 1, 2 and 3."
+          },
+          "near_rmsd": {
+            "type": "number",
+            "description": "Angstroms within which a sample counts as being at `reference`. Default 2."
+          }
+        },
+        "required": [
+          "samples"
+        ]
+      },
+      "cost": "cpu"
+    },
+    {
       "name": "stereochemistry",
-      "description": "Is the backbone strained, do atoms overlap, are buried polars unsatisfied? Run it on a design that has a SEQUENCE, on the PREDICTED structure, not the backbone. Free, no GPU. `interface={\"between\": <one lobe>, \"and\": <the other>}` splits buried polars into those buried by the closure.\n\nREAD `side_chains` FIRST: a bare backbone (every engine here returns poly-glycine) has no side chains to fail a test, and the reply says NOTHING TO CHECK instead of zeros: do not work around it. `torsions` are measured and flagged only where no reference is needed (no Ramachandran or rotamer verdict exists here); `overlaps` is NOT a clashscore (no hydrogens); buried unsatisfied polars under-count (no angles). `backends` says which canonical tools answered. `probe` (after `reduce`) gives the clashscore and `cctbx` gives Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ, with mmtbx's overall MolProbity score when both answer; each runs only where installed (`how_to_install` names the command) and was checked against wwPDB on deposited X-ray structures only, never on a design. PyRosetta has never run here. An absent backend is a row that says so; nothing is substituted for its number. Thresholds are conventions and are echoed back (`min_overlap`, `bond_separation`, `buried_atom_sasa`, `hbond_distance`, `cis_limit`, `twist_limit`, `eclipsed_limit`); `limit` caps rows.\nA design tripping none of the flags passed this tool and nothing else: never \"the stereochemistry is clean\".\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
+      "description": "Is the backbone strained, do atoms overlap, are buried polars unsatisfied? Run it on a design that has a SEQUENCE, on the PREDICTED structure, not the backbone. Free, no GPU. `interface={\"between\": <one lobe>, \"and\": <the other>}` splits buried polars into those buried by the closure.\n\nREAD `side_chains` FIRST: a bare backbone (every engine here returns poly-glycine) has no side chains to fail a test, and the reply says NOTHING TO CHECK instead of zeros: do not work around it. `torsions` are measured and flagged only where no reference is needed (no Ramachandran or rotamer verdict exists here); `overlaps` is NOT a clashscore (no hydrogens); buried unsatisfied polars under-count (no angles). `backends` says which canonical tools answered. `probe` (after `reduce`) gives the clashscore and `cctbx` gives Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ, with mmtbx's overall MolProbity score when both answer; each runs only where installed (`how_to_install` names the command) and was checked against wwPDB on deposited X-ray structures only, never on a design. PyRosetta has never run here. An absent backend is a row that says so; nothing is substituted for its number. Thresholds are conventions (parameters of the same names) and are echoed back; `limit` caps rows.\nA design tripping none of the flags passed this tool and nothing else: never \"the stereochemistry is clean\".\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {

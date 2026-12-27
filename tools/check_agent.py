@@ -4563,9 +4563,20 @@ def test_every_tool_runs():
             "switch_evidence": {
                 "states": [{"name": "closed", "file": "1ubq.pdb"},
                            {"name": "open", "file": "1ubq.pdb"}],
+                # `templated_on` names the state this sample was given as a
+                # template (Boltz-2's, `predict_structure` with `templates`). It
+                # travels through both agents untouched, which is why it is here:
+                # the browser spreads the row and Python copies every key but
+                # `file`, so a drift in either shows up as a missing field.
                 "predictions": [{"condition": "holo", "expect": "closed",
-                                 "file": "1ubq.pdb"}],
+                                 "templated_on": "closed", "file": "1ubq.pdb"}],
             },
+            # Two copies of one file is a legitimate ensemble of two identical
+            # samples: the spread is zero, there is one cluster, and the reply
+            # still says no control was given. A real answer rather than a
+            # refusal, which is what exercises the node bridge.
+            "ensemble_check": {"samples": ["1ubq.pdb", "1ubq.pdb"],
+                               "reference": "1ubq.pdb"},
             # Ubiquitin has no ion in it and no second state, so this is the
             # refusal that says the bound state must hold the metal -- an
             # answer, which is what this loop asks for. The arithmetic runs on
@@ -4717,7 +4728,7 @@ def test_every_tool_runs():
         engines = {entry["id"] for entry in brief["engines"]}
         check("the catalogue lists every engine",
               engines == {"rfdiffusion", "esm3", "proteina", "rfdiffusion_aa",
-                          "rfdiffusion3"},
+                          "rfdiffusion3", "prodit"},
               str(sorted(engines)))
         from proteincad import agent as agent_module, colab_worker as cw_module
         full = agent_tools.run_tool(context, "design_catalogue", {"engine": "rfdiffusion3"})
@@ -7003,8 +7014,10 @@ def test_ligandmpnn_stage_two():
     check("fold_design takes the three arguments",
           {"sequencer", "noise", "side_chain_context"} <= set(props),
           ", ".join(sorted(k for k in props if k in ("sequencer", "noise", "side_chain_context"))))
-    check("a sequencer is one of three names, and `auto` is one of them",
-          props["sequencer"]["enum"] == ["auto", "proteinmpnn", "ligandmpnn"])
+    from proteincad.colab_worker import SEQUENCERS
+    check("a sequencer is one of the designers there are, and `auto` is one of them",
+          props["sequencer"]["enum"] == ["auto", *SEQUENCERS],
+          str(props["sequencer"]["enum"]))
     check("a noise is one of the four checkpoints there are",
           props["noise"]["enum"] == [0.05, 0.1, 0.2, 0.3])
     check("and the description says what auto does and what not to read into the numbers",

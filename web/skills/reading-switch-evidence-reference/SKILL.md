@@ -45,13 +45,40 @@ leave the control out.
 
 Two limits of this build to carry into the report, both in `not_computed`:
 
-**The folder has no templates.** The published form of this screen predicts the
-sequence against each endpoint as a template and measures how far it drifts.
-Boltz-1, which is what `predict_structure` runs here, has no template input at
-all. So a prediction that lands on neither state may mean the sequence is wrong,
-or only that nothing told the predictor what to aim at, and you cannot tell
-which. Say that rather than scoring it as a failure. AlphaFold3 and Boltz-2 take
-templates; this does not.
+**How the prediction was conditioned.** The reply says which of the two cases
+this is, under `conditioning`, and they carry opposite cautions.
+
+*Untemplated* — Boltz-1, which is what `predict_structure` runs unless told
+otherwise, has no template input at all. So a prediction that lands on neither
+state may mean the sequence is wrong, or only that nothing told the predictor
+what to aim at, and you cannot tell which. Say that rather than scoring it as a
+failure.
+
+*Templated* — the published form of this screen predicts the sequence against
+each endpoint as a template and measures how far it drifts from each.
+`predict_structure` with `predictor` `boltz2` and `templates` does that, and
+`templated_on: <state>` on each prediction here tells this tool which endpoint
+that sample was handed. Then:
+
+- the distance to that endpoint comes back as `drift_from_template`, not as an
+  independent hit on it. **A sequence sitting on the structure it was given is
+  the predictor holding its input.** What carries weight is the comparison
+  between the two templates — the same sequence, same condition, each endpoint
+  in turn — which is why `conditioning.both_templates` matters and one template
+  alone is reported as not comparable with anything;
+- the decoys have to be templated the same way. A templated design against an
+  untemplated decoy is refused by name: a prediction handed its target scores
+  better than one that was not, whatever the sequence is, so the design would
+  win on the method alone. Mixing templated and untemplated samples within one
+  design is refused for the same reason — the worse of two would be the worse
+  method rather than the worse state;
+- `to_untemplated_state` is the other endpoint's distance, the number the
+  template did not supply.
+
+**Boltz-2 has not run on any hardware in this deployment** (26 Dec 2026): the
+code is wired and the weights are not published. A first templated screen is a
+first run and reads as one, and its numbers never go in a column with Boltz-1's.
+AlphaFold3 also takes templates and is not here.
 
 **Reaching both states is compatibility, not a switch.** It says the sequence
 tolerates both shapes. Which one it actually occupies, and what fraction of the

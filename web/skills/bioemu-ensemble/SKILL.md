@@ -1,0 +1,35 @@
+---
+name: bioemu-ensemble
+description: A sampled ensemble (BioEmu): `ensemble_check`, what it is not, and the control it needs.
+triggers: ["bioemu", "bioemu2", "bioemu-2", "ensemble", "ensemble_check", "conformational ensemble", "equilibrium ensemble", "sample conformations", "how many states", "does it have one state", "flexible", "flexibility", "dynamics", "md", "molecular dynamics", "populations", "free energy of the states", "is my design rigid"]
+uses_tools: [ensemble_check, predict_structure, conformational_shift, switch_evidence, stereochemistry, measure_structure, normal_modes, load_skill]
+evidence: ["docs/bioemu2.md, 26 Dec 2026: nothing has run, on any hardware", "BioEmu-2 model card: \"Uncalibrated ensembles\" -- sampling frequency \"must not be interpreted as a calibrated Boltzmann probability or quantitative free energy\"", "BioEmu-2 model card: \"Outputs are plausible hypotheses, not measurements.\"", "upstream docs/sampling.md: \"The returned frames are independent samples, not a time series.\"", "arXiv:2611.27924 s3.2: \"BioEmu1 is still best on single protein dynamics\"", "model card: \"with an 80 GB A100 being the smallest tested device\" against a README that lists T4", "tools/check_bioemu2.py, 89 checks: the reader recovers a planted 3/4/2 split; a whole-molecule rotation reads 0.00 A"]
+min_hits: 1
+---
+WHEN: the design has a sequence and a structure (ProDiT, then a sequence model, then Boltz-2) and the question is whether that structure is the ONLY shape the sequence has -- how flexible it is, how many states, whether it holds the designed fold at all. `ensemble_check` reads a pile of samples; it does not make one.
+
+FIRST, THE HARDWARE. No BioEmu job has ever run in this build, and on the cards this deployment can start (a 16 GB T4, a 24 GB L4) a `kind: "ensemble"` job is REFUSED before anything boots: the model card says "with an 80 GB A100 being the smallest tested device", the README lists T4 among the cards it was tested on and gives no VRAM figure for any of them, so nobody knows that it fits and a guess costs a boot. The refusal quotes both and says the two ways to open the gate (a bigger instance type in `GPUS`, or `PROTEINCAD_BIOEMU_MIN_VRAM_GB` once somebody has MEASURED that it fits). Do not report this as a bug and do not work around it. If you are handed samples that were made elsewhere, `ensemble_check` reads them: it is free, needs no GPU and runs on files.
+
+WHAT A BIOEMU ENSEMBLE IS NOT. Say these before any number, because the picture is persuasive.
+- NOT MD. No time, no order of events, no rate, no barrier. Upstream: "The returned frames are independent samples, not a time series." Never write "it opens and closes", "the transition", "on this timescale".
+- NOT free energies. The card's own heading is "Uncalibrated ensembles": sampling frequency "must not be interpreted as a calibrated Boltzmann probability or quantitative free energy". A cluster holding 60% of the samples is 60% OF THE DRAWS. Never "the open state is populated at 60%", never a dG.
+- NOT validated on designs. The paper's "free-energy errors near 1 kcal/mol" is across TESTED proteins -- deposited ones. Nothing, here or upstream, has shown this model is calibrated on a designed sequence.
+- NOT a count of states. A cluster is a cut at a threshold. `clusters_at` gives the count at 1, 2 and 3 A; quote the threshold with the count, every time.
+- NOT a measurement. "Outputs are plausible hypotheses, not measurements."
+
+THE CONTROL IS REQUIRED, exactly as in `switch_evidence`. The same model on a scrambled sequence of the same length also produces a spread and clusters. Without `control` the reply says in a sentence that nothing has been shown, and that sentence goes in the report unchanged -- do not paraphrase it away. The control must be the SAME model, the same sample count and the same settings; `ensemble_check` says so when the counts differ, because a cluster count grows with the number of draws. Name what the control was in `control_is`.
+
+HOW TO CALL IT
+1. `ensemble_check(samples=<the multi-model file, or a list of files>, reference=<the designed state or Boltz-2's prediction>, control=<the control ensemble>, control_is="the same sequence scrambled, N samples")`.
+2. Read `control.verdict` FIRST, before the clusters. If it says the two were NOT distinguished, that is the result: this run says nothing about the design, and no cluster, spread or fraction from it may be reported as a property of the protein.
+3. `to_reference.within` is how many samples are inside `near_rmsd` of the reference. It is a COUNT AT A CUTOFF -- not a folded fraction, not a stability, not an occupancy.
+4. `spread.furthest_pair` names the two samples that disagree most. Write one of them out and look at it (`measure_structure`, `stereochemistry`) rather than trusting the number.
+5. Two samples far apart are a hypothesis about a second state, not a second state. If you want the motion between them, hand those two files to `conformational_shift` -- and read ITS caveat too: an interpolation is not a trajectory either.
+
+CHOOSING THE MODEL (`sampler`). `bioemu2` is the default and the only one that can see a ligand, a second chain or a nucleic acid; it refuses nothing you are likely to send. `bioemu1` is a SINGLE PROTEIN CHAIN only (upstream: "This code only supports sampling structures of monomers"), returns BACKBONE FRAMES rather than all-atom, and its repository is archived -- but BioEmu-2's own paper says "BioEmu1 is still best on single protein dynamics", so for one designed chain with nothing bound it is a defensible choice and the comparison is worth making if both ever run. A backbone-only sample has no side chains, so `stereochemistry` on one reads as a pass for the reason that playbook gives: do not run it there.
+
+FEW SAMPLES. The default is 8, which is upstream's own quick-start count and is FEW: the reader warns below ten, because a population from a handful of draws has a wide interval on it and a shape that was never drawn is not a shape the model excludes. Ask for more when the question is about populations; the cap here is 200, because every pair is compared with every other.
+
+THE HONEST SENTENCE: "N samples from BioEmu-2 of the designed sequence fall into K groups at 2 A; M of N sit within 2 A of the designed structure; the same run on a scrambled sequence of the same length gave <the control's numbers>. These are draws from a learned emulator, not a simulation and not free energies, and nothing here has been validated on a designed sequence." Never: "the design is stable", "it samples the open state X% of the time", "the ensemble shows the mechanism", "MD confirms".
+
+IF IT CANNOT RUN AND YOU NEED FLEXIBILITY ANYWAY: `normal_modes` (an elastic network: the directions a shape bends, no energies), `predict_structure` with several `samples` (the predictor's own spread, which is error as much as flexibility), or say plainly that the question was not answered. Do not substitute one for a sampled ensemble.

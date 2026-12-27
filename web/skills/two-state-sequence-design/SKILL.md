@@ -1,9 +1,9 @@
 ---
 name: two-state-sequence-design
 description: One protein, two shapes: `fold_design` with `states` and weights (a weight is an objective, not a preference), `preference.realized`, why a typed rotation is not a state, sampling the second state, the architecture check.
-triggers: ["two states", "second state", "open state", "closed state", "state weight", "negative weight", "preference", "partial diffusion", "partialt", "group rotation", "group distance", "guiding potential", "architecture check", "one sequence for both", "open or closed", "open and closed", "open form", "closed form", "two folds", "two different folds", "two conformations", "fold switch", "bistable", "metamorphic", "changes shape", "change shape", "shape depends", "conformational change", "allosteric"]
-uses_tools: [fold_design, submit_design, compare_states, measure_structure, normal_modes, residue_geometry, merge_structures, place, load_skill]
-evidence: ["web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)", "owner chat 2026-11-29", "owner chat 2026-11-30", "campaigns/rotary-motor brief (a weight is an objective, not a preference)", "calcium-hinge campaign 28-29 Nov: 6 of 6 kept designs failed architecture"]
+triggers: ["two states", "second state", "open state", "closed state", "state weight", "negative weight", "preference", "partial diffusion", "partialt", "group rotation", "group distance", "guiding potential", "architecture check", "one sequence for both", "open or closed", "open and closed", "open form", "closed form", "two folds", "two different folds", "two conformations", "fold switch", "bistable", "metamorphic", "dynamicmpnn", "changes shape", "change shape", "shape depends", "conformational change", "allosteric"]
+uses_tools: [fold_design, submit_design, compare_states, measure_structure, normal_modes, residue_geometry, merge_structures, place, design_catalogue, switch_evidence, load_skill]
+evidence: ["web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)", "owner chat 2026-11-29", "owner chat 2026-11-30", "campaigns/rotary-motor brief (a weight is an objective, not a preference)", "calcium-hinge campaign 28-29 Nov: 6 of 6 kept designs failed architecture", "docs/dynamicmpnn.md: DynamicMPNN read from upstream source 26 Dec 2026, NOT RUN"]
 min_hits: 1
 ---
 WHEN: a mechanism is two shapes and one sequence. Designing against either shape alone gives a sequence optimal for that one and arbitrary in the other: the quiet way a mechanism stops being a mechanism.
@@ -16,6 +16,8 @@ DESIGN: `fold_design` with `states` instead of `file`: positions are tied across
 - Report `weights` and `weights_by_state` as the reply gives them, not as you asked.
 - States go into the file translated apart (they are alternatives, not an assembly); `keep_states_superposed` is only for reproducing an old design.
 - Weights need `sequencer: proteinmpnn`; LigandMPNN takes none, so a weighted job naming it is REFUSED. For an ion site run an unweighted LigandMPNN pass for the pocket and a weighted ProteinMPNN pass for the preference; read both. `tie_groups` take weights as `{"chains": [...], "weights": [...]}`.
+
+DYNAMICMPNN (`sequencer: dynamicmpnn` + `states`) was trained on this question. **NOT RUN anywhere, absent from the hosted GPU** (`design_catalogue`): plan the ProteinMPNN pass anyway. Two states only; no `weight`/`hold`/membrane, so UNWEIGHTED only. **NO SCORE ON ITS DESIGNS**, so any number beside one is another model's (`preference` is ProteinMPNN's): name model and control, and check by folding both states against a decoy (`switch_evidence`).
 
 THE SECOND STATE MUST BE SAMPLED
 - For a rotor, the second state is the rotor turned: `place` makes it and that is honest (two positions of rigid chains).

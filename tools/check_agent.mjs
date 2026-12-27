@@ -4060,7 +4060,8 @@ section('choosing the sequence goes through the browser agent too');
         ['sequencer', 'noise', 'side_chain_context'].every((k) => k in props),
         Object.keys(props).filter((k) => /seq|noise|side/.test(k)).join(','));
   check('with the names and the numbers the worker has',
-        JSON.stringify(props.sequencer.enum) === '["auto","proteinmpnn","ligandmpnn"]'
+        JSON.stringify(props.sequencer.enum)
+          === '["auto","proteinmpnn","ligandmpnn","dynamicmpnn"]'
         && JSON.stringify(props.noise.enum) === '[0.05,0.1,0.2,0.3]', JSON.stringify(props.noise));
   check('and the description says when to name it and what not to read into it',
         /LigandMPNN/.test(entry.description) && /not a fold check/.test(entry.description)

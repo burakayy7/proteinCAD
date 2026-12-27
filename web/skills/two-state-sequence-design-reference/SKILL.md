@@ -2,8 +2,8 @@
 name: two-state-sequence-design-reference
 description: The long form of two-state-sequence-design: weights and preference measured, why a typed rotation is not a state, sampling a second state, the architecture check.
 listed: false
-uses_tools: [compare_states, fold_design, measure_structure, merge_structures, normal_modes, place, residue_geometry, submit_design]
-evidence: ["web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)", "owner chat 2026-11-29", "owner chat 2026-11-30", "campaigns/rotary-motor brief (a weight is an objective, not a preference)"]
+uses_tools: [compare_states, fold_design, measure_structure, merge_structures, normal_modes, place, residue_geometry, submit_design, switch_evidence]
+evidence: ["docs/dynamicmpnn.md: DynamicMPNN read from upstream source 26 Dec 2026, NOT RUN", "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)", "owner chat 2026-11-29", "owner chat 2026-11-30", "campaigns/rotary-motor brief (a weight is an objective, not a preference)"]
 ---
 TWO STATES
 
@@ -98,6 +98,77 @@ is the model that can see the ion: run an unweighted LigandMPNN pass for the
 pocket and a weighted ProteinMPNN pass for the preference, and read them
 together. `tie_groups` entries take the same weights in the object form
 `{"chains": [...], "weights": [...]}`.
+
+DYNAMICMPNN, THE MODEL TRAINED ON THIS QUESTION
+
+Everything above is ProteinMPNN's tie file: the states go into one file as extra
+chains and position i of one is tied to position i of the next. DynamicMPNN was
+trained on the question directly -- several conformations of one protein in, one
+sequence out -- and reports beating ProteinMPNN by up to 25% on decoy-normalised
+RMSD and 12% on sequence recovery. `sequencer: dynamicmpnn` with `states`, and
+`checkpoint` to pick one of its five.
+
+**It has never run.** No checkpoint has been downloaded, no environment built and
+no sequence designed, on any machine in this project. It is also absent from the
+hosted GPU and cannot be put there by publishing weights: it needs an environment
+neither worker image builds (python 3.10, numpy 1, torch_geometric). A hosted job
+naming it is accepted by the API and refused by the worker with what is missing.
+So plan the ProteinMPNN pass as well, and do not report a DynamicMPNN result you
+have not seen arrive.
+
+EXACTLY TWO CONFORMATIONS. Its README says the single-chain checkpoints support up
+to five (k=2,3,5) and the shipped evaluation pipeline does not: its config
+declares `eval.targets.state1` and `state2`, and `build_request` reads those two
+keys by name rather than looping, so a third state is SILENTLY IGNORED and the
+answer comes back designed against the first two. Three states are refused by
+name with that explanation. One state is refused too: with one structure it has
+nothing ProteinMPNN or LigandMPNN does not do better.
+
+Also refused, each because upstream would drop it quietly rather than fail: a
+`weight` (there is no per-state coefficient anywhere in its config), a `hold`
+(there is no fixed-position key), more than one designed chain per state (each
+target is one file and one chain id), a membrane bias, and a chain of the joined
+file that no state claims. So what DynamicMPNN answers is the UNWEIGHTED question
+-- one sequence that suits both shapes -- and a preference still wants a negative
+weight on ProteinMPNN. Those are two different claims about a design: say which
+one you ran, and if you ran both, say so.
+
+ITS DESIGNS CARRY NO SCORE. Its sampler writes `samples.csv` with three columns
+-- id, sequence, length -- and no likelihood of any kind. The numbers in its
+paper come from a second path that folds every sample with a local AlphaFold 3
+and normalises against decoy structures, and that AlphaFold 3 is not here. So:
+
+- `mpnn_score` and `mpnn_confidence` are ABSENT from these designs, not zero.
+- They come back in the order they were sampled, not best first. Nothing here can
+  rank them.
+- Every number beside one came from another model. `preference` is ProteinMPNN
+  `--score_only` against each state with the design's own shuffled sequence as
+  the control -- and ProteinMPNN is the model whose approximation of this
+  question DynamicMPNN exists to replace, so a DynamicMPNN sequence that scores
+  badly may be a worse sequence or may be one ProteinMPNN would never have
+  written. Nothing here tells those apart. The `caveat` on the block says so.
+- Never quote a number for one of these designs without naming the model that
+  produced it and the control it was measured against. Upstream's own numbers are
+  decoy-normalised; the comparable check here is a fold of BOTH states with a
+  decoy, which is exactly what `switch_evidence` asks for and refuses to run
+  without.
+
+`reproducible: false` on every design, because there is no seed argument anywhere
+in its config or its sampler. The same job run twice gives different sequences and
+nothing in this code can make it not. Do not promise a rerun.
+
+`auto` never chooses it, even on a two-state job -- nothing has run, it takes no
+weight, and its designs have no score to sort by. What it does instead is say in
+`sequencer_note` that DynamicMPNN was installed and was not used, so the choice
+is visible rather than made for you.
+
+Whether it reads ligand atoms is UNKNOWN: nothing in the files that were read
+touches a HETATM record, and the README says only that it generates protein
+sequences. That is an absence of evidence, not a confirmed no. A design around a
+cofactor or an ion wants LigandMPNN, which is known to see one and has run.
+
+Full account, including every upstream file that was read and what hosting it
+would take: docs/dynamicmpnn.md.
 
 WHERE THE SECOND STATE COMES FROM, AND WHAT IS NOT ONE
 

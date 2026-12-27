@@ -51,6 +51,54 @@
       "listed": false
     },
     {
+      "name": "bioemu-ensemble",
+      "description": "A sampled ensemble (BioEmu): `ensemble_check`, what it is not, and the control it needs.",
+      "triggers": [
+        "bioemu",
+        "bioemu2",
+        "bioemu-2",
+        "ensemble",
+        "ensemble_check",
+        "conformational ensemble",
+        "equilibrium ensemble",
+        "sample conformations",
+        "how many states",
+        "does it have one state",
+        "flexible",
+        "flexibility",
+        "dynamics",
+        "md",
+        "molecular dynamics",
+        "populations",
+        "free energy of the states",
+        "is my design rigid"
+      ],
+      "tools": [
+        "ensemble_check",
+        "predict_structure",
+        "conformational_shift",
+        "switch_evidence",
+        "stereochemistry",
+        "measure_structure",
+        "normal_modes",
+        "load_skill"
+      ],
+      "evidence": [
+        "docs/bioemu2.md, 26 Dec 2026: nothing has run, on any hardware",
+        "BioEmu-2 model card: \\Uncalibrated ensembles\\ -- sampling frequency \\must not be interpreted as a calibrated Boltzmann probability or quantitative free energy\\",
+        "BioEmu-2 model card: \\Outputs are plausible hypotheses",
+        "not measurements.\\",
+        "upstream docs/sampling.md: \\The returned frames are independent samples",
+        "not a time series.\\",
+        "arXiv:2611.27924 s3.2: \\BioEmu1 is still best on single protein dynamics\\",
+        "model card: \\with an 80 GB A100 being the smallest tested device\\ against a README that lists T4",
+        "tools/check_bioemu2.py, 89 checks: the reader recovers a planted 3/4/2 split; a whole-molecule rotation reads 0.00 A"
+      ],
+      "min_hits": 1,
+      "chars": 5672,
+      "listed": true
+    },
+    {
       "name": "build-by-construction",
       "description": "When hit-rate arithmetic says the gates are a hopeless conjunction (0 of 52): make lobes apart, arrange them with your own criteria, join with a linker, sequence the one chain, test that it bends.",
       "triggers": [
@@ -218,7 +266,11 @@
         "nucleic",
         "dna",
         "macrocycle",
-        "design around a ligand"
+        "design around a ligand",
+        "prodit",
+        "go term",
+        "gene ontology",
+        "design for a function"
       ],
       "tools": [
         "design_catalogue",
@@ -238,7 +290,7 @@
         "docs/status.md engines"
       ],
       "min_hits": 1,
-      "chars": 6653,
+      "chars": 6965,
       "listed": true
     },
     {
@@ -763,6 +815,29 @@
       "listed": false
     },
     {
+      "name": "prodit-reference",
+      "description": "The ProDiT engine in full: its three protocols, GO-term conditioning, why its output cannot go to a sequence designer, and everything about it that is unrun.",
+      "triggers": [],
+      "tools": [
+        "design_catalogue",
+        "build_spec",
+        "submit_design",
+        "job_status",
+        "fold_design",
+        "predict_structure",
+        "gpu_status",
+        "load_skill"
+      ],
+      "evidence": [
+        "bjing2016/ProDiT at commit 2de7036, read 26 Dec 2026 (source, not a run)",
+        "Jing, Sappington et al., Nature Machine Intelligence 2026",
+        "docs/prodit.md"
+      ],
+      "min_hits": 1,
+      "chars": 5968,
+      "listed": false
+    },
+    {
       "name": "reading-switch-evidence",
       "description": "The last gates before reporting a two-state design: `switch_evidence` (the WORSE state, a decoy), `stereochemistry`, `coupling_plan`; what the report may and may not say.",
       "triggers": [
@@ -806,7 +881,7 @@
         "29 Nov calcium hinge: pLDDT 87.6 vs 71.4 reported as encouraging; the open state was 7.5 A"
       ],
       "min_hits": 1,
-      "chars": 6903,
+      "chars": 6967,
       "listed": true
     },
     {
@@ -829,7 +904,7 @@
         "docs/status.md coupling_plan"
       ],
       "min_hits": 1,
-      "chars": 12283,
+      "chars": 13848,
       "listed": false
     },
     {
@@ -1259,6 +1334,7 @@
         "fold switch",
         "bistable",
         "metamorphic",
+        "dynamicmpnn",
         "changes shape",
         "change shape",
         "shape depends",
@@ -1274,6 +1350,8 @@
         "residue_geometry",
         "merge_structures",
         "place",
+        "design_catalogue",
+        "switch_evidence",
         "load_skill"
       ],
       "evidence": [
@@ -1281,10 +1359,11 @@
         "owner chat 2026-11-29",
         "owner chat 2026-11-30",
         "campaigns/rotary-motor brief (a weight is an objective, not a preference)",
-        "calcium-hinge campaign 28-29 Nov: 6 of 6 kept designs failed architecture"
+        "calcium-hinge campaign 28-29 Nov: 6 of 6 kept designs failed architecture",
+        "docs/dynamicmpnn.md: DynamicMPNN read from upstream source 26 Dec 2026, NOT RUN"
       ],
       "min_hits": 1,
-      "chars": 6543,
+      "chars": 6995,
       "listed": true
     },
     {
@@ -1299,16 +1378,18 @@
         "normal_modes",
         "place",
         "residue_geometry",
-        "submit_design"
+        "submit_design",
+        "switch_evidence"
       ],
       "evidence": [
+        "docs/dynamicmpnn.md: DynamicMPNN read from upstream source 26 Dec 2026, NOT RUN",
         "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
         "owner chat 2026-11-29",
         "owner chat 2026-11-30",
         "campaigns/rotary-motor brief (a weight is an objective, not a preference)"
       ],
       "min_hits": 1,
-      "chars": 13208,
+      "chars": 17557,
       "listed": false
     }
   ]

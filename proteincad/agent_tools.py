@@ -67,7 +67,7 @@ from .design import (REAL_RUNNERS, build_fold_spec, build_fold_spec_for_text,
                      build_dock_spec, dock_runner, gpu_machine, unfinishable, validate_spec)
 from .colab_worker import (placer_describe_options, predict_describe_options, site_name, PLACER_SAMPLES,
                            PLACER_INLINE_SAMPLES, DOCK_KEEP, DOCK_OPTIONS, DOCK_READING,
-                           RPXDOCK_TABLES, dock_describe_options)
+                           RPXDOCK_TABLES, dock_describe_options, BOLTZ_LABELS)
 from .ec2 import Ec2Error
 from .headless import HeadlessError
 from .landscape import LandscapeError, backend_catalogue
@@ -276,10 +276,17 @@ def _refuse_on_sequence_runner(chosen: str, arguments: dict) -> None:
     sequences and no fold, which is not what was asked for. Refused here, free and
     above the approval gate, with the way out in the sentence.
     """
-    if str(arguments.get("sequencer") or "").strip().lower() == "proteinmpnn":
+    # Word for word what it always said when `chosen` is `ligandmpnn` and the job
+    # names ProteinMPNN: the labels are a table rather than a `.title()` so that
+    # the sentence the page raises stays identical to this one.
+    labels = {"proteinmpnn": "ProteinMPNN", "ligandmpnn": "LigandMPNN",
+              "dynamicmpnn": "DynamicMPNN"}
+    named = str(arguments.get("sequencer") or "").strip().lower()
+    if named in labels and named != chosen:
         raise ToolError(
-            f"`{chosen}` designs with LigandMPNN and this job names ProteinMPNN. Leave "
-            "`sequencer` out, or name a runner that has ProteinMPNN.")
+            f"`{chosen}` designs with {labels.get(chosen, chosen)} and this job names "
+            f"{labels[named]}. Leave `sequencer` out, or name a runner that has "
+            f"{labels[named]}.")
     asked = [key for key in ("fold_with", "folder", "score_site", "score_residue",
                              "score_ligand") if arguments.get(key)
              and str(arguments.get(key)).strip().lower() not in ("binder", "auto")]
@@ -373,6 +380,18 @@ NO_LIGANDMPNN_WEIGHTS = (
     "sequence suiting the closed state with its ion and the open state without it, which "
     "is what a conditional crosslink is -- and it keeps the model that can see the ion.")
 
+# DynamicMPNN's refusals are IMPORTED from the worker rather than written out
+# again, which is a deliberate departure from the three sentences above. Two
+# copies (Python and the page) can be compared by `check_agent.mjs`; three can
+# drift in a direction neither check looks at, which is how `NO_LIGANDMPNN_WEIGHTS`
+# came to live in three files. The page's copy is still a copy, because the page
+# cannot import Python.
+from .colab_worker import (                                          # noqa: E402
+    DYNAMICMPNN_MAX_STATES, DYNAMICMPNN_MIN_STATES, NO_DYNAMICMPNN_HOLD,
+    NO_DYNAMICMPNN_ONE_STATE, NO_DYNAMICMPNN_SCORE, NO_DYNAMICMPNN_WEIGHTS,
+    TOO_MANY_DYNAMICMPNN_STATES,
+)
+
 
 def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> None:
     """The refusals that are certain and free, hoisted above the approval gate.
@@ -418,6 +437,22 @@ def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> N
     if name == "fold_design" and _weights_asked(arguments) and \
             str(arguments.get("sequencer") or "").strip().lower() == "ligandmpnn":
         raise ToolError(NO_LIGANDMPNN_WEIGHTS)
+    # The same, for the designer that takes no weight either, plus the two other
+    # things about a DynamicMPNN job that the arguments alone settle: how many
+    # conformations there are, and whether any residue is held. All free, all
+    # above the approval gate.
+    if name == "fold_design" and \
+            str(arguments.get("sequencer") or "").strip().lower() == "dynamicmpnn":
+        if _weights_asked(arguments):
+            raise ToolError(NO_DYNAMICMPNN_WEIGHTS)
+        if arguments.get("hold"):
+            raise ToolError(NO_DYNAMICMPNN_HOLD)
+        given = arguments.get("states")
+        count = len(given) if isinstance(given, list) else 0
+        if count < DYNAMICMPNN_MIN_STATES:
+            raise ToolError(NO_DYNAMICMPNN_ONE_STATE)
+        if count > DYNAMICMPNN_MAX_STATES:
+            raise ToolError(TOO_MANY_DYNAMICMPNN_STATES.format(n=count))
     runner = str(arguments.get("runner") or "").strip()
     if name == "score_site":
         # Its own refusal, because the way out of it is different: PLACER runs
@@ -489,9 +524,11 @@ def _why_approval(name: str, arguments: dict, context: ToolContext | None = None
         return _pair_approval(arguments)
     if name == "predict_structure":
         samples = int(arguments.get("samples") or 1)
-        return (f"This predicts a complex with Boltz-1 on "
+        which = BOLTZ_LABELS.get(str(arguments.get("predictor") or "").strip().lower(), "Boltz-1")
+        return (f"This predicts a complex with {which} on "
                 f"{arguments.get('runner') or 'the configured runner'}: {samples} "
-                f"structure{'s' if samples != 1 else ''}, billed per second of GPU time.")
+                f"structure{'s' if samples != 1 else ''}, billed per second of GPU time."
+                + (" Boltz-2 has not run on hardware here yet." if which == "Boltz-2" else ""))
     if name == "dock_structures":
         return (f"This docks {arguments.get('architecture') or 'those parts'} with RPXDock on "
                 f"{arguments.get('runner') or 'the configured runner'}: a minute or two of a "
@@ -549,7 +586,14 @@ def _fold_runner(context: ToolContext, arguments: dict) -> str:
     # runner that has all of it; it is what is left when nothing does, and what a
     # campaign asking for a real protein gets instead of the mock.
     sequencer = str(arguments.get("sequencer") or "auto").strip().lower()
-    local = (sequencer != "proteinmpnn"
+    # Named, never fallen back to. The `dynamicmpnn` runner takes only a job with
+    # two conformations in it, so it is no use as "what is left when nothing can
+    # fold" -- it would refuse most of what reached it. A job that asks for it
+    # by name is a different matter.
+    if sequencer == "dynamicmpnn" and getattr(
+            context.jobs.runner("dynamicmpnn"), "does_sequence", False):
+        return "dynamicmpnn"
+    local = (sequencer not in ("proteinmpnn", "dynamicmpnn")
              and getattr(context.jobs.runner("ligandmpnn"), "does_sequence", False))
     if can(first) and not (first == "mock" and local
                            and not dry_run_asked(_goal_of(context))):
@@ -1379,8 +1423,8 @@ def make_backbone(context: ToolContext, args: dict) -> dict:
 @tool(
     "design_catalogue",
     """What this build can actually be asked to design: the engines
-(RFdiffusion, ESM3, Proteina-Complexa, RFdiffusionAA, RFdiffusion3), the protocols each one
-has, what each protocol needs from the scene, and -- when you name a protocol --
+(RFdiffusion, ESM3, Proteina-Complexa, RFdiffusionAA, RFdiffusion3, ProDiT), the protocols
+each one has, what each protocol needs from the scene, and -- when you name a protocol --
 every setting it takes, with its help text and default. Read this before
 submitting a design; it is the same table the server validates against and the
 same one the Design panel draws itself from, so a setting that is not in here
@@ -1395,7 +1439,8 @@ atoms in the denoising, where the others can be aimed at a pocket and cannot see
 what is in it. And only RFdiffusion3 takes conditions per atom, works against
 DNA and RNA, makes a cyclic peptide, or builds a symmetric ring around an axle
 that is not symmetric. It is the broadest engine here and has a manual of its
-own: `rfd3_guide`.""",
+own: `rfd3_guide`. ProDiT alone takes a GO term rather than a shape, writes its
+own sequence, and HAS NEVER BEEN RUN: `load_skill` prodit-reference first.""",
     {
         "type": "object",
         "properties": {
@@ -1528,6 +1573,17 @@ def design_catalogue(context: ToolContext, args: dict) -> dict:
                               "is filled in, what the metrics mean, worked examples. Read "
                               "`overview` before your first job with it and the protocol's own "
                               "section before that job.")
+        if entry.get("id") == "prodit":
+            # A playbook rather than a tool of its own: the per-turn prompt is
+            # already at its budget, and `load_skill` costs nothing until it is
+            # called. The same file serves both agents.
+            reply["guide"] = ("`load_skill prodit-reference` is the manual for this engine, "
+                              "and read it BEFORE the first job with it. THIS ENGINE HAS "
+                              "NEVER BEEN RUN -- not on a Mac, not on a card, not on the "
+                              "hosted worker -- so any design from it is the first "
+                              "measurement and has to be reported as one. Its structure is "
+                              "a C-alpha trace, so `fold_design` on a ProDiT design is "
+                              "refused: fold or predict the sequence it wrote instead.")
 
     if not reply.get("protocols"):
         raise ToolError(
@@ -2062,12 +2118,23 @@ Which numbers mean what, the weight measurements, the hosted LigandMPNN states a
             "num_designs": {"type": "integer", "description": "Sequences to design (default 8)"},
             "fold_top": {"type": "integer", "description": "How many of those to fold (default 2)"},
             "sampling_temp": {"type": "number"},
-            "sequencer": {"type": "string", "enum": ["auto", "proteinmpnn", "ligandmpnn"],
+            "sequencer": {"type": "string",
+                          "enum": ["auto", "proteinmpnn", "ligandmpnn", "dynamicmpnn"],
                           "description": "What chooses the amino acids. `ligandmpnn` sees the "
                                          "ligands, ions and nucleic acid around the backbone; "
                                          "`proteinmpnn` does not. `auto` (default) is LigandMPNN "
                                          "where the structure has something for it to see and "
-                                         "the machine has it. Say which ran from `source`."},
+                                         "the machine has it. `dynamicmpnn` takes `states`, "
+                                         "EXACTLY TWO, no `weight`/`hold`, NO SCORE on its "
+                                         "designs, NOT RUN: playbook "
+                                         "`two-state-sequence-design` before using it. Say "
+                                         "which ran from `source`."},
+            # `checkpoint` is deliberately NOT offered to the model. It is a real
+            # setting -- `sequencer_check` takes it, from a spec or the panel --
+            # and nothing here has measured a difference between the five files,
+            # so a model shown the choice could only guess. Keeping it out of the
+            # schema costs nothing and buys back prose budget, which is shared
+            # with every other tool and was 99% full.
             "noise": {"type": "number", "enum": [0.05, 0.1, 0.2, 0.3],
                       "description": "LigandMPNN only: the coordinate noise, in angstroms, its "
                                      "checkpoint was trained with. Default 0.1. Lower follows "
@@ -2077,12 +2144,14 @@ Which numbers mean what, the weight measurements, the hosted LigandMPNN states a
                                    "description": "LigandMPNN only: let it see the side chains of "
                                                   "every held residue, not only their backbone. "
                                                   "Use it when `hold` names an active site."},
-            "folder": {"type": "string", "enum": ["auto", "boltz1", "esmfold"],
+            "folder": {"type": "string", "enum": ["auto", "boltz1", "boltz2", "esmfold"],
                        "description": "What checks the fold. `auto` (default) is Boltz-1 where "
                                       "the machine has it. ESMFold folds one chain; Boltz-1 "
                                       "folds an assembly, so it is the one for a ring or a "
-                                      "binder of several chains. The numbers of the two are "
-                                      "not comparable: say which, from `source`."},
+                                      "binder of several chains. `boltz2` is the same "
+                                      "program's newer checkpoint, never chosen by `auto` and "
+                                      "NOT RUN here. No two give comparable numbers: say "
+                                      "which, from `source`."},
             "fold_with": {"type": "string", "enum": ["binder", "complex"],
                           "description": "`complex` folds each design against its target, which "
                                          "adds binder_iptm, ipae, pose_rmsd and target_rmsd. "
@@ -2148,6 +2217,9 @@ def fold_design(context: ToolContext, args: dict) -> dict:
             raise ToolError(f"`noise` is a number of angstroms, not {args['noise']!r}") from error
     if args.get("side_chain_context"):
         settings["sideChains"] = True
+    # DynamicMPNN's own, judged in the same one place as the other two.
+    if args.get("checkpoint"):
+        settings["checkpoint"] = str(args["checkpoint"]).strip().lower()
     # Naming a site asks for it to be scored; the flag is for "score it, work
     # out where from the hotspots". `fold_scoring` in design.py resolves and
     # refuses, so the spelling is translated here and judged in one place.
@@ -2335,13 +2407,26 @@ def _sequencer_note(context: ToolContext, runner: str, spec: dict) -> dict:
     run = spec.get("run") or {}
     found = getattr(context.jobs, "runner", lambda name: None)(runner)
     only = bool(getattr(found, "does_sequence", False))
-    out = {"sequencer": run.get("sequencer") or ("ligandmpnn" if only else "auto")}
+    # A sequence-only runner settles `auto` to the one designer it has, so the
+    # name it settles to is the runner's own and not always LigandMPNN.
+    settled = getattr(found, "name", "") if only else ""
+    out = {"sequencer": run.get("sequencer")
+           or (settled if settled in ("ligandmpnn", "dynamicmpnn") else "auto")}
     if run.get("noise") is not None:
         out["noise"] = run["noise"]
+    if run.get("checkpoint"):
+        out["checkpoint"] = run["checkpoint"]
+    if out["sequencer"] == "dynamicmpnn":
+        out["states_sequenced"] = len(run.get("stateChains") or [])
+        # Said on the reply that queues the job, not only on the designs,
+        # because "report the number" is a decision somebody makes before the
+        # result arrives.
+        out["no_score"] = NO_DYNAMICMPNN_SCORE
     if only:
+        label = "DynamicMPNN" if settled == "dynamicmpnn" else "LigandMPNN"
         out["folds"] = False
         out["sequences_only"] = (
-            "this runner chooses the sequence with LigandMPNN and does not fold it, so every "
+            f"this runner chooses the sequence with {label} and does not fold it, so every "
             "design comes back `folded: false` with the reason, and no number says the sequence "
             "returns to its backbone. That check is a second `fold_design` on a runner with a "
             "GPU. Say which of the two you did when you report it.")
@@ -2631,6 +2716,33 @@ def _predict_options(context: ToolContext, args: dict) -> dict:
     if isinstance(args.get("msa"), dict):
         out["msa"] = {str(chain): _text(context, _name(name))
                       for chain, name in args["msa"].items()}
+    # Boltz-2's two. The structures are read here, as the alignments above are:
+    # the tool takes a workspace file name and the spec carries the coordinates,
+    # so the job is self-contained by the time it is queued.
+    if str(args.get("predictor") or "").strip():
+        out["predictor"] = str(args["predictor"]).strip().lower()
+    if isinstance(args.get("templates"), list) and args["templates"]:
+        templates = []
+        for index, entry in enumerate(args["templates"]):
+            if not isinstance(entry, dict):
+                raise ToolError("every template is an object: {\"file\": \"open.pdb\", "
+                                "\"chains\": \"A\"}")
+            source = str(entry.get("file") or entry.get("name") or "").strip()
+            if not source:
+                raise ToolError(f"template {index + 1} needs a workspace `file` to aim at")
+            name = _name(source)
+            _refuse_placeholder_input(context, name)
+            body: dict = {"pdb": _text(context, name), "name": name}
+            for key, into in (("chains", "chains"), ("template_chains", "templateChains")):
+                if entry.get(key) not in (None, "", []):
+                    body[into] = entry[key]
+            if entry.get("force"):
+                body["force"] = True
+                body["threshold"] = entry.get("threshold")
+            templates.append(body)
+        out["templates"] = templates
+    if str(args.get("affinity_binder") or "").strip():
+        out["affinity"] = str(args["affinity_binder"]).strip()
     return out
 
 
@@ -3028,7 +3140,7 @@ def _predict_pair(context: ToolContext, args: dict, runner: str) -> dict:
 @tool(
     "predict_structure",
     """Predict the structure of a complex (Boltz-1): the only check here that looks at an interface. Costs GPU. Give a `job` and `design`, or a `file`; `chains` / `binder` and `with_target` (or `entities`) say what is predicted together; `smiles` / `ligands` add small molecules; `cyclic`; `pocket` and `pocket_chain` bias the pocket; `msa` for a natural target (a designed protein needs none); `samples`, `recycles`, `steps`, `potentials`, `seed`, `runner`.
-Read `reading` first. `target_rmsd` over 4 A = the target was not reproduced = NO EVIDENCE, not a failure. ipTM 0.8 and over is confident, under 0.6 is not, between is the grey zone: say that, never round up. Not an affinity; it does not rank by tightness. Boltz-1 has NO TEMPLATES: a miss on both states of a switch proves nothing; use several `samples`.
+Read `reading` first. `target_rmsd` over 4 A = the target was not reproduced = NO EVIDENCE, not a failure. ipTM 0.8 and over is confident, under 0.6 is not, between is the grey zone: say that, never round up. Not an affinity; it does not rank by tightness. Boltz-1 has NO TEMPLATES: a miss on both states of a switch proves nothing; use several `samples`. `predictor` `boltz2` takes `templates` and `affinity_binder`, and has NOT RUN here.
 `mutate` (`{"A-45": "TRP"}`, `A:L45W`, a list; needs `file`) predicts the mutant AND its wild type: two jobs, same non-zero `seed`, chains, recycles and `samples` (default 2: one wild-type sample cannot show the predictor's own noise), approved and counted as two. `mutate_residue` `scan` first; `wait_for` both; `compare_mutant`. `baseline_job` reuses a finished unmutated prediction of the same file and settings: one job per extra mutant. Never send the same wild type twice.
 
 Playbook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.""",
@@ -3089,6 +3201,35 @@ Playbook `sequence-and-site-checks`; the former full manual: `tool-manuals-desig
                                           "Slower. For ligands, mostly."},
             "seed": {"type": "integer"},
             "runner": {"type": "string"},
+            "predictor": {"type": "string", "enum": ["boltz1", "boltz2"],
+                          "description": "Which checkpoint. `boltz1` (default) is what has run "
+                                         "here; `boltz2` takes `templates` and "
+                                         "`affinity_binder` and has NOT RUN here. Never mix "
+                                         "their numbers."},
+            "templates": {"type": "array",
+                          "description": "boltz2 only: structures to aim at, each {`file`, "
+                                         "`chains` (of THIS job), `template_chains` (inside "
+                                         "that file)}. How a two-state design is screened: "
+                                         "against EACH endpoint, then `templated_on` in "
+                                         "`switch_evidence`. A prediction sitting on its own "
+                                         "template is the predictor holding its input, not "
+                                         "evidence.",
+                          "items": {"type": "object", "properties": {
+                              "file": {"type": "string"},
+                              "chains": {"anyOf": [{"type": "string"},
+                                                   {"type": "array",
+                                                    "items": {"type": "string"}}]},
+                              "template_chains": {"anyOf": [{"type": "string"},
+                                                            {"type": "array",
+                                                             "items": {"type": "string"}}]},
+                              "force": {"type": "boolean"},
+                              "threshold": {"type": "number"}}}},
+            "affinity_binder": {"type": "string",
+                                "description": "boltz2 only: ONE small-molecule ligand chain to "
+                                               "predict an affinity for (log10 IC50 in uM, "
+                                               "lower tighter). NOT an interface affinity. "
+                                               "Refused for a protein chain, a bare ion, or a "
+                                               "second ligand."},
             "mutate": {"description": "Residues to change, predicted beside the wild type: "
                                       "`{\"A-45\": \"TRP\"}`, `\"A:L45W\"` or a list. Needs `file`.",
                        "anyOf": [{"type": "object"}, {"type": "string"},
@@ -3134,7 +3275,7 @@ def predict_structure(context: ToolContext, args: dict) -> dict:
     catalogue = predict_describe_options()
     out = {
         "job": queued.id, "status": queued.status, "stage": "predict", "from": came_from,
-        "model": "Boltz-1", "runner": runner,
+        "model": BOLTZ_LABELS.get(spec.get("predictor"), "Boltz-1"), "runner": runner,
         "chains": [{"id": c["id"], "type": c["type"],
                     "from": (c.get("from") or {}).get("chain", ""),
                     "length": len(c.get("sequence") or ""),
@@ -3147,6 +3288,23 @@ def predict_structure(context: ToolContext, args: dict) -> dict:
     }
     if any(c["type"] == "protein" and not c.get("msa") for c in spec["chains"]):
         out["no_alignment"] = catalogue["no_msa"]
+    if spec.get("templates"):
+        out["templates"] = [{"name": t.get("name"), "chains": t.get("chains") or "all protein",
+                             "force": bool(t.get("force"))} for t in spec["templates"]]
+        out["how_to_read_templates"] = (
+            "the prediction was TOLD to aim at these, so landing on one is partly the template "
+            "coming back. What is evidence is the comparison: the same sequence templated on "
+            "the other state, and a decoy sequence templated the same way. `switch_evidence` "
+            "takes `templated_on` on each prediction and still scores the worse state.")
+    if spec.get("affinity"):
+        out["affinity_binder"] = spec["affinity"]["binder"]
+        out["how_to_read_affinity"] = (
+            "log10 IC50 in uM, lower is tighter, from a second checkpoint (boltz2_aff.ckpt). "
+            "One small molecule against one protein: NOT an interface affinity, not comparable "
+            "with anything else here, and no experiment behind it.")
+    if spec.get("predictor") == "boltz2":
+        out["unverified"] = ("Boltz-2 has not run on hardware in this deployment. Report a "
+                             "first result as a first result.")
     if runner == "mock":
         out["placeholder"] = True
         out["warning"] = MOCK_WARNING
@@ -3367,7 +3525,7 @@ def dock_guide(context: ToolContext, args: dict) -> dict:
 @tool(
     "dock_structures",
     """Fit proteins you already have together into a symmetric arrangement (RPXDock): a ring from a monomer (`architecture`), a ring onto an axle (`AXLE_1_3_8`), axle copies packed into a ring's hole (`PLUG_C3`), a cage, a sheet, one protein against another. `components` are the files; `dry_run: true` first, always: free, and says which ring it found in each component (an oligomer must be given whole, and a PDB entry often is not). The manual is the `dock_guide` tool: read `overview` and `components` first.
-A DOCK IS A SHAPE, NOT A DESIGN: its score is not an energy and compares docks of the same parts only; a runner-up within 10% means several arrangements fit: report that. The tables see helices only: near-zero `helix` on a component means nothing to score, not "cannot assemble". Then `fold_design(job, design)` designs the new interface. No GPU; free where RPXDock is installed. Settings: `num_docks`, `table`, `beam`, `apart`, `clash`, `radius`, `slide`, `flat`, `lie_flat`, `max_height`, `max_trim`, `trim_ends`, `termini_within`, `score_ss`, `several`, `function`, `leave_out`, `contact_weight`, `pair_weight`, `keep_clashes`, `runner`.
+A DOCK IS A SHAPE, NOT A DESIGN: its score is not an energy and compares docks of the same parts only; a runner-up within 10% means several arrangements fit: report that. The tables see helices only: near-zero `helix` on a component means nothing to score, not "cannot assemble". Then `fold_design(job, design)` designs the new interface. No GPU; free where RPXDock is installed. Its settings are the parameters below.
 
 Playbook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.""",
     {
@@ -3709,8 +3867,11 @@ def save_result(context: ToolContext, args: dict) -> dict:
            "metrics": record.get("metrics", {}),
            "note": "the person can download this from the Agent panel"}
     unfolded = record.get("metrics", {}).get("folded") is False
-    if record.get("metrics", {}).get("sequencer") == "ligandmpnn":
+    chose = record.get("metrics", {}).get("sequencer")
+    if chose == "ligandmpnn":
         out["how_to_read"] = LIGANDMPNN_READING
+    elif chose == "dynamicmpnn":
+        out["how_to_read"] = DYNAMICMPNN_READING
     source = (job.spec.get("source") or {}).get("file") or ""
     note_text = _placeholder_note(context, source) if source else ""
     if job.spec.get("model") == "mock":
@@ -3732,6 +3893,25 @@ def save_result(context: ToolContext, args: dict) -> dict:
     return out
 
 
+# Said where a DynamicMPNN design is handed over. Shorter than LigandMPNN's
+# below, because most of what there is to say is that there is nothing to read:
+# the honest reading of a design with no score is a warning about which numbers
+# beside it came from somewhere else. The same sentence as DYNAMICMPNN_READING in
+# web/src/agent/tools.js, and `check_dynamicmpnn.py` holds the two to each other.
+# It is FIRST for a reason that is not taste: `check_agent.mjs` reads the
+# LigandMPNN sentence by slicing from its name to the next blank run, so anything
+# inserted after it is read as part of it.
+DYNAMICMPNN_READING = (
+    "the sequence was chosen by DynamicMPNN from the conformations in `state_chains`, which it "
+    "was shown as separate structures rather than as tied chains of one file. There is no score "
+    "on it: no `mpnn_score`, no confidence, and the designs are in the order they were sampled "
+    "and not best first, because its sampler writes sequences and lengths and nothing else. Any "
+    "number beside this design came from another model -- `preference` is ProteinMPNN's, scored "
+    "against each state with the design's own shuffled sequence as the control -- so name the "
+    "model and the control whenever you quote one. `reproducible` is false: there is no seed "
+    "argument, so running this job again gives different sequences.")
+
+
 # Said where a LigandMPNN design is handed over, because the numbers on it are
 # easy to read as more than they are. One constant; the browser agent has the same
 # sentence and a check holds the two to each other.
@@ -3741,7 +3921,6 @@ LIGANDMPNN_READING = (
     "residues at the ligand) are the model's own confidence in the sequence it chose: not a "
     "fold check, not an affinity, and not comparable with ProteinMPNN's `mpnn_score`. "
     "`ligand_bound_residues` were bonded to a ligand and kept as they were.")
-
 
 # ----------------------------------------------------------------- the machine
 
@@ -4703,7 +4882,7 @@ def _shift_frame_name(from_name: str, to_name: str, fraction: float) -> str:
     "switch_evidence",
     """Whether one sequence reaches both states: the last gate before reporting a two-state design, and the one that is about YOUR design (`compare_states` compares two files: geometry). Free, no GPU. Inputs: `states` (the two files), `predictions` (each with its `condition` and `expect`: predictions of the sequence under each condition, several samples each, from `predict_structure`), `decoys`, `hold_still`.
 Returns `sc_rmsd_switch`, the WORSE state's number (over 5 A is not evidence; never lead with the state that worked), and `selects_expected` (each condition must pick its own state: two predictions that merely differ are not a switch). `decoys` = a screen that has been shown to reject something (the site mutated out, a scrambled sequence of the same composition, or the states swapped): without one the reply says it has not shown it can fail.
-`not_computed` carries two limits into the report: Boltz-1 has no templates (a prediction on neither state may only mean nothing told it what to aim at), and reaching both states is compatibility, not a switch (the coupling is a free energy not computed here).
+`not_computed` carries two limits into the report: how the prediction was conditioned (untemplated, a prediction on neither state may only mean nothing told it what to aim at; with `templated_on` the reply measures drift from each template instead), and reaching both states is compatibility, not a switch (the coupling is a free energy not computed here).
 
 Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.""",
     {
@@ -4739,6 +4918,13 @@ Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch
                         "file": {"type": "string", "description": "A workspace file"},
                         "name": {"type": "string",
                                  "description": "A label for this sample. Optional."},
+                        "templated_on": {
+                            "type": "string",
+                            "description": "The state this prediction was given as a TEMPLATE "
+                                           "(`predictor` `boltz2`). Then the reply measures "
+                                           "drift from that template. Leave it out for an "
+                                           "untemplated prediction; never claim it for one.",
+                        },
                     },
                     "required": ["condition", "expect", "file"],
                 },
@@ -4753,6 +4939,9 @@ Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch
                         "expect": {"type": "string"},
                         "file": {"type": "string"},
                         "name": {"type": "string"},
+                        "templated_on": {"type": "string",
+                                         "description": "As above, and it must match the "
+                                                        "designs': refused otherwise."},
                     },
                     "required": ["condition", "expect", "file"],
                 },
@@ -4805,10 +4994,69 @@ def switch_evidence(context: ToolContext, args: dict) -> dict:
 
 
 @tool(
+    "ensemble_check",
+    """Read a sampled ensemble (BioEmu): spread, clusters, how many samples sit near `reference`. Free, no GPU. `samples` is one multi-model file or several files. NOT MD and not free energies. `control` -- the same run on a scrambled sequence of the same length -- is required before any claim; without it the reply says nothing has been shown. Playbook `bioemu-ensemble`.""",
+    {
+        "type": "object",
+        "properties": {
+            "samples": {"description": "The ensemble: one workspace file holding MODEL records, "
+                                       "or a list of files, one per sample.",
+                        "anyOf": [{"type": "string"},
+                                  {"type": "array", "items": {"type": "string"}}]},
+            "reference": {"type": "string",
+                          "description": "The structure the samples are measured against: the "
+                                         "designed state, or the fold Boltz-2 predicted."},
+            "control": {"description": "The control ensemble, same spelling as `samples`.",
+                        "anyOf": [{"type": "string"},
+                                  {"type": "array", "items": {"type": "string"}}]},
+            "control_is": {"type": "string",
+                           "description": "What the control was, in a few words, e.g. `the same "
+                                          "sequence scrambled, 32 samples`."},
+            "cluster_rmsd": {"type": "number",
+                             "description": "Angstroms of Calpha RMSD at which two samples are "
+                                            "the same state. Default 2; the reply also reports "
+                                            "the count at 1, 2 and 3."},
+            "near_rmsd": {"type": "number",
+                          "description": "Angstroms within which a sample counts as being at "
+                                         "`reference`. Default 2."},
+        },
+        "required": ["samples"],
+    },
+    cost="cpu",
+)
+def ensemble_check(context: ToolContext, args: dict) -> dict:
+    def files(key: str) -> list:
+        given = args.get(key)
+        if given in (None, "", []):
+            return []
+        names = [given] if isinstance(given, str) else given
+        if not isinstance(names, list):
+            raise ToolError(f"`{key}` is a workspace file or a list of them")
+        return [{"name": _name(entry), "text": _text(context, _name(entry))} for entry in names]
+
+    samples = files("samples")
+    if not samples:
+        raise ToolError("`samples` is the ensemble to read: one file with MODEL records in it, "
+                        "or a list of files. One structure is not an ensemble.")
+    reference = None
+    if args.get("reference"):
+        name = _name(args["reference"])
+        reference = {"name": name, "text": _text(context, name),
+                     "what": "what the samples are measured against"}
+    try:
+        return headless.ensemble_summary(
+            samples, reference=reference, control=files("control") or None,
+            control_is=str(args.get("control_is") or ""),
+            cluster_rmsd=args.get("cluster_rmsd"), near_rmsd=args.get("near_rmsd"))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
     "stereochemistry",
     """Is the backbone strained, do atoms overlap, are buried polars unsatisfied? Run it on a design that has a SEQUENCE, on the PREDICTED structure, not the backbone. Free, no GPU. `interface={"between": <one lobe>, "and": <the other>}` splits buried polars into those buried by the closure.
 
-READ `side_chains` FIRST: a bare backbone (every engine here returns poly-glycine) has no side chains to fail a test, and the reply says NOTHING TO CHECK instead of zeros: do not work around it. `torsions` are measured and flagged only where no reference is needed (no Ramachandran or rotamer verdict exists here); `overlaps` is NOT a clashscore (no hydrogens); buried unsatisfied polars under-count (no angles). `backends` says which canonical tools answered. `probe` (after `reduce`) gives the clashscore and `cctbx` gives Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ, with mmtbx's overall MolProbity score when both answer; each runs only where installed (`how_to_install` names the command) and was checked against wwPDB on deposited X-ray structures only, never on a design. PyRosetta has never run here. An absent backend is a row that says so; nothing is substituted for its number. Thresholds are conventions and are echoed back (`min_overlap`, `bond_separation`, `buried_atom_sasa`, `hbond_distance`, `cis_limit`, `twist_limit`, `eclipsed_limit`); `limit` caps rows.
+READ `side_chains` FIRST: a bare backbone (every engine here returns poly-glycine) has no side chains to fail a test, and the reply says NOTHING TO CHECK instead of zeros: do not work around it. `torsions` are measured and flagged only where no reference is needed (no Ramachandran or rotamer verdict exists here); `overlaps` is NOT a clashscore (no hydrogens); buried unsatisfied polars under-count (no angles). `backends` says which canonical tools answered. `probe` (after `reduce`) gives the clashscore and `cctbx` gives Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ, with mmtbx's overall MolProbity score when both answer; each runs only where installed (`how_to_install` names the command) and was checked against wwPDB on deposited X-ray structures only, never on a design. PyRosetta has never run here. An absent backend is a row that says so; nothing is substituted for its number. Thresholds are conventions (parameters of the same names) and are echoed back; `limit` caps rows.
 A design tripping none of the flags passed this tool and nothing else: never "the stereochemistry is clean".
 
 Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.""",

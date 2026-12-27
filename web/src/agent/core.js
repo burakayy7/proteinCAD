@@ -28,9 +28,11 @@ import {
   SelectionError, describeSelection, expandToResidues, select,
 } from '../core/selection.js';
 import {
-  buildEsm3Spec, buildJobSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec, contigChainProblems,
+  buildEsm3Spec, buildJobSpec, buildProditSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec,
+  contigChainProblems,
   cropMask, cropSpans, ligandsIn, summariseSpec,
-  ESM3_MODE_NEEDS, MODE_NEEDS, PROTEINA_MODE_NEEDS, RFAA_MODE_NEEDS, RFD3_MODE_NEEDS,
+  ESM3_MODE_NEEDS, MODE_NEEDS, PRODIT_MODE_NEEDS, PROTEINA_MODE_NEEDS, RFAA_MODE_NEEDS,
+  RFD3_MODE_NEEDS,
 } from '../design/spec.js';
 import {
   Component, GeometricScorer, axisForMode, componentAxis, detectAxis, expectedPeriod,
@@ -50,6 +52,12 @@ import {
   TransitionError, buildTransition, compareMethods, frameAt, transitionQuality,
 } from '../core/transition.js';
 import { describeKnown, knownPartners, listKnown, normalizeId } from '../core/knownstates.js';
+// Reading a sampled ensemble (BioEmu-2, BioEmu-1): the spread, the clusters,
+// the distance to the designed state, and the control without which none of it
+// is evidence. See docs/bioemu2.md.
+import {
+  EnsembleError, compareEnsembles, splitModels, summariseEnsemble,
+} from '../core/ensemble.js';
 import { describePartners } from '../io/partners.js';
 import { chainIdsFor, writePDB } from '../io/write.js';
 import { ELEMENT_H, elementSymbol } from '../core/elements.js';
@@ -259,6 +267,7 @@ const ENGINE_NEEDS = {
   proteina: { table: PROTEINA_MODE_NEEDS, fallback: 'binder' },
   rfdiffusion_aa: { table: RFAA_MODE_NEEDS, fallback: 'ligand' },
   rfdiffusion3: { table: RFD3_MODE_NEEDS, fallback: 'binder' },
+  prodit: { table: PRODIT_MODE_NEEDS, fallback: 'codesign' },
 };
 
 ACTIONS.spec = (request) => {
@@ -331,6 +340,15 @@ ACTIONS.spec = (request) => {
         contigs: String(settings.contigs || ''),
         ligand: String(settings.ligand || ''),
         numDesigns: number(settings.numDesigns, 1),
+      });
+    }
+    else if (engine === 'prodit') {
+      // Nothing from the scene reaches this one, so the structure is not even
+      // passed: every ProDiT protocol conditions on a length and, for `function`,
+      // a GO term. A pick is not refused -- the server says it was ignored.
+      spec = buildProditSpec({
+        ...common,
+        numDesigns: number(settings.numDesigns, 4),
       });
     }
     else if (engine === 'rfdiffusion' || !engine) {
@@ -4115,9 +4133,22 @@ ACTIONS.switch_evidence = (request) => {
           + `(${names.join(', ')}). Say which state this condition is meant to produce `
           + 'BEFORE reading the numbers, or the answer is whichever one it landed near.');
       }
+      // Which state this prediction was given as a template, if any. Named
+      // rather than inferred: a prediction that was told what to aim at and one
+      // that was not are different evidence, and only the caller knows which
+      // this is. An unknown name is refused rather than ignored -- a typo that
+      // silently became "untemplated" would read as the stronger result.
+      const templated = String((entry && entry.templated_on) || '');
+      if (templated && !names.includes(templated)) {
+        throw new Fault(`\`templated_on\` on the ${what} under ${JSON.stringify(condition)} is `
+          + `${JSON.stringify(templated)}, which is not one of the states `
+          + `(${names.join(', ')}). A template is one of the two endpoints; if it was `
+          + 'something else, this screen cannot say what the drift from it means.');
+      }
       return {
         condition,
         expect,
+        templated,
         label: String((entry && entry.name) || `${condition}-${index + 1}`),
         structure: parse({ structure: entry && entry.structure }),
       };
@@ -4130,6 +4161,23 @@ ACTIONS.switch_evidence = (request) => {
       + 'is `compare_states`.');
   }
   const decoys = read(request.decoys, 'decoy');
+
+  // A control is only a control if it was run the same way. A templated design
+  // against an untemplated decoy compares a prediction that was told where to go
+  // with one that was not, and the design wins that on the method alone.
+  const templatedDesigns = predictions.filter((row) => row.templated).length;
+  if (decoys.length && templatedDesigns
+    && decoys.filter((row) => row.templated).length !== decoys.length) {
+    throw new Fault('these predictions were templated on a state and the decoys were not. '
+      + 'That is not a control: a prediction handed its target scores better than one that was '
+      + 'not, whatever the sequence is. Predict the decoys the same way, with the same '
+      + '`templated_on`, or send neither templated.');
+  }
+  if (templatedDesigns && templatedDesigns !== predictions.length) {
+    throw new Fault('some of these predictions were templated and some were not, so the '
+      + 'worse-of-two number would be the worse METHOD rather than the worse state. Send one '
+      + 'set or the other.');
+  }
 
   // Are the two endpoints even two things? Asked first, because every number
   // below is a distance to one of them.
@@ -4180,6 +4228,20 @@ ACTIONS.switch_evidence = (request) => {
         to: per,
         nearest: ranked[0],
         margin: round(per[ranked[1]].rmsd - per[ranked[0]].rmsd, 2),
+        // With a template, the distance to the state it was templated on is the
+        // DRIFT FROM THE TEMPLATE, not an independent hit on it. Named as what
+        // it is, so the number cannot be read as the sequence having found that
+        // state on its own.
+        ...(row.templated ? {
+          templated_on: row.templated,
+          drift_from_template: per[row.templated].rmsd,
+          // The one that is evidence: how far it got from the endpoint it was
+          // NOT shown. Templated on its own state this is the separation it
+          // keeps; templated on the other state it is how far the sequence
+          // pulled away from what it was handed.
+          to_untemplated_state: per[names.find((n) => n !== row.templated)].rmsd,
+          template_was_the_expected_state: row.templated === row.expect,
+        } : {}),
       };
       if (!conditions.has(row.condition)) conditions.set(row.condition, []);
       conditions.get(row.condition).push({ row, per, nearest: ranked[0] });
@@ -4248,6 +4310,27 @@ ACTIONS.switch_evidence = (request) => {
         ? round(control.sc_rmsd_switch - design.sc_rmsd_switch, 2) : null,
     };
   }
+  // How the predictions were produced, said in the reply rather than left for
+  // whoever reads it to remember. `both_templates` is the screen the published
+  // form describes: each condition predicted against EACH endpoint, so the two
+  // can be compared. One template per condition is a weaker thing and says so.
+  const templates = [...new Set(predictions.map((row) => row.templated).filter(Boolean))];
+  reply.conditioning = {
+    templated: templatedDesigns > 0,
+    templates,
+    both_templates: templates.length === 2,
+    decoys_templated_the_same_way: decoys.length
+      ? decoys.every((row) => Boolean(row.templated) === (templatedDesigns > 0))
+      : null,
+    note: templatedDesigns === 0
+      ? 'untemplated: nothing told the predictor which state to aim at'
+      : (templates.length === 2
+        ? 'each endpoint was used as a template; read `drift_from_template` on each sample '
+          + 'and compare the two, which is the published form of this screen'
+        : `only ${JSON.stringify(templates[0])} was used as a template, so there is nothing `
+          + 'to compare its drift with. Predict the same sequence against the other endpoint '
+          + 'too before reading this as a template screen.'),
+  };
   reply.verdict = verdictForSwitch(reply, names, decoys.length > 0);
   reply.not_computed = [
     'No free energy, and therefore no populations. Reaching both states says the '
@@ -4256,11 +4339,26 @@ ACTIONS.switch_evidence = (request) => {
     'No evidence that the condition CAUSES the change. Both predictions are of the same '
       + 'sequence, so a difference between them is the predictor responding to the ligand '
       + 'it was given. That is the designed coupling only if the site is real.',
-    'Prediction here is not conditioned on either state: the folder in this build is '
-      + 'Boltz-1, which has no template input. The published form of this screen runs the '
-      + 'predictor against each endpoint as a template, so a prediction that lands on '
-      + 'neither state may mean the sequence is wrong OR only that nothing told the '
-      + 'predictor what to aim at. Boltz-2 and AlphaFold3 take templates; this does not.',
+    templatedDesigns
+      // The excuse is gone, and a different caution takes its place. Said this
+      // way round because the old sentence was true of an untemplated run and
+      // would be a lie about this one -- and because "it hit the state it was
+      // handed" is the easiest wrong conclusion here.
+      ? 'These predictions WERE conditioned: each was given a state as a template '
+        + `(\`templated_on\`), so the distance to that state is \`drift_from_template\` and `
+        + 'not an independent hit on it. A sequence sitting on the structure it was handed '
+        + 'is the predictor holding its input. What this does rule out is the opposite '
+        + 'excuse -- a prediction on neither state can no longer be explained by nothing '
+        + 'having told the predictor what to aim at. The comparison that carries weight is '
+        + 'between the two templates, and against decoys predicted the same way.'
+      : 'Prediction here is not conditioned on either state: nothing was given as a '
+        + 'template (no `templated_on` on any prediction), and Boltz-1, the folder this '
+        + 'build defaults to, takes no template input at all. The published form of this '
+        + 'screen runs the predictor against each endpoint as a template, so a prediction '
+        + 'that lands on neither state may mean the sequence is wrong OR only that nothing '
+        + 'told the predictor what to aim at. Boltz-2 in this build takes templates '
+        + '(`predict_structure` with `predictor` `boltz2`) and has not been run on '
+        + 'hardware here; AlphaFold3 takes them and is not here.',
   ];
   return reply;
 };
@@ -8335,3 +8433,92 @@ function remarkLines(text) {
   if (current) lines.push(`REMARK 400 ${current}`);
   return lines.join('\n');
 }
+
+/**
+ * Read a sampled ensemble: the spread, the clusters, the distance to the
+ * designed state, and the control.
+ *
+ * `samples` is either a list of `{name, structure}` or ONE `{name, structure}`
+ * holding a multi-model PDB, which is what a BioEmu run comes back as. The
+ * same two spellings for `control`.
+ *
+ * The arithmetic is `web/src/core/ensemble.js` and nothing here duplicates it;
+ * this is the part that turns files into structures and refusals into
+ * sentences. What the numbers are NOT is in the reply rather than here, in
+ * `not_md` and in `control.verdict`, because the picture is persuasive and the
+ * number alone never carries the caveat.
+ */
+ACTIONS.ensemble_summary = (request) => {
+  const readSet = (given, what) => {
+    if (!given) return [];
+    const list = Array.isArray(given) ? given : [given];
+    const out = [];
+    for (let index = 0; index < list.length; index++) {
+      const entry = list[index] || {};
+      const name = String(entry.name || `${what}-${index + 1}`);
+      const text = String((entry.structure && entry.structure.text) || '');
+      if (!text.trim()) throw new Fault(`${what} ${name} has no structure text.`);
+      // One file with MODEL records in it is the ensemble; one without is one
+      // sample of it. Both spellings arrive, so both are read.
+      if (/^MODEL /m.test(text)) {
+        for (const piece of splitModels(text)) {
+          out.push({
+            name: list.length > 1 ? `${name}#${piece.model}` : `model ${piece.model}`,
+            structure: parseStructure(piece.text, `${name}-${piece.model}.pdb`),
+          });
+        }
+      } else {
+        out.push({ name, structure: parseStructure(text, `${name}.pdb`) });
+      }
+    }
+    return out;
+  };
+
+  const reference = request.reference && request.reference.structure
+    ? {
+      name: String(request.reference.name || 'reference'),
+      what: request.reference.what ? String(request.reference.what) : undefined,
+      structure: parse({ structure: request.reference.structure }),
+    }
+    : null;
+  const options = {
+    reference,
+    cluster_rmsd: Number.isFinite(request.cluster_rmsd) ? request.cluster_rmsd : undefined,
+    near_rmsd: Number.isFinite(request.near_rmsd) ? request.near_rmsd : undefined,
+  };
+  for (const key of ['cluster_rmsd', 'near_rmsd']) {
+    if (options[key] === undefined) delete options[key];
+    else if (options[key] <= 0 || options[key] > 25) {
+      throw new Fault(`\`${key}\` is ${options[key]} \u00c5. It is an RMSD cutoff between `
+        + 'samples of one protein; outside 0 to 25 it is either every sample in one group or '
+        + 'each in its own.');
+    }
+  }
+
+  try {
+    const samples = readSet(request.samples, 'sample');
+    const design = summariseEnsemble(samples, options);
+    const controlSamples = readSet(request.control, 'control');
+    const controlSummary = controlSamples.length
+      ? summariseEnsemble(controlSamples, {
+        ...options,
+        reference: request.control_reference && request.control_reference.structure
+          ? {
+            name: String(request.control_reference.name || 'control reference'),
+            structure: parse({ structure: request.control_reference.structure }),
+          }
+          : reference,
+      })
+      : null;
+    return {
+      ...design,
+      control: compareEnsembles(design, controlSummary, { control_is: request.control_is }),
+      control_summary: controlSummary || undefined,
+    };
+  } catch (error) {
+    if (error instanceof EnsembleError || error instanceof MorphError) {
+      throw new Fault(error.message);
+    }
+    throw error;
+  }
+};

@@ -217,8 +217,11 @@ export function whyApproval(name, args) {
   if (name === 'predict_structure' && isGiven(args.mutate)) return pairApproval(args);
   if (name === 'predict_structure') {
     const samples = Number(args.samples || 1);
-    return `This predicts a complex with Boltz-1 on the hosted GPU: ${samples} `
-      + `structure${samples === 1 ? '' : 's'}, billed per second of GPU time.`;
+    const which = String(args.predictor || '').trim().toLowerCase() === 'boltz2'
+      ? 'Boltz-2' : 'Boltz-1';
+    return `This predicts a complex with ${which} on the hosted GPU: ${samples} `
+      + `structure${samples === 1 ? '' : 's'}, billed per second of GPU time.`
+      + (which === 'Boltz-2' ? ' Boltz-2 has not run on hardware here yet.' : '');
   }
   if (name === 'dock_structures') {
     return `This docks ${args.architecture || 'those parts'} with RPXDock on the hosted `
@@ -1581,6 +1584,61 @@ const NO_LIGANDMPNN_WEIGHTS = 'LigandMPNN cannot weight a conformation. It runs 
   + 'conditional crosslink is -- and it keeps the model that can see the ion.';
 
 /**
+ * DynamicMPNN's refusals. Word for word the Python's, which keeps them in
+ * colab_worker.py and imports them into agent_tools.py rather than writing them
+ * out a third time; the page cannot import Python, so this is the second copy
+ * and the last. `check_dynamicmpnn.py` holds the two to each other.
+ *
+ * Every one of them is something upstream's own evaluation pipeline would do
+ * quietly rather than refuse, which is why they are refusals and not warnings.
+ */
+const NO_DYNAMICMPNN_WEIGHTS = 'DynamicMPNN cannot weight a conformation. Its evaluation config has a `state1` and a `state2` '
+  + 'and no coefficient on either, so a weighted job would quietly return a sequence compatible '
+  + 'with both states -- which is not a switch -- while the reply called it a preference. '
+  + "ProteinMPNN carries weights: its tied decoding sums the states' logits and a negative weight "
+  + 'subtracts one. Name `proteinmpnn` as the `sequencer` for a weighted multi-state job. What '
+  + 'DynamicMPNN is for is the unweighted question -- one sequence that suits every state it was '
+  + "shown -- which it was trained on and ProteinMPNN's tie file only approximates.";
+
+const NO_DYNAMICMPNN_ONE_STATE = 'DynamicMPNN needs at least two conformations: it is an inverse-folding model for a protein '
+  + 'shown more than once, and with one structure it has nothing the other two designers do not do '
+  + 'better. Pass `states` -- a list of structures of the SAME protein -- instead of `file`, or '
+  + 'name `proteinmpnn` (or `ligandmpnn`, which can see a ligand) for a single structure.';
+
+const TOO_MANY_DYNAMICMPNN_STATES = "DynamicMPNN takes two conformations here, and this job has {n}. Upstream's README says the "
+  + 'single-chain checkpoints support up to five (k=2,3,5) and the shipped evaluation pipeline does '
+  + 'not: its config declares `eval.targets.state1` and `eval.targets.state2`, and `build_request` '
+  + 'reads those two keys by name rather than looping, so a third state is SILENTLY IGNORED and the '
+  + 'answer comes back designed against the first two with nothing saying so. Refused rather than '
+  + 'run, because a quietly two-state answer to a five-state question is the expensive kind of '
+  + 'wrong. Send two states, or name `proteinmpnn`, whose tied decoding takes as many as you give '
+  + 'it.';
+
+const NO_DYNAMICMPNN_SCORE = 'A DynamicMPNN design has no score of its own. Its sampler writes `samples.csv` with three '
+  + 'columns -- id, sequence, length -- and no log likelihood, perplexity or recovery beside a '
+  + 'sequence; the numbers in its paper come from a second path that folds every sample with a '
+  + 'local AlphaFold 3 and normalises against decoy structures, which is not available here. So '
+  + '`mpnn_score` and `mpnn_confidence` are absent on these designs rather than zero, the designs '
+  + 'come back in the order they were sampled rather than best first, and what judges them is the '
+  + "`preference` block beside each one -- ProteinMPNN scored against each state with the design's "
+  + 'own shuffled sequence as the control -- plus a fold check. Do not report a number for one of '
+  + 'these designs without saying which model produced the number and what the control was.';
+
+const NO_DYNAMICMPNN_HOLD = 'DynamicMPNN cannot hold a residue. There is no fixed-position key anywhere in its evaluation '
+  + 'config, so a hold would be dropped and the design would come back with the residue changed and '
+  + 'nothing saying so. For an active site that must survive a two-state design, name '
+  + '`proteinmpnn`, which takes held positions in a multi-state job.';
+
+const NO_DYNAMICMPNN_MANY_CHAINS = 'DynamicMPNN designs one chain per conformation. Its config gives each state a `pdb_path` and a '
+  + 'single `chain_id`, so a state that designs several chains -- a ring in two conformations, say '
+  + '-- has no way of being asked for. Name `proteinmpnn`, which ties as many chains as you give '
+  + 'it, or design one subunit and build the ring from the answer.';
+
+/** How many conformations DynamicMPNN takes, which is not what its README says. */
+const DYNAMICMPNN_MIN_STATES = 2;
+const DYNAMICMPNN_MAX_STATES = 2;
+
+/**
  * The invariant half of the rigid-state refusal; the measured numbers go in
  * front of it. Word for word the Python's `RIGID_STATES` in agent_tools.py.
  */
@@ -1719,12 +1777,22 @@ function weightOf(value, what) {
 function refuseRunnerHere(runner) {
   const named = String(runner || '').trim().toLowerCase();
   if (!named || named === 'cloud' || named === 'ec2') return;
-  const ligand = named === 'ligandmpnn'
-    ? ' `ligandmpnn` is a runner on a copy of proteinCAD that somebody runs on their '
+  let ligand = ' Leave `runner` out.';
+  if (named === 'ligandmpnn') {
+    ligand = ' `ligandmpnn` is a runner on a copy of proteinCAD that somebody runs on their '
       + 'own machine, where it chooses sequences and does not fold them. Here LigandMPNN '
       + 'is a `sequencer`, not a runner: name `sequencer: "ligandmpnn"`, leave `runner` '
-      + 'out, and it chooses the sequence on the GPU in the same job that checks the fold.'
-    : ' Leave `runner` out.';
+      + 'out, and it chooses the sequence on the GPU in the same job that checks the fold.';
+  } else if (named === 'dynamicmpnn') {
+    // The same mistake with the same shape, said separately because the answer
+    // ends differently: naming it here does not get you a DynamicMPNN job,
+    // because the hosted image has no such environment yet.
+    ligand = ' `dynamicmpnn` is a runner on a copy of proteinCAD that somebody runs on their '
+      + 'own machine. Here DynamicMPNN would be a `sequencer`, not a runner -- but it is NOT '
+      + 'INSTALLED on the hosted machine at all: it needs an environment of its own, which is '
+      + 'an image layer nobody has built. A job naming it will be refused by the worker with '
+      + 'what is missing. Use `proteinmpnn` for a multi-state job here.';
+  }
   throw new ToolError(`\`${named}\` is not a runner on the hosted deployment. There is `
     + `one, \`cloud\`, which is the GPU.${ligand}`);
 }
@@ -1762,6 +1830,19 @@ body('fold_design', async (context, args) => {
     settings.noise = noise;
   }
   if (args.side_chain_context) settings.sideChains = true;
+  // DynamicMPNN's own, spelled as the Python agent spells it.
+  if (args.checkpoint) settings.checkpoint = String(args.checkpoint).trim().toLowerCase();
+  // Everything about a DynamicMPNN job that the arguments alone settle, refused
+  // before the job costs a queue slot. The same four the Python agent raises, in
+  // the same order, with the same sentences.
+  if (settings.sequencer === 'dynamicmpnn') {
+    if (args.hold) throw new ToolError(NO_DYNAMICMPNN_HOLD);
+    const given = Array.isArray(args.states) ? args.states : [];
+    if (given.length < DYNAMICMPNN_MIN_STATES) throw new ToolError(NO_DYNAMICMPNN_ONE_STATE);
+    if (given.length > DYNAMICMPNN_MAX_STATES) {
+      throw new ToolError(TOO_MANY_DYNAMICMPNN_STATES.replace('{n}', String(given.length)));
+    }
+  }
   // Stage three as part of stage two. Naming a site asks for it to be scored;
   // the flag is for "score it, and work out where from the hotspots". The
   // resolving and the refusing happen server-side in `fold_scoring`, so these
@@ -1800,6 +1881,16 @@ body('fold_design', async (context, args) => {
     if (prepared.some((s) => s.weight !== 1) && settings.sequencer === 'ligandmpnn') {
       throw new ToolError(NO_LIGANDMPNN_WEIGHTS);
     }
+    if (settings.sequencer === 'dynamicmpnn') {
+      if (prepared.some((s) => s.weight !== 1)) throw new ToolError(NO_DYNAMICMPNN_WEIGHTS);
+      // One chain per conformation: its config gives each state a single
+      // `chain_id`. An empty `chains` means every protein chain of that file,
+      // which the server resolves -- so the count it would resolve to is not
+      // known here and the server refuses that case instead.
+      if (prepared.some((s) => (s.chains || []).length > 1)) {
+        throw new ToolError(NO_DYNAMICMPNN_MANY_CHAINS);
+      }
+    }
     refuseRigidStates(prepared);
     const queued = await context.api.fold({ states: prepared, settings });
     return {
@@ -1809,7 +1900,7 @@ body('fold_design', async (context, args) => {
       tied_across_states: queued.tiedGroups || [],
       ...weightsNote(queued, prepared),
       runner: 'cloud',
-      ...sequencerNote(settings),
+      ...sequencerNote(settings, queued),
     };
   }
 
@@ -1865,9 +1956,14 @@ body('fold_design', async (context, args) => {
  * runner that does not fold: the only runner out here is the deployment's own
  * GPU, which does both.
  */
-function sequencerNote(settings) {
+function sequencerNote(settings, queued) {
   const out = { sequencer: settings.sequencer || 'auto' };
   if (settings.noise !== undefined) out.noise = settings.noise;
+  if (settings.checkpoint !== undefined) out.checkpoint = settings.checkpoint;
+  if (out.sequencer === 'dynamicmpnn') {
+    out.states_sequenced = ((queued || {}).stateChains || []).length;
+    out.no_score = NO_DYNAMICMPNN_SCORE;
+  }
   return out;
 }
 
@@ -1881,6 +1977,19 @@ const LIGANDMPNN_READING = 'the sequence was chosen by LigandMPNN with the ligan
   + "second over the residues at the ligand) are the model's own confidence in the sequence it "
   + 'chose: not a fold check, not an affinity, and not comparable with ProteinMPNN\'s '
   + '`mpnn_score`. `ligand_bound_residues` were bonded to a ligand and kept as they were.';
+
+/**
+ * The same, for a design with no numbers on it at all. The same sentence as
+ * DYNAMICMPNN_READING in agent_tools.py.
+ */
+const DYNAMICMPNN_READING = 'the sequence was chosen by DynamicMPNN from the conformations in `state_chains`, which it '
+  + 'was shown as separate structures rather than as tied chains of one file. There is no score '
+  + 'on it: no `mpnn_score`, no confidence, and the designs are in the order they were sampled '
+  + 'and not best first, because its sampler writes sequences and lengths and nothing else. Any '
+  + 'number beside this design came from another model -- `preference` is ProteinMPNN\'s, scored '
+  + "against each state with the design's own shuffled sequence as the control -- so name the "
+  + 'model and the control whenever you quote one. `reproducible` is false: there is no seed '
+  + 'argument, so running this job again gives different sequences.';
 
 /**
  * What a fold job will score, for the reply that queued it.
@@ -2004,6 +2113,34 @@ async function predictSettings(context, args) {
       settings.msa[chain] = await readText(context, name(file));
     }
   }
+  // Boltz-2's two, read here as the alignments above are: the tool takes a
+  // workspace file and the job carries the coordinates, so it is self-contained
+  // by the time it is queued. The server refuses them against Boltz-1 by name --
+  // see boltz2_problems in colab_worker.py -- and nothing is inferred here.
+  if (given(args.predictor)) settings.predictor = String(args.predictor).trim().toLowerCase();
+  if (Array.isArray(args.templates) && args.templates.length) {
+    settings.templates = [];
+    for (const [index, entry] of args.templates.entries()) {
+      if (!entry || typeof entry !== 'object') {
+        throw new ToolError('every template is an object: {"file": "open.pdb", "chains": "A"}');
+      }
+      const source = String(entry.file || entry.name || '').trim();
+      if (!source) {
+        throw new ToolError(`template ${index + 1} needs a workspace \`file\` to aim at`);
+      }
+      const from = name(source);
+      await refusePlaceholderInput(context, from);
+      const body = { pdb: await readText(context, from), name: from };
+      if (given(entry.chains)) body.chains = entry.chains;
+      if (given(entry.template_chains)) body.templateChains = entry.template_chains;
+      if (entry.force) {
+        body.force = true;
+        body.threshold = entry.threshold;
+      }
+      settings.templates.push(body);
+    }
+  }
+  if (given(args.affinity_binder)) settings.affinity = String(args.affinity_binder).trim();
   return settings;
 }
 
@@ -2018,7 +2155,7 @@ body('predict_structure', async (context, args) => {
     status: queued.status,
     stage: 'predict',
     from,
-    model: 'Boltz-1',
+    model: settings.predictor === 'boltz2' ? 'Boltz-2' : 'Boltz-1',
     runner: 'cloud',
     chains: queued.chains || [],
     binder: queued.binder || [],
@@ -2031,6 +2168,28 @@ body('predict_structure', async (context, args) => {
     ...((queued.chains || []).some((c) => c.type === 'protein' && !c.msa)
       ? { no_alignment: 'a protein here was predicted from its sequence alone. That is right '
           + 'for a designed protein and much weaker for a natural one.' }
+      : {}),
+    // The same sentences agent_tools.py puts on the reply, because a number is
+    // read with them or misread without them.
+    ...(settings.templates
+      ? { templates: settings.templates.map((t) => ({ name: t.name,
+                                                      chains: t.chains || 'all protein',
+                                                      force: Boolean(t.force) })),
+          how_to_read_templates: 'the prediction was TOLD to aim at these, so landing on one '
+            + 'is partly the template coming back. What is evidence is the comparison: the '
+            + 'same sequence templated on the other state, and a decoy sequence templated the '
+            + 'same way. `switch_evidence` takes `templated_on` on each prediction and still '
+            + 'scores the worse state.' }
+      : {}),
+    ...(settings.affinity
+      ? { affinity_binder: settings.affinity,
+          how_to_read_affinity: 'log10 IC50 in uM, lower is tighter, from a second checkpoint '
+            + '(boltz2_aff.ckpt). One small molecule against one protein: NOT an interface '
+            + 'affinity, not comparable with anything else here, and no experiment behind it.' }
+      : {}),
+    ...(settings.predictor === 'boltz2'
+      ? { unverified: 'Boltz-2 has not run on hardware in this deployment. Report a first '
+          + 'result as a first result.' }
       : {}),
   });
 
@@ -2738,6 +2897,7 @@ body('save_result', async (context, args) => {
     note: 'the person can download this from the Agent panel',
   };
   if ((record.metrics || {}).sequencer === 'ligandmpnn') out.how_to_read = LIGANDMPNN_READING;
+  if ((record.metrics || {}).sequencer === 'dynamicmpnn') out.how_to_read = DYNAMICMPNN_READING;
   if ((record.metrics || {}).source === 'rpxdock') {
     out.warning = 'this is a dock: the parts as they were handed in, placed. No sequence has '
       + 'been chosen for the surfaces that now face each other, so nothing here says they '
@@ -2946,6 +3106,48 @@ body('switch_evidence', async (context, args) => {
   if (args.decoys) request.decoys = await list(args.decoys, 'decoy');
   if (args.hold_still) request.hold_still = args.hold_still;
   return ACTIONS.switch_evidence(request);
+});
+
+// Reading a sampled ensemble. Not a `geometryTool` either: the samples are a
+// list of files, or one file with MODEL records in it, and both spellings are
+// read here and in Python (`proteincad/headless.py`) -- so the refusals below
+// are word for word what `agent_tools.ensemble_check` raises, which is what
+// `tools/check_agent.mjs` compares.
+body('ensemble_check', async (context, args) => {
+  const load = async (key) => {
+    const given = args[key];
+    if (given === undefined || given === null || given === '') return [];
+    const list = typeof given === 'string' ? [given] : given;
+    if (!Array.isArray(list)) {
+      throw new ToolError(`\`${key}\` is a workspace file or a list of them`);
+    }
+    const out = [];
+    for (const entry of list) {
+      const file = name(entry);
+      out.push({ name: file, structure: { text: await readText(context, file), name: file } });
+    }
+    return out;
+  };
+  const samples = await load('samples');
+  if (!samples.length) {
+    throw new ToolError('`samples` is the ensemble to read: one file with MODEL records in it, '
+      + 'or a list of files. One structure is not an ensemble.');
+  }
+  const request = { samples };
+  if (args.reference) {
+    const file = name(args.reference);
+    request.reference = {
+      name: file,
+      what: 'what the samples are measured against',
+      structure: { text: await readText(context, file), name: file },
+    };
+  }
+  const control = await load('control');
+  if (control.length) request.control = control;
+  if (args.control_is) request.control_is = String(args.control_is);
+  if (args.cluster_rmsd !== undefined) request.cluster_rmsd = args.cluster_rmsd;
+  if (args.near_rmsd !== undefined) request.near_rmsd = args.near_rmsd;
+  return ACTIONS.ensemble_summary(request);
 });
 
 // Also not a `geometryTool`: two states and every prediction of them, like

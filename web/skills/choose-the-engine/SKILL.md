@@ -1,7 +1,7 @@
 ---
 name: choose-the-engine
 description: Which engine for which question (RFdiffusion, RFdiffusion3, RFdiffusionAA, Proteina-Complexa, ESM3), the costly facts of each, and what no-GPU still lets you run (forge/ESM3).
-triggers: ["which engine", "rfdiffusion3", "rfd3", "rfdiffusionaa", "rfdiffusion all-atom", "proteina", "complexa", "esm3", "forge", "no gpu", "binder", "ligand pocket", "enzyme", "nucleic", "dna", "macrocycle", "design around a ligand"]
+triggers: ["which engine", "rfdiffusion3", "rfd3", "rfdiffusionaa", "rfdiffusion all-atom", "proteina", "complexa", "esm3", "forge", "no gpu", "binder", "ligand pocket", "enzyme", "nucleic", "dna", "macrocycle", "design around a ligand", "prodit", "go term", "gene ontology", "design for a function"]
 uses_tools: [design_catalogue, rfd3_guide, build_spec, submit_design, inspect_site, open_structure, fold_design, score_site, gpu_status, load_skill]
 evidence: ["web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)", "owner chat 2026-11-30", "docs/status.md engines"]
 min_hits: 1
@@ -32,5 +32,7 @@ It returns sequence and structure together, so stage two is a CHECK: `fold_desig
 ESM3-OPEN: sequence and structure together, prompted with tracks. Trained on single chains: no target-conditioned binder protocol. Scaffold a motif, inverse fold, design from nothing, and on `forge` when there is no GPU at all.
 
 NO GPU STILL MEANS A MODEL: "there is no GPU" is no longer a reason to have nothing real to run. Read `runners` in `design_catalogue`: if `forge` is listed, ESM3 runs over its makers' API (a real model choosing real coordinates; the default when nothing else is). Narrow: `runner_limits` says how: ESM3 only (a job for the wrong engine is refused, not redirected); it cannot run `fold_design` (ProteinMPNN and ESMFold are not its models). Every design carries ESM3's own `ptm` and `plddt`: report them as the model's confidence in its OWN answer, not a second model's opinion (stage two's whole value is independence): "ESM3 scored its own design 0.81 ptm; no independent fold check was run, because this runner has no GPU", never "ptm 0.81" as though a `cloud` job had measured it. Half the loop, honestly labelled, beats a whole loop with one number standing in for another.
+
+PRODIT: the one engine aimed at a FUNCTION (a GO term) not a shape, and the only one writing its own sequence. Conditions on nothing in the scene; its structure is a C-alpha trace, so `fold_design` on it is refused and what follows is folding that sequence. NEVER RUN HERE. `load_skill` prodit-reference first.
 
 LONG FORM: `load_skill` choose-the-engine-reference is the full text this was cut from.
