@@ -35,8 +35,31 @@ there* is the default and means LigandMPNN where the structure holds a ligand,
 an ion or nucleic acid and the machine has it, ProteinMPNN everywhere else.
 LigandMPNN also takes a `noise` (below) and *side chains of held residues*.
 
+A structure you have loaded can be sequenced from the same section: *sequence what is
+loaded* names the structure, the chains to design (empty: every protein chain), the
+residues to hold (*From selection* fills them from what is selected, protein residues
+only) and whether the copies are tied, and **Sequence** sends it with the settings
+above. Everything not designed is held fixed and seen. Added 20 Dec 2026: before it, the
+panel reached LigandMPNN only from a button on a backbone a design job had drawn, so a
+real protein with a haem or a metal bound could be sequenced by the agent
+(`fold_design file=...`) and not by a person. It is the page's use of `POST /fold`, the
+route the agent takes, local and hosted.
+
 **From the agent:** `fold_design(..., sequencer="ligandmpnn")`, with `noise` and
 `side_chain_context` beside it. Left out, `sequencer` is `auto`.
+
+**A `.cif` in the workspace works, ligands included.** `fold_design file=4HHB.cif
+chains=["A"]` designs chain A and holds the other chains and the haems as context,
+because the server converts an mmCIF to PDB atom records (`design.as_pdb`) before
+anything reads it. Until 21 Dec it did not: every line of an mmCIF atom loop begins
+`ATOM`, so the file was accepted as PDB and the worker failed with
+`no usable binder chain (asked for A; it holds A, C, G, H, L, M, P, S, T, V)`, those
+letters being the first letters of residue names. The workaround that does *not* do
+what was wanted is `crop_structure` on the chain: it keeps a ligand only where its
+residue number falls inside the cropped span, so a haem numbered 142 beside a chain
+that ends at 141 is dropped, and LigandMPNN runs with "no ligand, metal or nucleic
+acid" to see (the first hosted job, 21 Dec, was exactly that). A structure whose
+atoms are not in PDB columns and is not mmCIF is refused with that reason.
 
 **On a Mac, with no GPU and no account:**
 
@@ -50,8 +73,8 @@ do not stop for approval. It **chooses a sequence and does not fold it**: every
 design says `folded: false` and why, and the check that the sequence returns to
 its backbone is a second job on a runner with a GPU.
 
-**On the hosted GPU:** see [Going hosted](#going-hosted). It has not been run
-there.
+**On the hosted GPU:** see [Going hosted](#going-hosted). The weights are published and the
+image and API are current (checked 20 Dec 2026); no job has run there since.
 
 ## What `auto` does
 
@@ -153,13 +176,35 @@ On an Apple M4, CPU, 30 November 2026, through this code:
 - Eight sequences for a 141-residue chain took about five seconds end to end on
   the CPU; importing the package is about three of them.
 
+**Again on 20 December 2026, after a fresh install** (the 30 Nov environment was gone
+from this Mac: `~/.proteincad/` held only RPXDock). `setup --only ligandmpnn` built
+Python 3.12 with torch 2.16, numpy 2.5.5 and rc-foundry 1.0.0 -- 1.6 GB for the
+environment and 44 MB for the four checkpoints -- and `check_ligandmpnn.py --run` passed
+all 136 checks, the 13 that run the model included. Then, through the entry points a
+person and the agent use, 4HHB with its haems:
+
+- **The agent**, over the MCP server (`start_campaign`, `open_structure`, `fold_design
+  runner=ligandmpnn sequencer=ligandmpnn`, `wait_for`, `job_status`): four designs in 7 s,
+  `ligand_context` `HEM ×4, PO4 ×2`, `ligand_confidence` 0.70, `folded: false` with the
+  reason. The proximal histidine (residue 87) came back His in 16 of 16 designs, so the
+  `LINK` gap below cost nothing on this chain, which is the model choosing His beside the
+  iron and not the app keeping it.
+- **A person**, in the real panel in Chrome (`?local=1`): the new *sequence what is
+  loaded* control, chain A, eight sequences in about 10 s, Jobs reading "LigandMPNN saw
+  HEM ×4, PO4 ×2 · best confidence 0.56 · at the ligand 0.68". The panel's own PDB export
+  carries the haems, so it sees what the agent's file sees.
+
 `tools/check_ligandmpnn.py` asserts all of the host side against a stand-in
 interpreter; `--run` runs the model for real where it is installed.
 
 ## What was not
 
-- **Anything hosted.** Nothing is deployed, published or built for it. The code is
-  written and tested against fakes, and it needs the steps below.
+- **A hosted job.** The weights have been in the bucket since 1 Dec 2026 20:01 (the
+  manifest lists `ligandmpnn`), the core image `build-6` (2 Dec 17:53) is newer than the last
+  `colab_worker.py` edit, and the Lambdas were redeployed on 20 Dec; but no job has named
+  LigandMPNN on the hosted machine since the three that failed on 1 Dec, so whether the
+  image's `mpnn` package imports there, and on CUDA, is still unknown. The panel's new
+  control posts to `/fold`, which the deployed API has (401 unauthenticated, not 404).
 - **CUDA.** Everything above is the CPU. The script picks `cuda` when it is there
   and the batch is eight sequences at a time, but no card has seen it.
 - **A designed backbone.** Every number is on a crystal structure or on placeholder

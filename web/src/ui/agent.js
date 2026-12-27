@@ -18,7 +18,7 @@ import * as auth from '../auth.js';
 
 // A tool call is the interesting line in the transcript, so each kind gets a
 // mark. Money is the one worth making unmissable.
-const COST_MARK = { gpu: '$', cpu: '◷', none: '·' };
+const COST_MARK = { gpu: '$', long: '⏱', cpu: '◷', none: '·' };
 
 const STATUS_WORD = {
   idle: 'ready',
@@ -346,7 +346,17 @@ function handOverSection(app) {
     node.hidden = !api.guarded();
     if (node.hidden) return;
     const inside = auth.signedIn();
-    copy.hidden = !inside;
+    // The token is for borrowing this deployment's GPU. Where the GPU is not this
+    // account's, handing it across would only carry the refusal to another machine.
+    const shut = Boolean(app.quota && app.quota.closed);
+    copy.hidden = !inside || shut;
+    if (shut) {
+      note.textContent = 'The agent here runs in this tab. Running it on your own machine '
+        + 'instead adds PyRosetta scoring, campaigns that continue with the browser closed, '
+        + 'and your own GPU for designs, which is how to run them while proteinCAD\u2019s '
+        + 'GPUs are not open to the public: it is open source, python3 -m proteincad.';
+      return;
+    }
     note.textContent = inside
       ? 'The agent here runs in this tab. Running it on your own machine instead adds '
         + 'PyRosetta scoring and campaigns that continue with the browser closed. Copy '
@@ -357,6 +367,7 @@ function handOverSection(app) {
   };
 
   app.on('agent', draw);
+  app.on('design', draw);                // where the quota, and so "closed", arrives
   auth.onChange(draw);
   draw();
   return node;
@@ -1055,7 +1066,9 @@ function campaignSection(app) {
   // Deleting is asked twice, in place: one press opens the question and a
   // second, on a different button, does it. A confirm() dialog would do the same
   // job and block the whole page while it did, and a button that deletes on the
-  // first press sits one slip away from the Stop beside it.
+  // first press sits one slip away from the Stop beside it. It is offered at any
+  // moment, working or not: a stalled campaign has to be deletable, and deleting
+  // one that is working stops it first.
   let asked = '';
   const wipe = el('button.btn.small.ghost', {
     title: 'Delete this campaign: its transcript, notes, files and results.',
@@ -1112,15 +1125,15 @@ function campaignSection(app) {
       parts.push(`${Math.round(usage.total / 1000)}k tokens${cached}`);
     }
     if (spent.searches) parts.push(`${spent.searches} searches`);
+    const folded = (campaign.compaction || {}).times;
+    if (folded) parts.push(`compacted ${folded}×`);
     spend.textContent = parts.join(' · ');
 
     stop.hidden = !live && campaign.status !== 'blocked';
-    // Not while it is working: stop it first, which the Stop button beside this
-    // one is for. The agent refuses either way; hiding it saves the refusal.
-    wipe.hidden = live || asked === campaign.id;
+    wipe.hidden = asked === campaign.id;
     sure.hidden = asked !== campaign.id;
-    sureText.textContent = `Delete “${campaign.title || campaign.id}” from `
-      + `${copiesOf(app)}? Its transcript, `
+    sureText.textContent = `${live ? 'Stop it, then delete' : 'Delete'} `
+      + `“${campaign.title || campaign.id}” from ${copiesOf(app)}? Its transcript, `
       + 'notes, files and results go with it. This can’t be undone.';
     const ranOut = budgetStop(campaign);
     more.hidden = !ranOut;
@@ -1284,6 +1297,10 @@ function renderEvent(app, event) {
       return el('div.agent-line.update', null, event.text);
     case 'nudge':
       return el('div.agent-line.muted', { title: event.prompt || '' }, event.text);
+    case 'skills':
+      return el('div.agent-line.muted', { title: event.prompt || '' }, event.text);
+    case 'compacted':
+      return el('div.agent-line.muted', null, event.text);
     default:
       return null;
   }
@@ -1529,7 +1546,8 @@ export function historySection(app) {
         list.append(el('div.job', null,
           el('div.agent-brief', null, `Delete “${entry.title || entry.id}”?`),
           el('div.hint.muted', null,
-             `Its transcript, notes, files and ${made ? `${made} result${made === 1 ? '' : 's'}` : 'results'} `
+             `${entry.status === 'thinking' || entry.status === 'running' ? 'It is stopped first. ' : ''}`
+             + `Its transcript, notes, files and ${made ? `${made} result${made === 1 ? '' : 's'}` : 'results'} `
              + `are removed from ${copiesOf(app)}. `
              + 'This can’t be undone.'),
           el('div.row.tight', null,
@@ -1553,9 +1571,9 @@ export function historySection(app) {
           }, 'Build on this'),
           el('span.agent-brief', null, entry.title || entry.id),
           el('button.btn.small.ghost.danger-text', {
-            title: working ? 'It is still working. Open it and press Stop first.'
+            title: working ? 'It says it is still working. Deleting it stops it first, then '
+              + 'removes its transcript, notes, files and results.'
               : 'Delete this campaign: its transcript, notes, files and results.',
-            disabled: working,
             onclick: () => { failure.textContent = ''; asking.add(entry.id); draw(); },
           }, 'Delete')),
         el('div.hint.muted', null,

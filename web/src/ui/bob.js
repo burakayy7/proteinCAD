@@ -78,6 +78,7 @@ export function createBob(app, container, { showTab = () => {} } = {}) {
   const conversation = el('div.bob-log');
   const gate = gateBubble(app);
   const outOf = budgetBubble(app);
+  const controls = controlsBubble(app);
   const dot = el('span.bob-dot');
   const mood = el('span.bob-mood');
   const badge = el('span.bob-badge', { hidden: true });
@@ -116,7 +117,7 @@ export function createBob(app, container, { showTab = () => {} } = {}) {
                                 onclick: () => setOpen(false) }, '×')));
 
   const sheet = el('div.bob-sheet', { hidden: true }, head, conversation,
-                   gate.node, outOf.node,
+                   gate.node, outOf.node, controls.node,
                    el('div.bob-ask', null, say, send), problem);
 
   container.append(sheet, avatar);
@@ -271,6 +272,7 @@ export function createBob(app, container, { showTab = () => {} } = {}) {
 
     gate.draw();
     outOf.draw();
+    controls.draw();
 
     // Being stuck opens him -- either kind. Everything else leaves him as the
     // person left him.
@@ -411,6 +413,75 @@ function budgetBubble(app) {
   return { node, draw };
 }
 
+/* ---------------------------------------------------------- stop and delete */
+
+/**
+ * Stop and delete, in the conversation, at any moment.
+ *
+ * Both used to be somewhere else. Stop appeared here only once a campaign had
+ * run out of turns, and the Agent tab's Stop was the one a person had to find
+ * while Bob sat there "thinking" -- so a stalled conversation had nothing to
+ * press where it was. Delete was hidden for as long as the campaign claimed to
+ * be working, and a stalled one claims it indefinitely. Now both are here the
+ * whole time a conversation is open, and neither waits for the other: Delete on
+ * a working one stops it first, and says so in the question.
+ *
+ * Deleting is asked in place, twice, like the Earlier list's: one press opens
+ * the question and a different button does it, so it is never one slip away
+ * from Stop. The question is held here rather than on the buttons because Bob
+ * is drawn again on every poll.
+ */
+function controlsBubble(app) {
+  let asked = '';
+  let failure = '';
+  const stop = el('button.bob-stop', {
+    title: 'Stop Bob here. Everything he has already made stays.',
+    onclick: () => { failure = ''; app.cancelCampaign().catch(() => {}); },
+  }, '■ Stop');
+  const wipe = el('button.bob-link.danger.bob-wipe', {
+    title: 'Delete this conversation: its transcript, notes, files and results. '
+      + 'If Bob is working he is stopped first.',
+    onclick: () => { failure = ''; asked = (app.agent.campaign || {}).id || ''; draw(); },
+  }, 'Delete chat');
+  const sure = el('span.bob-sure');
+  const yes = el('button.bob-link.danger', {
+    onclick: async () => {
+      const id = asked;
+      try {
+        await app.deleteCampaign(id);
+      } catch (error) {
+        failure = error.message;
+      } finally {
+        asked = '';
+        draw();
+      }
+    },
+  }, 'Delete');
+  const keep = el('button.bob-link', { onclick: () => { asked = ''; draw(); } }, 'Keep');
+  const row = el('div.bob-sure-row', { hidden: true }, sure, yes, keep);
+  const trouble = el('div.bob-sure-fail', { hidden: true });
+  const node = el('div.bob-controls', { hidden: true }, stop, wipe, row, trouble);
+
+  const draw = () => {
+    const campaign = app.agent.campaign;
+    node.hidden = !campaign;
+    if (!campaign) { asked = ''; failure = ''; return; }
+    if (asked && asked !== campaign.id) asked = '';
+    const live = campaign.status === 'thinking' || campaign.status === 'running';
+    // A campaign waiting at a gate or out of budget is stopped by Stop too: it
+    // ends it, where Not now only declines the one request.
+    stop.hidden = !(live || campaign.status === 'blocked');
+    wipe.hidden = Boolean(asked);
+    row.hidden = !asked;
+    sure.textContent = `${live ? 'Stop Bob and delete' : 'Delete'} this chat for good? `
+      + 'Its transcript, notes, files and results go with it.';
+    trouble.hidden = !failure;
+    trouble.textContent = failure;
+  };
+
+  return { node, draw };
+}
+
 /* ---------------------------------------------------------------- the bubbles */
 
 /**
@@ -431,7 +502,7 @@ function bubble(app, event) {
     case 'call':
       return el('div.bob-did', null,
                 el('span', { class: `bob-cost ${event.cost || 'none'}` },
-                   event.cost === 'gpu' ? '$' : '·'),
+                   event.cost === 'gpu' ? '$' : event.cost === 'long' ? '⏱' : '·'),
                 `${event.name}${brief(event.arguments)}`);
     case 'result':
       // Only the failures. A result that worked has already been spoken about
@@ -544,7 +615,8 @@ function placeholder(into, app, configured, showTab) {
         // The permanent part first: the row is narrow and clips on the right, so
         // it is the name that should be cut, not the warning.
         el('span', { title: `Delete “${name}” for good: its transcript, notes, files and `
-          + 'results. This can’t be undone.' }, `Delete for good: ${name}`),
+          + 'results. This can’t be undone.' },
+          `${entry.status === 'thinking' || entry.status === 'running' ? 'Stop and delete' : 'Delete for good'}: ${name}`),
         el('button.bob-link.danger', {
           onclick: () => remove(app, entry, into, configured, showTab),
         }, 'Delete'),
@@ -562,9 +634,13 @@ function placeholder(into, app, configured, showTab) {
       entry.pending
         ? el('span.bob-flag', null, 'waiting for you')
         : el('span.bob-when', null, STATUS_WORD[entry.status] || entry.status),
-      // Not while it is working: Resume it and press Stop first.
-      working ? null : el('button.bob-link.bob-delete', {
-        title: 'Delete this conversation: its transcript, notes, files and results.',
+      // Working or not: one that says it is working may be stalled, and deleting
+      // it stops it first.
+      el('button.bob-link.bob-delete', {
+        title: working
+          ? 'It says it is still working. Deleting it stops it, then removes its '
+            + 'transcript, notes, files and results.'
+          : 'Delete this conversation: its transcript, notes, files and results.',
         'aria-label': `Delete ${name}`,
         onclick: () => { asking.add(entry.id); placeholder(into, app, configured, showTab); },
       }, '×'));
@@ -580,8 +656,8 @@ async function remove(app, entry, into, configured, showTab) {
   try {
     await app.deleteCampaign(entry.id);
   } catch {
-    // The refusal is on `app.agent.error`, which the box under the conversation
-    // already shows -- "still working, stop it first" being the usual one.
+    // Whatever went wrong is on `app.agent.error`, which the box under the
+    // conversation already shows.
   } finally {
     asking.delete(entry.id);
     placeholder(into, app, configured, showTab);

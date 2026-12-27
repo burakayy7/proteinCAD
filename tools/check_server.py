@@ -3819,6 +3819,114 @@ check("a lone chain in a group is dropped rather than tied to nothing",
       tie_groups_for([["A"], ["B", "C"]], ["A", "B", "C"], "x.pdb") == [["B", "C"]],
       str(tie_groups_for([["A"], ["B", "C"]], ["A", "B", "C"], "x.pdb")))
 
+# --- a structure sent as mmCIF is read, not mistaken for a PDB file ----------
+# 21 Dec 2026: the agent sent 4HHB.cif to LigandMPNN. Every line of an mmCIF atom
+# loop begins ATOM, so stage two took it for PDB, and on the GPU the "chain" of an
+# atom was the first letter of its residue's name: `no usable binder chain (asked
+# for A; it holds A, C, G, H, L, M, P, S, T, V)`. Found by replaying the stored
+# spec, which showed the letters were residue names. These use a CIF written the
+# way the RCSB writes one (label chains that differ from the author's, `?` and `.`
+# for nothing, a quoted atom name, a second model), made from the calmodulin
+# fixture because a real entry is too large to keep.
+sys.path.insert(0, str(ROOT / "tools"))
+import cif_text  # noqa: E402
+from proteincad.design import (as_pdb, build_placer_spec_for_text,  # noqa: E402
+                               cif_to_pdb, pdb_columns_problem)
+from proteincad.colab_worker import alpha_carbons, atom_lines, has_ligand_context  # noqa: E402
+
+_cll_pdb = (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text()
+_cll_cif = cif_text.pdb_to_cif(_cll_pdb, "1CLL", label_of={"A": "X"})
+
+
+def _key(line):
+    return (line[:6].strip(), line[12:16].strip(), line[17:20].strip(), line[21],
+            int(line[22:26]), line[30:54], line[76:78].strip())
+
+
+# The first alternate location is the one kept, as the page keeps it.
+_expected = [_key(line) for line in atom_lines(_cll_pdb) if line[16] in " A1"]
+_got = [_key(line) for line in atom_lines(cif_to_pdb(_cll_cif, "1CLL.cif"))]
+check("an mmCIF file comes out as the same atoms a PDB file of it holds",
+      _got == _expected, f"{len(_got)} atoms against {len(_expected)}")
+check("with the author's chain and numbers, not the label chain the loop also holds",
+      {row[3] for row in _got} == {"A"} and "X" not in {row[3] for row in _got},
+      str(sorted({row[3] for row in _got})))
+check("hetero atoms are kept as hetero atoms: the calcium is what LigandMPNN is asked to see",
+      sum(1 for row in _got if row[0] == "HETATM") == sum(
+          1 for line in atom_lines(_cll_pdb) if line.startswith("HETATM") and line[16] in " A1"),
+      str(sum(1 for row in _got if row[0] == "HETATM")))
+check("and stage two's own test sees them",
+      has_ligand_context(cif_to_pdb(_cll_cif, "1CLL.cif")) is True)
+
+_two_models = cif_text.pdb_to_cif(_cll_pdb, "1CLL", models=2)
+check("the first model only, and not both piled into one chain",
+      len(list(atom_lines(cif_to_pdb(_two_models, "x.cif")))) == len(_expected),
+      f"{len(list(atom_lines(cif_to_pdb(_two_models, 'x.cif'))))} against {len(_expected)}")
+
+_extra = cif_text.atom_rows(_cll_pdb)[0].split()
+_extra[4], _extra[10] = "B", "99.999"
+_with_b = cif_text.pdb_to_cif(_cll_pdb, "1CLL", rows_after=[" ".join(_extra)])
+check("a second alternate location is dropped rather than doubling the atom",
+      len(list(atom_lines(cif_to_pdb(_with_b, "x.cif")))) == len(_expected))
+
+_o5 = (f"ATOM  {1:5d} {chr(32) + 'O5' + chr(39):<4} {chr(32) + 'DA'} B{1:4d} "
+       f"   {1.0:8.3f}{2.0:8.3f}{3.0:8.3f}{1.0:6.2f}{10.0:6.2f}          {'O':>2}  ")
+_nucleotide = cif_text.pdb_to_cif(_o5, "DNA")
+check("the fixture's quoted atom name is really quoted", '"O5\'"' in _nucleotide)
+_line = next(iter(atom_lines(cif_to_pdb(_nucleotide, "dna.cif"))))
+check("a quoted atom name stays one name in its own columns",
+      _line[12:16] == " O5'" and _line[17:20] == " DA" and _line[21] == "B",
+      repr(_line[:30]))
+
+# The whole path, as the agent calls it.
+_built = build_fold_spec_for_text(_cll_cif, "1CLL.cif", ["A"], {"model": "mock"})
+_inside = _built["complex"]["pdb"]
+check("a fold job for a .cif is built, designing chain A",
+      _built["complex"]["binderChains"] == ["A"], str(_built["complex"]["binderChains"]))
+check("with a chain the worker can find alpha carbons in, as many as the PDB has",
+      len(alpha_carbons(line for line in atom_lines(_inside) if line[21] == "A")) == len(
+          alpha_carbons(line for line in atom_lines(_cll_pdb) if line[21] == "A"
+                        and line[16] in " A1")),
+      str(len(alpha_carbons(line for line in atom_lines(_inside) if line[21] == "A"))))
+check("and the spec passes the validator", validate_spec(_built)["kind"] == "fold")
+check("a plain PDB is not touched", as_pdb(_cll_pdb, "x.pdb") is _cll_pdb)
+_states = build_multistate_fold_spec(
+    [{"name": "a.cif", "pdb": _cll_cif, "chains": ["A"]},
+     {"name": "b.cif", "pdb": _cll_cif, "chains": ["A"]}], {"model": "mock"})
+check("two conformations may be .cif files too", len(_states["complex"]["binderChains"]) == 2,
+      str(_states["complex"]["binderChains"]))
+_scored = build_placer_spec_for_text(_cll_cif, "1CLL.cif", {"targetRes": "A-20"}, {"model": "mock"})
+check("and so may the structure a site is scored in",
+      len(list(atom_lines(_scored["subject"]["pdb"]))) == len(_expected))
+
+# What it will not do. Header-less atom rows are exactly what reached the GPU, so
+# they are refused where they come in, in words that name the cause.
+_rows_only = "\n".join(line for line in _cll_cif.splitlines() if line.startswith(("ATOM", "HETATM")))
+check("atom rows with the header cut off are not PDB, and say so",
+      "columns 31-54" in pdb_columns_problem(_rows_only), pdb_columns_problem(_rows_only)[:60])
+_why = str(_raises(lambda: build_fold_spec_for_text(_rows_only, "cut.cif", ["A"], {})))
+check("a fold job for them is refused before it queues, naming the file",
+      _why.startswith("cut.cif: ") and "columns 31-54" in _why, _why[:80])
+_stored = copy.deepcopy(_built)
+_stored["complex"]["pdb"] = _rows_only
+_why = str(_raises(lambda: validate_spec(_stored)))
+check("and so is a spec that already holds them, whoever built it",
+      "spec.complex.pdb" in _why and "columns 31-54" in _why, _why[:80])
+check("a structure that never had coordinates is not called a PDB problem",
+      pdb_columns_problem("HEADER x\nEND\n") == "" and pdb_columns_problem("") == "")
+
+_long_chain = "\n".join(
+    " ".join(t if i != 18 else "AA" for i, t in enumerate(line.split()))
+    if line.startswith(("ATOM", "HETATM")) else line for line in _cll_cif.splitlines())
+_why = str(_raises(lambda: cif_to_pdb(_long_chain, "big.cif")))
+check("a chain named with two characters is refused, not renamed behind the caller",
+      "'AA'" in _why and "one character" in _why, _why[:90])
+check("an mmCIF with no atom loop says so",
+      "no `_atom_site` loop" in str(_raises(lambda: cif_to_pdb("data_X\n_entry.id X\n", "e.cif"))))
+check("and an empty loop says that",
+      "holds no atoms" in str(_raises(lambda: cif_to_pdb(
+          "data_X\nloop_\n" + "".join(f"_atom_site.{t}\n" for t in cif_text.TAGS), "e.cif"))))
+
 # Nothing in ProteinMPNN knows what a membrane is. It has one opening through
 # which anything else can be said -- a number added to every amino acid's logit
 # at every position -- so "this residue faces lipid" has to become "here, push
@@ -5503,6 +5611,85 @@ try:
     status, body = post(f"{base}/api/jobs/{fold['id']}/designs/0/fold", {})
     check("a sequence job cannot be taken on again", status == 400,
           json.loads(body).get("error", ""))
+
+    # --- point mutation: one residue changed, asked for over HTTP ---------------
+    # The wild type and the mutant are two ordinary prediction jobs that share a
+    # `group`, so a page that reloads can find which is which from the job list.
+    cam = (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text()
+    status, body = post(f"{base}/api/predict", {"pdb": cam, "name": "cam.pdb", "settings": {
+        "model": "mock", "group": "cam-1"}})
+    wild = json.loads(body)
+    status2, body2 = post(f"{base}/api/predict", {"pdb": cam, "name": "cam.pdb", "settings": {
+        "model": "mock", "group": "cam-1", "mutate": "A:L18W"}})
+    mutant = json.loads(body2)
+    check("POST /api/predict takes settings.mutate and settings.group",
+          status == 200 and status2 == 200, f"{status}/{status2}: {body2[:100].decode()}")
+    check("the reply says what was changed, in the structure's own numbers",
+          mutant["source"]["mutations"] == [
+              {"chain": "A", "number": 18, "insertion": "", "id": "A", "index": 14,
+               "from": "LEU", "to": "TRP"}] and mutant["source"]["group"] == "cam-1",
+          str(mutant["source"]))
+    check("and notes that the reference is the original and the answer is not an energy",
+          any("the reference is the unmutated structure" in n for n in mutant["notes"])
+          and any("not a stability change" in n for n in mutant["notes"]), str(mutant["notes"])[:80])
+    check("the wild type of the group has the group and no mutations",
+          wild["source"] == {"file": "cam.pdb", "group": "cam-1"}, str(wild["source"]))
+    status, body, _ = get(f"{base}/api/jobs")
+    listed = {job["id"]: job for job in json.loads(body)["jobs"]}
+    pair = [job["source"] for job in listed.values()
+            if isinstance(job.get("source"), dict) and job["source"].get("group") == "cam-1"]
+    check("the job list is enough to pair them after a reload",
+          sorted(bool(source.get("mutations")) for source in pair) == [False, True]
+          and listed[mutant["id"]]["source"]["mutations"][0]["to"] == "TRP", str(pair)[:120])
+    status, body, _ = get(f"{base}/api/jobs/{mutant['id']}")
+    check("and so is the job itself", json.loads(body)["source"] == mutant["source"])
+    for label, settings, needle in (
+            ("a protonation state", {"mutate": "A-18-HID"}, "HID"),
+            ("a stop", {"mutate": "L18*"}, "stop"),
+            ("the wild type", {"mutate": "A-18-LEU"}, "already the wild-type residue"),
+            ("a residue the structure does not have", {"mutate": "A-9999-ALA"}, "is not in this structure"),
+            ("the wrong wild type", {"mutate": "A:V18W"}, "A-18 is LEU in this structure, not VAL"),
+            ("a ligand", {"mutate": "A-153-ALA"}, "not a protein residue"),
+            ("a chain that is not there", {"mutate": "Z-1-ALA"}, "no chain Z"),
+            ("the same position twice", {"mutate": ["A-18-W", "L18A"]}, "given twice"),
+            ("a group that is not a label", {"group": "two words"}, "group is a label")):
+        before = len(json.loads(get(f"{base}/api/jobs")[1])["jobs"])
+        status, body = post(f"{base}/api/predict", {"pdb": cam, "name": "cam.pdb", "settings": {
+            "model": "mock", **settings}})
+        check(f"{label} is a 400 with the reason, and nothing queued",
+              status == 400 and needle in json.loads(body).get("error", "")
+              and len(json.loads(get(f"{base}/api/jobs")[1])["jobs"]) == before,
+              f"{status}: {body[:120].decode()}")
+    status, body = post(f"{base}/api/predict", {"entities": [
+        {"type": "protein", "sequence": "ACDEFGHIKL"}], "settings": {
+            "model": "mock", "mutate": "A-3-W"}})
+    check("typed chains have no residue numbers, so a mutation of them is a 400",
+          status == 400 and "no structure here" in json.loads(body).get("error", ""),
+          f"{status}: {body[:100].decode()}")
+    status, body = post(f"{base}/api/predict", {"pdb": cam, "name": "cam.pdb", "settings": {
+        "model": "mock", "mutate": {"A-18": "TRP"}, "samples": 2}})
+    check("an object is the same request, and the rest of the settings still apply",
+          status == 200 and json.loads(body)["total"] == 2
+          and json.loads(body)["source"]["mutations"][0]["to"] == "TRP", body[:80].decode())
+    status, body = post(f"{base}/api/predict", {"pdb": cam, "name": "cam.pdb",
+                                                "settings": {"model": "mock"}})
+    check("a job that asks for none is the job it was",
+          status == 200 and json.loads(body)["source"] == {"file": "cam.pdb"}
+          and "mutations" not in json.loads(body)["source"], body[:80].decode())
+    status, body, _ = get(f"{base}/api/jobs/{fold['id']}/designs/0")
+    _chain = next(l for l in body.decode().splitlines() if l.startswith("ATOM"))
+    status, body = post(f"{base}/api/jobs/{fold['id']}/designs/0/predict", {
+        "model": "mock", "mutate": {f"{_chain[21]}-{int(_chain[22:26])}":
+                                    "TRP" if _chain[17:20] != "TRP" else "ALA"},
+        "group": "from-design"})
+    check("a design this server made can be mutated and predicted too",
+          status == 200 and json.loads(body)["source"]["job"] == fold["id"]
+          and json.loads(body)["source"]["mutations"][0]["chain"] == _chain[21]
+          and json.loads(body)["source"]["group"] == "from-design", f"{status}: {body[:140].decode()}")
+    status, body = post(f"{base}/api/jobs/{fold['id']}/designs/0/predict", {
+        "model": "mock", "mutate": "Z-1-ALA"})
+    check("and the same refusals reach that route", status == 400 and "no chain Z" in
+          json.loads(body).get("error", ""), f"{status}: {body[:100].decode()}")
 
     # --- following a tunnel that moved ---------------------------------------
     # A Colab quick tunnel gets a new address every session, and a session has

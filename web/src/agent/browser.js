@@ -21,6 +21,7 @@ import { Mirror } from './sync.js';
 import { accountCampaigns, accountKeys, accountSubject, hostedApi, localApi,
          onAccountChange } from './hosted.js';
 import { catalogue, loadGuide, loadTools, schemas } from './tools.js';
+import * as skills from './skills.js';
 import * as keys from './key.js';
 import * as llm from './llm.js';
 
@@ -93,6 +94,9 @@ export class BrowserAgent {
     // Told when the keys in use changed under the panel: a sign-in or sign-out.
     this.onKeys = onKeys;
     this.driver = new Driver();
+    // How long deleting a working campaign waits for its loop to let go, in
+    // milliseconds, before deleting it anyway. See `delete`.
+    this.patience = 4000;
     this.scans = new Scans();
     this.instructions = '';
     this.models = [];
@@ -194,6 +198,27 @@ export class BrowserAgent {
         + 'with web/; the agent will not run without it.');
     }
     this.instructions = (await response.text()).trim();
+    // The playbooks, if this deployment has them. Not fatal when it does not:
+    // `web/` is copied over in pieces, and a page that has this file before it
+    // has `skills/` is a page without playbooks, not a page that will not run.
+    try {
+      const found = await skills.loadSkills(
+        async (path) => {
+          const r = await fetch(path, { cache: 'no-store' });
+          if (!r.ok) throw new Error(String(r.status));
+          return r.json();
+        },
+        async (path) => {
+          const r = await fetch(path, { cache: 'no-store' });
+          if (!r.ok) throw new Error(String(r.status));
+          return r.text();
+        });
+      if (found.length) this.instructions = skills.instructionsWithSkills(this.instructions).trim();
+      else if (skills.legacyText()) {
+        this.instructions = skills.instructionsWithSkills(this.instructions,
+                                                          skills.legacyText()).trim();
+      }
+    } catch (error) { /* no playbooks */ }
     await loadGuide(async (path) => {
       const manual = await fetch(path, { cache: 'no-store' });
       return manual.ok ? manual.text() : '';
@@ -422,6 +447,7 @@ export class BrowserAgent {
     });
     this.loaded.set(campaign.id, campaign);
     await campaign.append({ type: 'goal', text });
+    await this.preloadSkills(campaign, text, false);
     if (scene) await campaign.append({ type: 'scene', scene });
     if (structures && structures.length) {
       const written = await campaign.takeStructures(structures);
@@ -429,6 +455,28 @@ export class BrowserAgent {
     }
     this.wake(campaign);
     return campaign;
+  }
+
+  /**
+   * Put the playbooks a piece of text asks for in front of the model, once each.
+   * The same as `preload_skills` in proteincad/agent.py: logged as its own event
+   * so the person can see which procedure it was handed, and replayed from the
+   * log when the provider's thread is lost. `queue` is for a campaign that has
+   * been sent something already; at the start the replay carries it.
+   */
+  async preloadSkills(campaign, text, queue) {
+    const seen = campaign.state.skills = campaign.state.skills || [];
+    const names = skills.match(text, { exclude: seen });
+    const prompt = await skills.preloadPrompt(names);
+    if (!prompt) return [];
+    seen.push(...names);
+    await campaign.append({ type: 'skills', names, text: `playbooks loaded for this: ${names.join(', ')}`,
+                            prompt });
+    if (queue) {
+      campaign.state.unsent = campaign.state.unsent || [];
+      campaign.state.unsent.push(llm.userMessage(prompt));
+    }
+    return names;
   }
 
   /** The viewer says what is on screen now. */
@@ -445,8 +493,10 @@ export class BrowserAgent {
     if (this.mirror) await this.mirror.assertFree(campaign.id);
     await campaign.append({ type: 'message', role: 'user', text: said });
     campaign.state.exchange = { calls: 0, pushes: 0 };
+    campaign.state.refusals = {};
     campaign.state.unsent = campaign.state.unsent || [];
     campaign.state.unsent.push(llm.userMessage(said));
+    await this.preloadSkills(campaign, said, true);
     if (['cancelled', 'failed', 'blocked', 'idle'].includes(campaign.state.status)) {
       campaign.state.error = '';
       if (campaign.state.status === 'cancelled') {
@@ -527,14 +577,21 @@ export class BrowserAgent {
    * results. Not undoable, and the person's to do -- there is no tool for it,
    * so the agent can never delete a record, its own or an earlier one's.
    *
-   * Refused while the campaign is working, for the server's reason: the loop
-   * would write the record straight back. Answers with what went, counted
-   * first, because the campaign is not there afterwards to be described.
+   * At any moment, including while it is working or stalled. It used to be
+   * refused while the loop was running, and a stalled loop stays "running" for
+   * as long as it stalls, so the campaign somebody most wanted gone could not be
+   * deleted. Now it is stopped first -- the model call aborted, every check
+   * between steps told -- and given a moment to let go; one that does not is
+   * forgotten, and from the mark onward every write it attempts is a no-op, so it
+   * cannot put the record back when it does wake. GPU jobs it already started
+   * are not part of the campaign and keep going.
+   *
+   * Answers with what went, counted first, because the campaign is not there
+   * afterwards to be described.
    */
   async delete(campaign) {
-    if (this.driver.busy(campaign.id)) {
-      throw new Error('that campaign is still working. Stop it first, then delete it.');
-    }
+    campaign.state.cancel_requested = true;
+    await this.driver.halt(campaign.id, this.patience);
     const state = campaign.state;
     const gone = {
       deleted: campaign.id,
@@ -543,10 +600,21 @@ export class BrowserAgent {
       files: (state.file_index || []).length,
       notes: Number(state.note_count || 0),
     };
+    // Marked before anything below can wait, so a loop that wakes in the middle
+    // finds nothing it is allowed to write.
+    campaign.deleted = true;
     // The account's copy first. If that cannot be removed the campaign is left
     // whole on both sides and the person is told; deleting this browser's copy
-    // alone would bring it back, uninvited, at the next sign-in.
-    if (this.mirror) await this.mirror.remove(campaign.id);
+    // alone would bring it back, uninvited, at the next sign-in. It was stopped
+    // on the way, so it is left stopped, and says so.
+    try {
+      if (this.mirror) await this.mirror.remove(campaign.id);
+    } catch (error) {
+      campaign.deleted = false;
+      await campaign.cancel();
+      this.onChange();
+      throw error;
+    }
     this.loaded.delete(campaign.id);
     await Campaign.remove(campaign.owner, campaign.id);
     this.onChange();
@@ -594,7 +662,12 @@ export class BrowserAgent {
       // comes, says the same thing in its own words.
       return asked;
     }
-    if (!quota || !Number.isFinite(Number(quota.daily))) return asked;
+    // No daily limit on this account (the owner's): there is nothing for the
+    // campaign to be fitted to, and `Number(null)` is 0, which is finite and would
+    // plan a campaign with no GPU jobs at all. The campaign's own budget is the
+    // limit, and the person raises it from the panel.
+    if (!quota || quota.unlimited || quota.daily === null
+        || !Number.isFinite(Number(quota.daily))) return asked;
     const left = Math.max(0, Number(quota.daily) - Number(quota.used || 0));
     // The shared guest pool can be the tighter of the two.
     const pooled = Number.isFinite(Number(quota.pool))

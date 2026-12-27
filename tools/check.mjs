@@ -159,6 +159,39 @@ if (hhb) {
     try { select(hhb, 'chain A and nonsense'); return false; } catch { return true; }
   })());
 
+  // A list a person or a model types with spaces is the same list. Inside a
+  // bracket it used to answer `missing ")"`, which sends a reader to count
+  // brackets that were fine; `resi 59+60` selected residue 59 and said nothing.
+  {
+    const count = (expr) => countMask(select(hhb, expr));
+    const said = (expr) => { try { select(hhb, expr); return ''; } catch (e) { return e.message; } };
+    check('selection: a list with spaces after the commas is the same list',
+      count('(resi 10, 12, 14)') === count('(resi 10,12,14)') && count('resi 10,12,14') > 0);
+    check('selection: spaces round a range dash are the same range',
+      count('(resi 10 - 20)') === count('resi 10-20') && count('resi 10-20') > 0);
+    check('selection: the same for chain, resn and name lists',
+      count('chain A, B') === count('chain A,B') && count('(resn HEM, ALA)') === count('resn HEM,ALA')
+        && count('(name CA, CB)') === count('name CA,CB'));
+    check('selection: plus joins numbers as in PyMOL, and both of them are selected',
+      count('resi 10+12') === count('resi 10,12') && count('resi 10+12') > count('resi 10'));
+    check('selection: a number list that is not one is refused, not read as its first number',
+      /bad number range "5\/6"/.test(said('resi 5/6')));
+    check('selection: an insertion code still reads as its number',
+      count('resi 52A') === count('resi 52'));
+    check('selection: a stray word in a bracket is named, with the way out',
+      /found "GLY"/.test(said('(resn ALA GLY)')) && /commas/.test(said('(resn ALA GLY)')));
+    check('selection: "to" is not a range and the message says what is',
+      /found "to"/.test(said('(resi 59 to 62)')) && /resi 59-62/.test(said('(resi 59 to 62)')));
+    check('selection: an unclosed bracket says the expression ended',
+      /ends before/.test(said('(chain A and resi 5')));
+    check('selection: a stray close bracket is not blamed on a list',
+      /no "\(" before it/.test(said('chain A)')) && !/commas/.test(said('chain A)')));
+    check('selection: a comparison without spaces is told how to be written',
+      /"b > 70"/.test(said('(b>70)')));
+    check('selection: a bracketed term after a list is still a term',
+      count('(chain A, B) and (resi 10, 12)') === count('chain A,B and resi 10,12'));
+  }
+
   // Entities: distinct molecules, from COMPND records.
   const alpha = hhb.entities.find((e) => /ALPHA/i.test(e.name));
   const beta = hhb.entities.find((e) => /BETA/i.test(e.name));
@@ -3346,6 +3379,29 @@ console.log('\nRFdiffusion3 jobs');
         /app\.runners = runners/.test(panel) && /app\.runnerAbilities = health\.runner_abilities/.test(panel));
   check('and draws LigandMPNN’s settings only when it is the one named',
         /ligandRow\.hidden = app\.design\.sequencer !== 'ligandmpnn'/.test(panel));
+
+  // A structure that is on screen can be sequenced, not only a backbone a job drew.
+  // It is the route the agent's `fold_design file=...` takes, with the same
+  // settings, so LigandMPNN is reachable for a protein with a ligand bound.
+  const loaded = /async foldStructure\([^)]*\) \{[\s\S]*?\n  \}\n/.exec(app);
+  check('the panel can sequence a loaded structure, through POST /fold',
+        Boolean(loaded) && /api\.post\('fold',/.test(loaded[0]));
+  check('with the sequencer settings, the runner and the scoring a finished backbone gets',
+        Boolean(loaded) && /\.\.\.this\.foldCheck\(\)/.test(loaded[0])
+        && /\.\.\.this\.foldScoring\(\)/.test(loaded[0])
+        && /sequenceModel\(this\.design, this\.runners, this\.runnerAbilities\)/.test(loaded[0]));
+  check('and only a hold or a tie that was asked for',
+        Boolean(loaded) && /String\(hold \|\| ''\)\.trim\(\) \? \{ hold:/.test(loaded[0])
+        && /tie \? \{ tied: true \}/.test(loaded[0]));
+  check('a server too old to have the route is told to restart, as for a finished backbone',
+        Boolean(loaded) && /no route/.test(loaded[0]) && /restart it/.test(loaded[0]));
+  check('the hold from a selection is protein residues only, so a haem is never "held"',
+        /selectionAsHold\(view\) \{[\s\S]*?res\.kind !== Kind\.PROTEIN\) continue/.test(app));
+  check('the section offers it, and refuses an empty selection by saying so',
+        /sequence what is loaded/.test(panel) && /app\.foldStructure\(view,/.test(panel)
+        && /Select some protein residues on that structure first/.test(panel));
+  check('and the hint no longer says a design must be run first',
+        !/'Run a design first —/.test(panel));
 }
 
 /* ------------------------------------------- saying what is happening */
@@ -4251,9 +4307,11 @@ section('stereochemistry: measured geometry, and the words it refuses to use');
         && Array.isArray(transReply.thresholds.given)
         && /CONVENTION/.test(transReply.thresholds.note));
 
-  check('both canonical backends are reported absent, with what each would need',
-        transReply.backends.length === 2
+  check('all three canonical backends are reported absent, with what each would need',
+        transReply.backends.length === 3
+        && transReply.backends.map((row) => row.id).join(',') === 'probe,cctbx,rosetta'
         && transReply.backends.every((row) => row.available === false && row.how_to_install)
+        && /install\.sh/.test(transReply.backends.find((row) => row.id === 'cctbx').how_to_install)
         && transReply.backends.find((row) => row.id === 'rosetta').how_to_install
           === 'python3 -m proteincad.landscape setup-rosetta',
         transReply.backends.map((row) => row.id).join(', '));

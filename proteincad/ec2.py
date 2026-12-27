@@ -532,7 +532,7 @@ def from_config(config):
             scheme=str(getattr(config, "ec2_scheme", "http") or "http"),
             address=str(getattr(config, "ec2_address", "public") or "public"),
             token=str(getattr(config, "ec2_token", "") or ""),
-            idle_seconds=int(round(float(getattr(config, "ec2_idle_minutes", 15) or 0) * 60)),
+            idle_seconds=int(round(float(getattr(config, "ec2_idle_minutes", 20) or 0) * 60)),
             boot_timeout=int(getattr(config, "ec2_boot_timeout", 600) or 600),
         )
         _MACHINES[(instance, region)] = machine

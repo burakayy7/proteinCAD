@@ -47,7 +47,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import config as configuration, ec2, mock_design
+from . import config as configuration, ec2, mock_design, mutations as point_mutations
 from .colab_worker import (
     atom_lines, close_contacts, coordinates, describe_options, engine_of, esm3_layout,
     esm3_option_problems, esm3_plan, heavy_atoms, mode_spec, mode_spec_for,
@@ -60,6 +60,7 @@ from .colab_worker import (
     PLACER_KEEP, PLACER_MODES_BY_ID, PLACER_SAMPLES,
     infer_site, ligand_residues, site_absences, site_name,
     PLACER_INLINE_SAMPLES, PLACER_SAMPLES_MAX,
+    DEFAULT_STEPS, designs_that_fit, estimate_seconds, minutes, residues_that_fit,
     RFAA_DEFAULT_MODE, RFAA_MODES_BY_ID, RFAA_SEQUENCE_NOTE, RFAA_STEPS_LIGAND,
     RFAA_STEPS_MOTIF, rfaa_input_problems, rfaa_mode_spec, rfaa_option_problems,
     RFD3_DEFAULT_MODE, RFD3_MODES_BY_ID, Rfd3Generator,
@@ -423,6 +424,76 @@ def check_hotspots_are_a_patch(target: dict) -> None:
         f"RFdiffusion's own guidance -- by passing `site` as a list of residue labels "
         f"(e.g. [\"A41\", \"A44\", \"A48\"]) or a selection that resolves to a patch, "
         f"and use build_spec to see what it chose before spending a GPU on it")
+
+
+# Engines whose time per design is NOT the fit `estimate_seconds` is. Applying
+# RFdiffusion's arithmetic to them would refuse jobs that fit and accept jobs that
+# do not -- a guess dressed as a limit -- so they have no guard rather than a
+# flattering one. RFdiffusionAA is the one that looks as though it should be in:
+# same entry point and denoiser, but a 32-block all-atom network that runs 100 or
+# 200 steps where RFdiffusion runs 50, so RFdiffusion's rate would underestimate
+# it, which is the dangerous direction. RFdiffusion3 has been measured, on a
+# laptop's GPU, and that says nothing about a T4. For all of these a job is sized
+# from a pilot's measured seconds per design, which is what the agent is told to do.
+UNCALIBRATED_ENGINES = ("esm3", "proteina", "rfdiffusion_aa", "rfdiffusion3")
+
+
+def unfinishable(spec: dict, limit: int) -> str:
+    """Why this job cannot finish inside `limit` seconds, or "" if it can or we cannot tell.
+
+    The limit is a wall, not a budget: a job stopped at 59 minutes returns nothing
+    at all, so the hour buys exactly as much as not starting. The worker stops it
+    there and the only advice in that failure is "fewer designs, or a smaller
+    target"; running the arithmetic before the job exists turns that hour into an
+    instant refusal that names the two numbers that fit.
+
+    The one function both ends call: the hosted API refuses with it, so the Design
+    panel, the page's agent and anyone holding a token get the same answer from the
+    same place, and the agent on this machine says it before it asks for approval.
+    It used to live only in the agent here, which left the page's agent -- the one on
+    the live site -- with nothing between it and the wall except a cap on how many
+    designs a job could ask for.
+
+    Reads only what RFdiffusion is told: the length off `binder`, the count and
+    steps off `run`. A hand-written contig states lengths this cannot read, so it is
+    left alone, and so is anything it is not calibrated for (above).
+    """
+    if str(spec.get("engine") or "") in UNCALIBRATED_ENGINES:
+        return ""
+    binder = spec.get("binder") or {}
+    run = spec.get("run") or {}
+    if str(binder.get("contigs") or "").strip():
+        return ""
+    residues = int(binder.get("lengthMax", 0) or binder.get("lengthMin", 0) or 0)
+    if residues < 1:
+        return ""
+    designs = int(run.get("numDesigns") or 1)
+    steps = int(run.get("steps") or DEFAULT_STEPS)
+    wanted = estimate_seconds(residues, designs, steps)
+    if wanted <= limit:
+        return ""
+
+    copies = symmetry_copies(spec)
+    fits = designs_that_fit(residues, limit, steps)
+    smaller = residues_that_fit(limit, designs, steps, multiple=max(1, copies))
+    advice = []
+    if fits >= 1:
+        advice.append(f"{fits} design{'s' if fits > 1 else ''} at this size "
+                      "(submit the rest as separate jobs)")
+    if smaller >= 4 * max(1, copies):
+        per = f", {smaller // copies} per subunit" if copies > 1 else ""
+        advice.append(f"{smaller} residues{per} at {designs} design"
+                      f"{'s' if designs > 1 else ''}")
+    if steps >= 40:
+        advice.append("steps: 25, which halves the cost and still gives a backbone "
+                      "worth triaging")
+    return (
+        f"this job cannot finish: {designs} design{'s' if designs > 1 else ''} of "
+        f"{residues} residues at {steps} steps is about {minutes(wanted)} of GPU time, "
+        f"and the worker stops a job at {minutes(limit)} and returns nothing. "
+        f"RFdiffusion denoises every copy every step, so symmetry does not make this "
+        f"cheaper -- cost goes as the square of the TOTAL length. What fits: "
+        + "; or ".join(advice) + ".")
 
 
 def symmetry_copies(spec: dict) -> int:
@@ -1325,6 +1396,164 @@ def renumber(lines: list) -> list:
     return out
 
 
+# ------------------------------------------- a structure that is not a PDB file
+
+_CIF_TOKEN = re.compile(r"""'(?:[^']|'(?=\S))*'(?=\s|$)|"(?:[^"]|"(?=\S))*"(?=\s|$)|\S+""")
+
+
+def _cif_values(line: str) -> list:
+    """The values on one line of a CIF loop. Split on white space unless the line
+    quotes something: a nucleotide's `"O5'"` is one atom name with a quote in it."""
+    if '"' not in line and "'" not in line:
+        return line.split()
+    return [token[1:-1] if len(token) > 1 and token[0] in "'\"" and token[-1] == token[0]
+            else token for token in _CIF_TOKEN.findall(line)]
+
+
+def cif_to_pdb(text: str, name: str = "structure") -> str:
+    """The first model of an mmCIF file's `_atom_site` loop, as PDB atom records.
+
+    Stage two and stage three read their structure by PDB column -- chain in 22,
+    residue number in 23-26, coordinates in 31-54 -- and a `.cif` file has none of
+    those. The file was accepted all the same, because every line of its loop
+    begins `ATOM`: a 4HHB.cif sent for LigandMPNN reached the GPU, where the
+    "chain" of each atom was the first letter of its residue's name and the one
+    asked for (A) had no alpha carbon to design, and the job failed with `no
+    usable binder chain (asked for A; it holds A, C, G, H, L, M, P, S, T, V)`.
+
+    Read the way the page reads it, so that `A-87` means one residue in the viewer
+    and here: the `auth_*` columns where the file has them, the first model, the
+    first alternate location, hetero atoms kept (a haem is what LigandMPNN is for).
+    Residue names are cut to the three characters a PDB file holds, as the page's
+    own writer cuts them. A chain name of more than one character is refused rather
+    than renamed: a rename is a decision about what the caller meant by `A`.
+    """
+    lines = text.splitlines()
+    n = len(lines)
+    tags = None
+    i = 0
+    while i < n:
+        if lines[i].strip() != "loop_":
+            i += 1
+            continue
+        j = i + 1
+        found = []
+        while j < n and lines[j].strip().startswith("_"):
+            found.append(lines[j].split()[0])
+            j += 1
+        i = j
+        if found and found[0].startswith("_atom_site."):
+            tags = [tag.split(".", 1)[1] for tag in found]
+            break
+    if tags is None:
+        raise ValueError(f"{name} has no `_atom_site` loop in it, so there are no atoms "
+                         "to read")
+
+    def at(*candidates):
+        return next((tags.index(tag) for tag in candidates if tag in tags), -1)
+
+    c_group, c_symbol, c_alt = at("group_PDB"), at("type_symbol"), at("label_alt_id")
+    c_atom = at("auth_atom_id", "label_atom_id")
+    c_comp = at("auth_comp_id", "label_comp_id")
+    c_asym = at("auth_asym_id", "label_asym_id")
+    c_seq = at("auth_seq_id", "label_seq_id")
+    c_ins, c_model = at("pdbx_PDB_ins_code"), at("pdbx_PDB_model_num")
+    c_x, c_y, c_z = at("Cartn_x"), at("Cartn_y"), at("Cartn_z")
+    c_occ, c_b = at("occupancy"), at("B_iso_or_equiv")
+    lacking = [what for what, column in (
+        ("an atom name", c_atom), ("a residue name", c_comp), ("a chain", c_asym),
+        ("a residue number", c_seq), ("x", c_x), ("y", c_y), ("z", c_z)) if column < 0]
+    if lacking:
+        raise ValueError(f"{name}: its `_atom_site` loop has no column for "
+                         + ", ".join(lacking))
+
+    def number(value, fallback):
+        try:
+            return float(value)
+        except ValueError:
+            return fallback
+
+    width = len(tags)
+    out, first_model, pending = [], None, []
+    while i < n:
+        raw = lines[i]
+        i += 1
+        stripped = raw.strip()
+        if not pending and (not stripped or stripped.startswith(("#", "_", "loop_", "data_"))):
+            if not stripped:
+                continue
+            break
+        pending.extend(_cif_values(raw))
+        while len(pending) >= width:
+            values, pending = pending[:width], pending[width:]
+            model = values[c_model] if c_model >= 0 else "1"
+            if first_model is None:
+                first_model = model
+            if model != first_model:
+                continue
+            if c_alt >= 0 and values[c_alt] not in (".", "?", "", "A", "1"):
+                continue
+            chain = values[c_asym]
+            if len(chain) != 1:
+                raise ValueError(
+                    f"{name} has a chain called {chain!r}, and a PDB file holds one "
+                    "character per chain, so it cannot be sent as it is. Rename it in "
+                    "the viewer and save it as PDB.")
+            try:
+                x, y, z = float(values[c_x]), float(values[c_y]), float(values[c_z])
+                seq = int(values[c_seq]) if values[c_seq] not in (".", "?") else 0
+            except ValueError as error:
+                raise ValueError(f"{name} has an atom whose coordinates or residue number "
+                                 f"are not numbers ({error})") from error
+            atom = values[c_atom]
+            symbol = (values[c_symbol] if c_symbol >= 0 else "").strip()
+            if symbol in ("", ".", "?"):
+                symbol = next((ch for ch in atom if ch.isalpha()), "")
+            field = (atom[:4] if len(atom) >= 4
+                     else (" " + atom.ljust(3)) if len(symbol) == 1 else atom.ljust(4))
+            insertion = values[c_ins][:1] if c_ins >= 0 and values[c_ins] not in (".", "?") else " "
+            out.append(
+                ("HETATM" if c_group >= 0 and values[c_group] == "HETATM" else "ATOM  ")
+                + f"{(len(out) + 1) % 100000:5d} {field} {values[c_comp][:3]:>3} {chain}"
+                + f"{seq:4d}{insertion}   {x:8.3f}{y:8.3f}{z:8.3f}"
+                + f"{number(values[c_occ], 1.0) if c_occ >= 0 else 1.0:6.2f}"
+                + f"{number(values[c_b], 0.0) if c_b >= 0 else 0.0:6.2f}"
+                + f"          {symbol.upper()[:2]:>2}  ")
+    if not out:
+        raise ValueError(f"{name}: its `_atom_site` loop holds no atoms")
+    return "\n".join(out) + "\nEND\n"
+
+
+def pdb_columns_problem(text: str) -> str:
+    """Why this text's atoms cannot be read as a PDB file's, or "" if they can.
+
+    Looks at where the coordinates are, because that is what every reader here
+    needs and what a non-PDB file does not have there: the first fifty atoms and
+    the last. A file that is nothing but atoms (the header already cut off an
+    mmCIF) is caught as well as one that still has it.
+    """
+    atoms = list(atom_lines(text))
+    for line in atoms[:50] + atoms[-1:]:
+        try:
+            float(line[30:38]), float(line[38:46]), float(line[46:54])
+        except ValueError:
+            return ("its ATOM lines do not hold their coordinates where a PDB file does "
+                    "(columns 31-54), so no chain or residue can be read from them. If it "
+                    "is mmCIF, send the whole file, header included, and it is converted")
+    return ""
+
+
+def as_pdb(text: str, name: str = "structure") -> str:
+    """`text` as PDB atom records: converted if it is mmCIF, unchanged if it is
+    PDB, refused with a reason if it is neither."""
+    if "_atom_site." in text:
+        return cif_to_pdb(text, name)
+    problem = pdb_columns_problem(text)
+    if problem:
+        raise ValueError(f"{name}: {problem}")
+    return text
+
+
 def fold_scoring(settings: dict, pdb: str, hotspots: list | None = None) -> dict:
     """The `score` block of a fold job that also scores each design's site.
 
@@ -1481,6 +1710,7 @@ def build_fold_spec_for_text(pdb: str, name: str, chains: list | None = None,
     which is what makes it right for a rotor on an axle: design the ring, keep
     the axle's own sequence.
     """
+    pdb = as_pdb(pdb, name)
     lines = list(atom_lines(pdb))
     if not lines:
         raise ValueError(f"{name} has no atoms in it")
@@ -1716,8 +1946,8 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
     """
     prepared = []
     for position, state in enumerate(states):
-        lines = list(atom_lines(state.get("pdb", "")))
         name = state.get("name") or f"state {position + 1}"
+        lines = list(atom_lines(as_pdb(state.get("pdb", ""), name)))
         if not lines:
             raise ValueError(f"{name} has no atoms in it")
         present = sorted({line[21] for line in lines})
@@ -2108,6 +2338,9 @@ def validate_fold_spec(spec: dict) -> dict:
         raise ValueError("every entry in spec.complex.binderChains must be a single chain id")
     if count_atoms(subject["pdb"]) == 0:
         raise ValueError("the complex contains no atoms")
+    problem = pdb_columns_problem(subject["pdb"])
+    if problem:
+        raise ValueError(f"spec.complex.pdb: {problem}")
     run = spec.setdefault("run", {})
     run["numDesigns"] = max(1, min(int(run.get("numDesigns", 8) or 8), 64))
     run["foldTop"] = max(1, min(int(run.get("foldTop", 2) or 2), run["numDesigns"]))
@@ -2758,6 +2991,7 @@ def build_placer_spec_for_text(pdb: str, name: str, site: dict | None = None,
     the databank, an assembly the agent merged -- the question is the same one,
     and so is the answer.
     """
+    pdb = as_pdb(pdb, name)
     lines = list(atom_lines(pdb))
     if not lines:
         raise ValueError(f"{name} has no atoms in it")
@@ -2966,6 +3200,12 @@ def build_predict_spec_for_entities(entities, name: str = "complex", options: di
                                     source: dict | None = None) -> dict:
     """The job, from chains. Every other builder ends here."""
     settings = dict(options or {})
+    if settings.get("mutate") not in (None, "", [], {}):
+        raise ValueError(
+            "mutate changes a residue of a structure, and there is no structure here: typed "
+            "chains have no residue numbers to read it against. Send the structure as `pdb`, "
+            "or change the sequence you typed")
+    group = point_mutations.group_of(settings.get("group"))
     here = list(chains or [])
     here += predict_entities(entities or [], taken={c["id"] for c in here})
     by_name: dict = {}
@@ -3010,7 +3250,8 @@ def build_predict_spec_for_entities(entities, name: str = "complex", options: di
         **({"pocket": pocket} if pocket else {}),
         **({"reference": {"pdb": reference}} if reference else {}),
         **({"notes": list(notes)} if notes else {}),
-        "source": source or {"file": str(name or "complex")[:120]},
+        "source": ({**(source or {"file": str(name or "complex")[:120]}), "group": group}
+                   if group else source or {"file": str(name or "complex")[:120]}),
         "run": predict_run(settings),
     }
     wrong = boltz_problems(spec)
@@ -3045,9 +3286,32 @@ def build_predict_spec_for_text(pdb: str, name: str, options: dict | None = None
     reference = "\n".join(renumber([line for line in lines if line[21] in keep])) + "\nEND\n"
     sides = [c["id"] for c in read["chains"] if c["from"]["chain"] in set(binder or [])
              and c["type"] != "ligand"]
+    chains, notes, made, label = read["chains"], read["notes"], source or {"file": name}, name
+    asked = settings.pop("mutate", None)
+    if asked not in (None, "", [], {}):
+        # The sequences are changed and the reference is not: the prediction is of
+        # the mutant, and what it is compared with is the structure it came from.
+        proteins = sorted({c["from"]["chain"] for c in chains if c["type"] == "protein"})
+        try:
+            chains, provenance = point_mutations.apply_mutations(
+                point_mutations.parse_mutations(asked, proteins), pdb, chains)
+        except ValueError as error:
+            raise ValueError(f"mutate: {error}") from error
+        held = {str(key) for key in (settings.get("msa") or {})}
+        for change in provenance:
+            if held & {change["chain"], change["id"]}:
+                raise ValueError(
+                    f"mutate: chain {change['chain']} has an alignment, whose first sequence is "
+                    "the wild type's, and the model is refused an alignment that is not its "
+                    "chain's own sequence. Leave the alignment out, or give one whose first "
+                    "row has the substitution")
+        made = {**made, "mutations": provenance}
+        notes = list(notes) + point_mutations.notes_for(
+            provenance, seeded=bool(int(settings.get("seed") or 0)))
+        label = point_mutations.job_name(name, provenance, len(proteins))
     return build_predict_spec_for_entities(
-        settings.get("add"), name, settings, reference=reference, chains=read["chains"],
-        binder=sides, notes=read["notes"], source=source or {"file": name})
+        settings.get("add"), label, settings, reference=reference, chains=chains,
+        binder=sides, notes=notes, source=made)
 
 
 def build_predict_spec(job, index: int, options: dict | None = None) -> dict:
@@ -3106,6 +3370,11 @@ def validate_predict_spec(spec: dict) -> dict:
     reference = (spec.get("reference") or {}).get("pdb") or ""
     if len(reference) > 40_000_000:
         raise ValueError("that structure is too large; choose the chains to predict")
+    # A spec that says it is a mutant has to be one, and a hand-edited one must not
+    # carry provenance that lies.
+    wrong = point_mutations.source_problems(spec.get("source"), spec.get("chains"), reference)
+    if wrong:
+        raise ValueError("; ".join(wrong))
     spec["run"] = predict_run(spec.get("run") or {})
     spec.setdefault("binder", [])
     spec.setdefault("model", "mock")

@@ -80,7 +80,7 @@ check('nothing on offer while there is no campaign', !bubble().onScreen);
 // Before anything is open, because the list is drawn in the empty conversation.
 const deleted = [];
 app.deleteCampaign = async (id) => {
-  if (id === 'cccc3333') throw new Error('that campaign is still working. Stop it first, then delete it.');
+  if (id === 'cccc3333') throw new Error('could not be removed from your account. Try again.');
   deleted.push(id);
   app.agent.status.campaigns = app.agent.status.campaigns.filter((c) => c.id !== id);
   app.agent.error = '';
@@ -99,7 +99,14 @@ const link = (row, text) => row.querySelectorAll('.bob-link').find((n) => n.text
 
 check('earlier chats are listed', rows().length === 3, rows().map(words));
 check('a finished one has a delete mark', Boolean(mark(rows()[0])) && Boolean(mark(rows()[1])));
-check('one that is still working has none', !mark(rows()[2]), words(rows()[2]));
+check('one that says it is still working has one too: it may be stalled',
+      Boolean(mark(rows()[2])), words(rows()[2]));
+mark(rows()[2]).fire('click');
+check('and the question says it is stopped first',
+      /Stop and delete: Still going/.test(words(rows()[2])) && deleted.length === 0,
+      words(rows()[2]));
+link(rows()[2], 'Keep').fire('click');
+check('Keep puts it back', deleted.length === 0 && Boolean(mark(rows()[2])), words(rows()[2]));
 
 mark(rows()[0]).fire('click');
 check('pressing it asks first and deletes nothing',
@@ -134,6 +141,86 @@ check('nothing on offer while it is still working', !bubble().onScreen);
 check('and the strip counts turns against the limit',
       container.querySelector('.bob-mood').textContent === 'working · 12/40 turns',
       container.querySelector('.bob-mood').textContent);
+
+/* ------------------------------------- stop and delete, at any moment */
+
+{
+  const controls = () => container.querySelector('.bob-controls');
+  const stopButton = () => controls().querySelector('.bob-stop');
+  const wipe = () => controls().querySelector('.bob-wipe');
+  const row = () => controls().querySelector('.bob-sure-row');
+  const words = () => controls().querySelector('.bob-sure').textContent;
+  const inRow = (label) => [...row().walk()]
+    .find((n) => n.tagName === 'BUTTON' && n.textContent === label);
+  const settle = () => new Promise((r) => setImmediate(r));
+  const open = (patch) => { app.agent.campaign = { ...outOfTurns, status: 'running',
+    spent: { turns: 12 }, error: '', ...patch }; app.emit('agent'); };
+
+  // Open, so that what is inside him is on screen. Shut again at the end: the
+  // check below that "Bob opened himself" needs him shut when it starts.
+  bob.setOpen(true, { remember: false });
+  check('while Bob is working, Stop and Delete chat are both under the conversation',
+        controls().onScreen && stopButton().onScreen && wipe().onScreen);
+
+  const before = cancelled.length;
+  stopButton().fire('click');
+  await settle();
+  check('Stop stops the open campaign', cancelled.length === before + 1, cancelled.length - before);
+  cancelled.length = before;           // the later "did not cancel anything" counts from none
+
+  wipe().fire('click');
+  check('Delete chat asks first, and says Bob is stopped before it goes',
+        row().onScreen && !wipe().onScreen && /Stop Bob and delete this chat for good/.test(words())
+        && !deleted.includes('abc123'), words());
+  app.emit('agent');
+  check('the question outlives a redraw (a poll)', row().onScreen);
+  inRow('Keep').fire('click');
+  check('Keep backs out and deletes nothing',
+        !row().onScreen && wipe().onScreen && !deleted.includes('abc123'));
+
+  wipe().fire('click');
+  const realDelete = app.deleteCampaign;
+  app.deleteCampaign = async (id) => {
+    deleted.push(id);
+    app.agent.campaign = null;          // what the app does when the open one goes
+    app.emit('agent');
+  };
+  inRow('Delete').fire('click');
+  await settle();
+  check('Delete removes that campaign, while it is working', deleted.includes('abc123'), deleted);
+  check('and the controls go with it', !controls().onScreen);
+  app.deleteCampaign = realDelete;
+
+  // Not working: nothing to stop, but still something to delete.
+  open({ status: 'idle' });
+  check('an idle chat has no Stop, and still has Delete chat',
+        controls().onScreen && !stopButton().onScreen && wipe().onScreen);
+  wipe().fire('click');
+  check('and its question does not say anything is stopped',
+        /^Delete this chat for good/.test(words()), words());
+  inRow('Keep').fire('click');
+
+  // Waiting at a gate or out of budget: Stop ends it, which Not now does not.
+  open({ status: 'blocked' });
+  check('one that is waiting on you can be stopped', stopButton().onScreen);
+
+  // A refusal is said, and the chat is left where it was.
+  open({ id: 'cccc3333', status: 'running' });
+  wipe().fire('click');
+  inRow('Delete').fire('click');
+  await settle();
+  check('if it cannot be deleted, Bob says so and keeps the chat',
+        controls().onScreen && /could not be removed/.test(controls().textContent),
+        controls().textContent);
+
+  app.agent.campaign = null;
+  app.agent.log = [];
+  app.emit('agent');
+  check('with no chat open there is nothing to stop or delete', !controls().onScreen);
+  app.agent.campaign = { ...outOfTurns, status: 'running', spent: { turns: 12 }, error: '' };
+  bob.setOpen(false, { remember: false });
+  bob.draw();
+}
 
 // It runs out.
 app.agent.campaign = outOfTurns;
@@ -194,7 +281,7 @@ check('the offer goes away once the budget is raised', !bubble().onScreen);
     emit(name) { for (const fn of this.handlers[name] || []) fn(); },
     async openCampaign() {},
     async deleteCampaign(id) {
-      if (id === campaigns[3].id) throw new Error('that campaign is still working. Stop it first, then delete it.');
+      if (id === campaigns[3].id) throw new Error('could not be removed from your account. Try again.');
       gone.push(id);
       list.agent.status.campaigns = list.agent.status.campaigns.filter((c) => c.id !== id);
       list.emit('agent');
@@ -214,8 +301,13 @@ check('the offer goes away once the budget is raised', !bubble().onScreen);
         jobs().length === 12
         && buttons(node).some((b) => /Show 3 older/.test(b.textContent)),
         jobs().length);
-  check('a campaign that is working has a Delete that cannot be pressed',
-        button(jobs()[1], 'Delete').disabled === true);
+  check('a campaign that says it is working has a Delete that can be pressed',
+        button(jobs()[1], 'Delete').disabled !== true);
+  button(jobs()[1], 'Delete').fire('click');
+  check('and the question says it is stopped first',
+        /Delete “Chat 1”\?/.test(text(jobs()[1])) && /stopped first/i.test(text(jobs()[1])),
+        text(jobs()[1]));
+  button(jobs()[1], 'Keep it').fire('click');
   check('a count of results prints as a number, not as an object',
         /1 result\b/.test(text(jobs()[1])) && !/object/i.test(text(node)), text(jobs()[1]));
 
@@ -242,7 +334,7 @@ check('the offer goes away once the budget is raised', !bubble().onScreen);
   button(jobs().find((n) => /Delete “Chat 3”/.test(text(n))), 'Delete it').fire('click');
   await new Promise((r) => setImmediate(r));
   check('a refusal is said out loud, and the campaign is still listed',
-        /still working/.test(text(node)) && jobs().some((n) => /Chat 3(?!\d)/.test(text(n))),
+        /could not be removed/.test(text(node)) && jobs().some((n) => /Chat 3(?!\d)/.test(text(n))),
         text(node).slice(-120));
 
   buttons(node).find((b) => /older/.test(b.textContent)).fire('click');

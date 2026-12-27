@@ -40,12 +40,23 @@ class Tokens {
 
 export class SelectionError extends Error {}
 
+// What a stray word after a value usually is. Said once, because "missing )"
+// alone sends a reader to count brackets that are fine.
+const STRAY = 'If it is a second value, separate values with commas ("resi 10,12,14", "resn ALA,GLY") '
+  + 'or join two terms with "or" ("resi 10 or resi 12"). There is no "to": write "resi 59-62".';
+
+function strayMessage(word) {
+  return word === ')'
+    ? 'unexpected ")" -- there is a ")" with no "(" before it'
+    : `unexpected "${word}". ${STRAY}`;
+}
+
 /** Compile an expression into a function (structure) => Uint8Array. */
 export function compileSelection(expr) {
   const tokens = new Tokens(expr || 'all');
   if (tokens.list.length === 0) return () => null;
   const node = parseOr(tokens);
-  if (!tokens.eof()) throw new SelectionError(`unexpected "${tokens.peek()}"`);
+  if (!tokens.eof()) throw new SelectionError(strayMessage(tokens.peek()));
   return (structure) => node(structure);
 }
 
@@ -106,14 +117,16 @@ function splitList(arg) {
 
 function parseRanges(arg) {
   const ranges = [];
-  for (const part of splitList(arg)) {
+  // `+` separates numbers as it does in PyMOL (`resi 59+60`). It used to fall
+  // through to parseInt, which read "59+60" as 59 and said nothing about the 60.
+  for (const part of String(arg).split(/[,+]/).map((v) => v.trim()).filter(Boolean)) {
     const m = part.match(/^(-?\d+)\s*(?:-|:|\.\.)\s*(-?\d+)$/);
-    if (m) ranges.push([parseInt(m[1], 10), parseInt(m[2], 10)]);
-    else {
-      const v = parseInt(part, 10);
-      if (!Number.isFinite(v)) throw new SelectionError(`bad number range "${part}"`);
-      ranges.push([v, v]);
-    }
+    if (m) { ranges.push([parseInt(m[1], 10), parseInt(m[2], 10)]); continue; }
+    // A number with its insertion code (52A) still reads as 52, as it always has.
+    const one = part.match(/^(-?\d+)[A-Za-z]?$/);
+    if (!one) throw new SelectionError(`bad number range "${part}" (write 59, 59-62 or 59,62,70-75)`);
+    const v = parseInt(one[1], 10);
+    ranges.push([v, v]);
   }
   return ranges;
 }
@@ -149,7 +162,10 @@ function parseTerm(tokens) {
 
   if (word === '(') {
     const inner = parseOr(tokens);
-    if (tokens.next() !== ')') throw new SelectionError('missing ")"');
+    const closing = tokens.next();
+    if (closing !== ')') throw new SelectionError(closing === undefined
+      ? 'missing ")" -- the expression ends before the "(" is closed'
+      : `missing ")" -- found "${closing}" where ")", "and" or "or" belongs. ${STRAY}`);
     return inner;
   }
 
@@ -177,27 +193,27 @@ function parseTerm(tokens) {
   }
 
   if (word === 'chain') {
-    const values = new Set(splitList(requireArg(tokens, 'chain')));
+    const values = new Set(splitList(listArg(tokens, 'chain')));
     return byResidue((s, res) => values.has(s.chains[res.chainIndex].id));
   }
   if (word === 'resi' || word === 'resid' || word === 'residue' || word === 'i') {
-    const ranges = parseRanges(requireArg(tokens, 'resi'));
+    const ranges = parseRanges(listArg(tokens, 'resi', true));
     return byResidue((s, res) => inRanges(ranges, res.seq));
   }
   if (word === 'resn' || word === 'resname' || word === 'r') {
-    const values = new Set(splitList(requireArg(tokens, 'resn')).map((v) => v.toUpperCase()));
+    const values = new Set(splitList(listArg(tokens, 'resn')).map((v) => v.toUpperCase()));
     return byResidue((s, res) => values.has(res.name));
   }
   if (word === 'name' || word === 'atom') {
-    const values = new Set(splitList(requireArg(tokens, 'name')).map((v) => v.toUpperCase()));
+    const values = new Set(splitList(listArg(tokens, 'name')).map((v) => v.toUpperCase()));
     return byAtom((s, i) => values.has(s.atomName[i].toUpperCase()));
   }
   if (word === 'elem' || word === 'element' || word === 'e') {
-    const values = new Set(splitList(requireArg(tokens, 'elem')).map((v) => elementIndex(v)));
+    const values = new Set(splitList(listArg(tokens, 'elem')).map((v) => elementIndex(v)));
     return byAtom((s, i) => values.has(s.element[i]));
   }
   if (word === 'ss') {
-    const codes = new Set(splitList(requireArg(tokens, 'ss')).map((v) => v.toLowerCase()));
+    const codes = new Set(splitList(listArg(tokens, 'ss')).map((v) => v.toLowerCase()));
     const wanted = new Set();
     if (codes.has('h') || codes.has('helix')) wanted.add(SS.HELIX);
     if (codes.has('e') || codes.has('s') || codes.has('sheet') || codes.has('strand')) wanted.add(SS.SHEET);
@@ -206,11 +222,11 @@ function parseTerm(tokens) {
     return byResidue((s, res) => wanted.has(res.ss));
   }
   if (word === 'index') {
-    const ranges = parseRanges(requireArg(tokens, 'index'));
+    const ranges = parseRanges(listArg(tokens, 'index', true));
     return byAtom((s, i) => inRanges(ranges, i));
   }
   if (word === 'serial') {
-    const ranges = parseRanges(requireArg(tokens, 'serial'));
+    const ranges = parseRanges(listArg(tokens, 'serial', true));
     return byAtom((s, i) => inRanges(ranges, s.serial[i]));
   }
   if (word === 'b' || word === 'bfactor' || word === 'plddt' || word === 'occ' || word === 'occupancy') {
@@ -235,12 +251,33 @@ function parseTerm(tokens) {
     };
   }
 
-  throw new SelectionError(`unknown selection keyword "${raw}"`);
+  const glued = raw.match(/^([A-Za-z]+)(?:<=|>=|!=|==|<|>|=)\S*$/);
+  throw new SelectionError(glued
+    ? `unknown selection keyword "${raw}" -- put spaces round the comparison: "${glued[1]} > 70"`
+    : `unknown selection keyword "${raw}"`);
 }
 
 function requireArg(tokens, keyword) {
   if (tokens.eof()) throw new SelectionError(`"${keyword}" needs a value`);
   return tokens.next();
+}
+
+/**
+ * The value of a keyword that takes a list: "10,12,14", but also "10, 12, 14"
+ * and "10 - 20", which are what a person or a model types and which split into
+ * several words. A value cannot be two words, so a word that begins with a
+ * separator, or follows one, can only be more of the same value.
+ */
+function listArg(tokens, keyword, numeric = false) {
+  let value = requireArg(tokens, keyword);
+  const sep = numeric ? /^(?:[,+:-]|\.\.)/ : /^,/;
+  const open = numeric ? /(?:[,+:-]|\.\.)$/ : /,$/;
+  for (;;) {
+    const next = tokens.peek();
+    if (next === undefined || next === '(' || next === ')') return value;
+    if (!sep.test(next) && !open.test(value)) return value;
+    value += tokens.next();
+  }
 }
 
 function parseComparison(tokens, keyword) {

@@ -763,7 +763,7 @@ shared address it is a way to make somebody else's server talk to yours, and
 GPU instance bills by the second whether or not it is computing, so it is kept
 **stopped**; the first job that needs one starts it, waits for the worker to
 answer, and hands the spec over unchanged. When nothing has needed it for
-fifteen minutes it is stopped again.
+twenty minutes it is stopped again.
 
 ```bash
 pip install 'proteincad[aws]'
@@ -792,7 +792,7 @@ expire.
 
 There the GPU goes further than stopped: it **does not exist**. A launch
 template rather than an instance, weights in S3 rather than on a disk, and a
-machine that terminates itself after fifteen idle minutes — a few dollars a
+machine that terminates itself after twenty idle minutes — a few dollars a
 month when nobody is designing, against seventeen and up for a stopped one. Since a
 start is then a real wait, it is a thing the user drives and watches: a Start
 button, a Download button per model with the megabytes counting up, and a Run
@@ -1637,7 +1637,7 @@ environment variable, and (for the common ones) by a command line flag:
 | `PROTEINCAD_ALLOW_REMOTE_CONFIG` | let the browser set the endpoint (off) |
 | `PROTEINCAD_EC2_INSTANCE` / `_REGION` | a GPU instance to start on demand |
 | `PROTEINCAD_EC2_TOKEN` / `_PORT` | how to reach the worker on it (`8000`) |
-| `PROTEINCAD_EC2_IDLE` | minutes idle before it is stopped (15) |
+| `PROTEINCAD_EC2_IDLE` | minutes idle before it is stopped (20) |
 
 The full EC2 list, including addressing and boot timeouts, is in
 [`deploy/aws/README.md`](deploy/aws/README.md) and `proteincad/config.py`.

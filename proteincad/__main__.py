@@ -28,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ec2-region", help="the region it is in (PROTEINCAD_EC2_REGION)")
     parser.add_argument("--ec2-idle", type=float, metavar="MINUTES",
                         help="stop it after this long with no jobs; 0 never (PROTEINCAD_EC2_IDLE, "
-                             "default 15)")
+                             "default 20)")
     parser.add_argument("-v", "--verbose", action="store_true", default=None, help="log every request")
     args = parser.parse_args(argv)
 

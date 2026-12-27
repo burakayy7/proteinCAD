@@ -42,6 +42,7 @@ Nothing is hardcoded. Everything that varies is context, with defaults in
 | `proteincad:amiParameter` | Base OSS NVIDIA GPU AMI | an SSM path, resolved at deploy |
 | `proteincad:rootVolumeGb` | `180` | floored by the AMI snapshot, and gone with the machine; the weights are not on it |
 | `proteincad:maxDesigns` | `8` | per job |
+| `proteincad:ownerMaxDesigns` | `64` | per job, for an owner with `ownerQuotas` off |
 | `proteincad:owners` | *an email list* | who gets the owner's allowance. Empty means no tiers: one allowance for everybody |
 | `proteincad:dailyJobs` | `20` | per owner, per UTC day |
 | `proteincad:guestDailyJobs` | `2` | per guest, per UTC day |
@@ -50,7 +51,7 @@ Nothing is hardcoded. Everything that varies is context, with defaults in
 | `proteincad:globalDailyJobs` | `100` | everyone together |
 | `proteincad:machineStarts` | `5` | machine starts per user, per day |
 | `proteincad:globalDailyLaunches` | `20` | launches by everyone together |
-| `proteincad:idleMinutes` | `15` | before the machine shuts itself down |
+| `proteincad:idleMinutes` | `20` | before the machine shuts itself down |
 | `proteincad:jobTimeout` | `3600` | seconds before a job is stopped; a stopped job returns nothing |
 | `proteincad:jobMemory` | `12g` | of the instance's 16 GiB |
 | `proteincad:hfTokenSecret` | *empty* | a Secrets Manager name, if the hub ever rate-limits the weights build |

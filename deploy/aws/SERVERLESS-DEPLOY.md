@@ -13,8 +13,13 @@ container images. What has actually been run on this deployment is in
 ## What you get
 
 Sign-up is **open**: anybody who can confirm an email address can make an
-account and run designs. What bounds the cost is the quotas, not the guest
-list — see [The limits](#the-limits-and-where-to-change-them).
+account. **Designing is not**: since 20 December 2026 the GPU belongs to the
+addresses on `proteincad:owners` and nobody else. A stranger's account can look
+at structures, keep its campaigns, and run the agent with its own OpenAI or
+Anthropic key, and is refused (a 403, not a quota) the moment it asks for a job,
+a fold or a machine. The refusal costs nothing, because it is made before
+anything is counted, queued or started. See
+[Who can use the GPU](#who-can-use-the-gpu).
 
 ```
 browser (static page on Cloudflare Pages)
@@ -105,7 +110,7 @@ anywhere.
 | `c7i.2xlarge`, the machine with no card, while one exists | **$0.36 / hour** |
 | the three CodeBuilds, when you run them | about **$1 each** |
 
-Twenty designs a day at ten minutes each, with the machine idling fifteen
+Twenty designs a day at ten minutes each, with the machine idling twenty
 minutes between sittings, is roughly four hours of GPU — about **$2.20**.
 
 That is you using it. With sign-up open, the ceiling is set by
@@ -125,6 +130,87 @@ image pull is most of it. In classic mode the image is 22 GB and the same wait i
 about nine minutes; a job for an engine outside the core image pays for that pull
 when it arrives instead. A second design in the same sitting is immediate. That wait is why the panel has buttons — so it happens while you are
 still setting a design up, and so you can watch it rather than wonder.
+
+### Who can use the GPU
+
+The GPU bill is the owner's, so as shipped only the owner may run on it.
+
+| | owner (`proteincad:owners`) | anybody else who signs up |
+|---|---|---|
+| view, measure, move, export, landscape, Motion | yes | yes |
+| the agent, on their own OpenAI or Anthropic key | yes | yes |
+| campaigns and settings kept with the account | yes, up to `accountMb` | yes, up to `guestAccountMb` |
+| a design, fold, placement, prediction or docking job | **no personal cap** (`ownerQuotas: off`; otherwise `dailyJobs` a day, `concurrentJobs` at once) | **no, 403** |
+| starting or retiring a machine, downloading weights onto it | yes, and no personal start cap either | **no, 403** |
+
+What the stranger sees: Run is disabled and the Design panel says why, in the
+words the API sends (`quota.notice` on `GET /jobs`; `open_to_public` on
+`GET /health`, so even the signed-out page can say it before somebody makes an
+account to find out). The agent's campaign is planned with no GPU jobs, its
+prompt tells it a "not open to the public yet" refusal is a wall and not a
+puzzle, and "Copy token for the local agent" is hidden, because a copied token
+is the same account and gets the same 403 on another machine.
+
+**The owner has no personal cap.** Twenty jobs a day and two at a time stopped
+an agent from finishing an experiment (a campaign of one design per job was
+refused 23 times in a day; docs/prompting-bob.md 3.7), so as shipped
+`proteincad:ownerQuotas` is `off`: no daily job limit, no at-once limit and no
+machine-start limit for an owner. The page says so ("no daily or at-once limit on
+this account"), and the agent is told that it is now the cap (MONEY AND HONESTY in
+`web/agent-instructions.md`, and the playbooks `capacity-and-cost`,
+`stall-recovery-and-unattended`, `preflight-and-triage`, `real-design-contract`,
+`goal-to-protocol-brief`): one question per job, free tools and `read_record`
+first, a small probe before a batch, no fan-out, stop at the answer.
+
+What does *not* lift, because each is what stands between a looping agent and the
+bill: `globalDailyJobs` (100) and `globalDailyLaunches` (20), which count
+everybody together and so still bind the owner; the campaign's own `gpu_jobs`
+budget (12) and the per-job approval click; the 20-minute idle timer; and the
+waker's own start cap, because the waker is a loop and not a person. At 100 jobs
+a day the ceiling is the one costed at the top of this file, about $390 a month;
+raise `globalDailyJobs` only on purpose.
+
+**Designs per job.** The count was 8 for everybody, and the only reason on record is
+`PUBLIC-DEPLOY.md`'s "bounds the damage": a guess made while the site was open to
+anyone who signed up, with no measurement behind it. At 80 residues eight designs is
+about eleven minutes of the worker's one-hour wall, so it cut every job to a fifth of
+what fits, and a campaign wanting forty paid RFdiffusion's ~100 s model load five times
+instead of once. An owner with no personal caps now gets `ownerMaxDesigns` (64) and
+**Bob chooses the count**. What bounds a job is time: the worker stops a job at
+`jobTimeout` (3600 s) and returns *nothing*, so `clean_spec` refuses, before a card is
+started, an RFdiffusion job whose estimated time (`estimate_seconds`, calibrated on a
+T4 on 17 Oct) exceeds the wall, and names what fits. It is the same function the local
+agent has always used (`design.unfinishable`), now shared, so the Design panel, the
+page's agent and `build_spec`'s free dry run all get that answer; before, only the
+local agent did. An hour holds about 60 designs at 60 residues, 47 at 100, 24 at 200.
+The engines with no calibration (ESM3, Proteina, RFdiffusionAA, RFdiffusion3) have no
+refusal, and the agent is told to pilot one or two designs and size from the measured
+seconds. The worst a wrong guess costs is one hour of one card, about $0.54.
+The API reads the same `jobTimeout` as the worker (`tools/check_stack.py` holds that).
+
+It only applies when the value is exactly `off` (any case), when there is an owner
+list, and to a caller whose verified email is on it. Unset, `on`, a typo, an empty
+owner list: the old caps. To put them back, `-c proteincad:ownerQuotas=on`, a
+Lambda environment change with no image or weights.
+
+**Why not "bring your own AWS key".** Considered and not built. The worker, the
+queues, the weights and the machine image all live in this account's CDK stack;
+running a stranger's design in *their* account would mean deploying that stack
+there, which a pasted key is neither enough for nor a safe thing to ask a public
+site to hold. What exists instead, and costs this deployment nothing, is the
+whole project being open source: `python3 -m proteincad` against a GPU the person
+pays for, or the Colab worker.
+
+**To open it again,** to friends or to a paid tier later, raise the number:
+`-c proteincad:guestDailyJobs=2 -c proteincad:guestGlobalDailyJobs=10`. The quota
+code behind it is the code that was already there and tested. `tools/check_stack.py`
+asserts the shipped values are 0 and that the owner list is not empty, because
+those are the two quiet ways to undo this (an empty list makes *everybody* an
+owner), so a deliberate opening has to change that check in the same commit.
+
+What a stranger can still cost is storage and requests: at most `guestAccountMb`
+(250 MB, a fortieth of a cent per month) each, and the same few API calls as
+anybody. To stop even that, close sign-up (`-c proteincad:openSignUp=false`).
 
 ### What keeping people's work costs
 
@@ -185,8 +271,11 @@ on a T4, or $0.82 on an L4.
 
 **The job caps are the ceiling on GPU spend.** They are settings, not AWS
 limits — every one is listed in
-[The limits](#the-limits-and-where-to-change-them), and `dailyJobs` is the one
-to reach for (it is the *owner's* number; guests have their own, smaller one). At
+[The limits](#the-limits-and-where-to-change-them). As shipped the owner's
+personal caps are off (`ownerQuotas`, see [Who can use the GPU](#who-can-use-the-gpu)),
+so the ceiling is `globalDailyJobs`, and the figures in this paragraph are for
+a deployment that has put the owner's caps back. `dailyJobs` is the one
+to reach for then (it is the *owner's* number; guests have their own, smaller one). At
 roughly ten minutes a job, `dailyJobs: 20` is about $1.80 of
 GPU a day and `dailyJobs: 100` about $9, so it is the dial to turn down when
 you are not using it and the first thing to check if a month looks expensive.
@@ -213,7 +302,7 @@ npx aws-cdk@2 deploy \
 
 Past 20 the global `globalDailyLaunches` becomes the binding one. Each start
 costs the cold start and then at least `idleMinutes` of instance
-time before it can shut down again — about $0.14 at 15 minutes — so a low
+time before it can shut down again — about $0.19 at 20 minutes — so a low
 number here is a real saving if the way you work is many short sittings.
 
 Three things that surprise people, all worth knowing before you raise either:
@@ -1110,7 +1199,7 @@ nvidia-smi                                  # the card
 
 Remember it is a machine that does not exist most of the time: there is nothing
 to get a shell on unless somebody has started one, and it will shut itself down
-under you after fifteen idle minutes. Your session going dead is that working.
+under you after twenty idle minutes. Your session going dead is that working.
 
 Useful things to have to hand:
 
@@ -1150,10 +1239,12 @@ cd deploy/aws/cdk
 npx aws-cdk deploy \
   -c proteincad:machineStarts=3 \
   -c proteincad:globalDailyLaunches=10 \
-  -c proteincad:idleMinutes=20
+  -c proteincad:idleMinutes=30
 ```
 
-The five that bound the bill:
+The five that bound the bill. The first, second and fourth are *personal*: an owner is
+exempt from them while `ownerQuotas` is `off`, which is how this ships. The third and
+fifth count everybody together and always apply:
 
 | | default | |
 |---|---|---|
@@ -1163,14 +1254,16 @@ The five that bound the bill:
 | `machineStarts` | 5 | machine starts per user per day |
 | `globalDailyLaunches` | 20 | launches by everyone together |
 
-And two that apply to everybody who is not on `proteincad:owners`:
+And two that apply to everybody who is not on `proteincad:owners`. Both are
+**0 as shipped, which closes the GPU to them** (see
+[Who can use the GPU](#who-can-use-the-gpu)):
 
 | | now | |
 |---|---|---|
-| `guestDailyJobs` | 2 | jobs per guest per UTC day |
-| `guestGlobalDailyJobs` | 10 | jobs by all guests together |
+| `guestDailyJobs` | 0 | jobs per guest per UTC day. Zero means none at all, and not "a small number" |
+| `guestGlobalDailyJobs` | 0 | jobs by all guests together |
 
-Plus `idleMinutes`, which is the one that matters most. It is 15: cheap if people
+Plus `idleMinutes`, which is the one that matters most. It is 20: cheap if people
 mostly send one job and walk away. If they work in long sittings, thirty or
 forty-five wastes less of their time.
 
@@ -1183,17 +1276,19 @@ a bill. Every one is a context value in
 | context value | now | what it bounds |
 |---|---|---|
 | `proteincad:owners` | *your address* | who gets the owner's allowance; everybody else is a guest. Empty means there are no guests and one allowance for all |
-| `proteincad:dailyJobs` | **20** | jobs one owner may run per UTC day |
-| `proteincad:guestDailyJobs` | **2** | jobs one guest may run per UTC day |
-| `proteincad:guestGlobalDailyJobs` | **10** | jobs by all guests together, per day |
+| `proteincad:ownerQuotas` | **off** | `off` lifts `dailyJobs`, `concurrentJobs` and `machineStarts` for an owner and only an owner. Anything else keeps them, and so does an empty `owners`. The two `global` caps below still apply to everyone |
+| `proteincad:dailyJobs` | **20** | jobs one owner may run per UTC day, while `ownerQuotas` is not `off` |
+| `proteincad:guestDailyJobs` | **0** | jobs one guest may run per UTC day. **0 closes the GPU to guests** |
+| `proteincad:guestGlobalDailyJobs` | **0** | jobs by all guests together, per day |
 | `proteincad:concurrentJobs` | **2** | jobs one person may have queued or running at once |
 | `proteincad:machineStarts` | **5** | times one person may start a machine per day, counted per fleet |
 | `proteincad:globalDailyJobs` | **100** | jobs by everyone together, per day |
 | `proteincad:globalDailyLaunches` | **20** | machine starts by everyone together, per day, counted per fleet |
 | `proteincad:instanceTypes` | **g4dn.xlarge,g6.xlarge** | the cards Start offers; the first is the default |
 | `proteincad:cpuInstanceTypes` | **c7i.2xlarge,c7i.4xlarge** | the machines with no card. *Empty* means there is no second fleet at all |
-| `proteincad:idleMinutes` | **15** | idle minutes before the machine shuts itself down |
-| `proteincad:maxDesigns` | **8** | designs in a single job |
+| `proteincad:idleMinutes` | **20** | idle minutes before the machine shuts itself down |
+| `proteincad:maxDesigns` | **8** | designs in a single job, for everybody who still has personal caps |
+| `proteincad:ownerMaxDesigns` | **64** | the same, for an owner while `ownerQuotas` is `off`; never below `maxDesigns`. A ceiling against typos, not a budget: the one-hour wall is what really bounds a job |
 | `proteincad:accountMb` | **5120** | megabytes of campaigns and settings one owner may keep with their account |
 | `proteincad:guestAccountMb` | **250** | the same, for a guest. Each object is also capped at 25 MB and a campaign at 2000 objects, in `cloud_api.py` |
 | `proteincad:budgetUsd` | **120** | the monthly figure the alert fires against |

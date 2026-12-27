@@ -336,7 +336,7 @@ API — is behind that one gate.
 
 If you would rather stay open, at least add **Security → WAF → Rate limiting
 rules**: path contains `/proteincad/api/design`, 5 requests per minute per IP.
-That plus `PROTEINCAD_MAX_DESIGNS=8` and the 15-minute idle stop bounds the
+That plus `PROTEINCAD_MAX_DESIGNS=8` and the 20-minute idle stop bounds the
 damage to something survivable.
 
 ---
@@ -354,7 +354,7 @@ From a computer that has never touched any of this:
    `starting the GPU instance` → `booting` → `waiting for the worker` →
    `GPU ready` → `running RFdiffusion`. First one takes a couple of minutes.
 5. In the AWS console the GPU box goes `stopped` → `pending` → `running`.
-6. Leave it. Within about fifteen minutes it stops itself, and the panel's
+6. Leave it. Within about twenty minutes it stops itself, and the panel's
    countdown agrees.
 
 Step 6 is the one worth waiting for. Everything else failing costs you an

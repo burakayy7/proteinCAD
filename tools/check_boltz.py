@@ -510,5 +510,490 @@ check("and nothing to predict is a sentence",
       "say what to predict" in str(ask(queue, "remote")))
 agent_tools._goal_of = _goal
 
+# ----------------------------------------------------------- point mutations
+
+from proteincad import mutations                                     # noqa: E402
+
+CAL = (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text()
+CAL_CHAINS = cw.boltz_chains(CAL)["chains"]
+CAL_SEQ = CAL_CHAINS[0]["sequence"]
+CAL_AT = CAL_CHAINS[0]["from"]["numbers"].index(18)            # residue A-18, a LEU
+
+
+def asked(raw, letters=("A",)):
+    return [{k: r[k] for k in ("chain", "number", "insertion", "to")}
+            for r in mutations.parse_mutations(raw, letters)]
+
+
+def says(function, *args, **kwargs):
+    try:
+        function(*args, **kwargs)
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+section("a mutation: what can be written")
+ONE = [{"chain": "A", "number": 45, "insertion": "", "to": "TRP"}]
+for form in ({"A-45": "TRP"}, {"A-45": "w"}, {"A-45": "Trp"}, "A-45-TRP", "A-45-w", "A-45-trp",
+             "A:L45W", "A:Leu45Trp", "A:leu45trp", "L45W", "Leu45Trp", ["A-45-TRP"], [{"A-45": "W"}]):
+    check(f"{form!r} is Trp at A-45", asked(form) == ONE, str(asked(form)))
+check("an insertion code goes after the number, in all four forms",
+      all(asked(form) == [{"chain": "A", "number": 45, "insertion": "B", "to": "TRP"}]
+          for form in ({"A-45B": "W"}, "A-45B-TRP", "A:L45BW", "A:Leu45BTrp")))
+check("a negative number is a number", asked("A--5-W")[0]["number"] == -5
+      and asked("L-5W")[0]["number"] == -5)
+check("several, in a string, a list or an object",
+      [r["number"] for r in asked("A-45-W, A-50-ALA;A-51-G")] == [45, 50, 51]
+      and [r["number"] for r in asked(["A-45-W", {"A-50": "A", "A-51": "G"}])] == [45, 50, 51])
+check("what the writer says it is now is kept, for the structure to check",
+      [r["was"] for r in mutations.parse_mutations("A:L45W", "A")] == ["LEU"]
+      and [r["was"] for r in mutations.parse_mutations("A-45-W", "A")] == [""])
+check("nothing asked is nothing", mutations.parse_mutations(None) == []
+      and mutations.parse_mutations({}) == [] and mutations.parse_mutations("") == [])
+check("with no chain, one protein chain is the chain",
+      mutations.parse_mutations("L45W", ["B"])[0]["chain"] == "B")
+said = says(mutations.parse_mutations, "L45W", ["A", "B"])
+check("but two are not guessed between, and the refusal says which to write",
+      "more than one protein chain (A, B)" in said and "A:L45W" in said, said)
+check("and none is refused", "no protein chain" in says(mutations.parse_mutations, "L45W", []))
+check("an explicit chain is fine whatever else is there", mutations.parse_mutations(
+    "B:L45W", ["A", "B"])[0]["chain"] == "B")
+
+section("a mutation: what is refused, by name")
+for text, needle in (
+        ("A-45-HID", "HID"), ("A-45-HIE", "HIE"), ("A-45-HIP", "HIP"), ("A-45-MSE", "MSE"),
+        ("A-45-SEP", "SEP"), ("A:L45Hid", "protonation"), ("A-45-SEC", "SEC"),
+        ("A-45-X", "unknown residue"), ("L45X", "unknown residue"), ("A-45-Xaa", "unknown"),
+        ("A-45-*", "stop"), ("L45*", "stop"), ("L45stop", "stop"), ("A-45-Ter", "stop"),
+        ("A-45-del", "deletion"), ("L45Del", "deletion"), ("A-45-B", "not one of the 20"),
+        ("A-45-J", "not one of the 20"), ("A-45-Pyl", "not one of the 20")):
+    said = says(mutations.parse_mutations, text, ["A"])
+    check(f"{text} is refused, and the refusal names it", needle.lower() in said.lower()
+          and "20" in said, said[:110])
+check("a deletion given as an object is one too", "deletion" in says(
+    mutations.parse_mutations, {"A-45": "-"}, ["A"]))
+check("a value that is not a residue name is refused", "residue name" in says(
+    mutations.parse_mutations, {"A-45": 5}, ["A"]))
+check("a key that is not a residue is refused", "chain-number" in says(
+    mutations.parse_mutations, {"45": "W"}, ["A"]))
+said = says(mutations.parse_mutations, "bogus", ["A"])
+check("and what is not a mutation says what is", "A-45-TRP" in said and "L45W" in said, said)
+said = says(mutations.parse_mutations, ["A-45-W", {"A-45": "ALA"}], ["A"])
+check("one position twice, even by different forms", "A-45 is given twice" in said, said)
+check("and with a chain that had to be worked out first",
+      "given twice" in says(mutations.parse_mutations, "L45W A-45-ALA", ["A"]))
+check("a request is bounded", "more than a point-mutation job takes" in says(
+    mutations.parse_mutations, {f"A-{n}": "W" for n in range(1, 52)}, ["A"]))
+check("a three-letter code in the wrong place is not guessed at",
+      "not a mutation" in says(mutations.parse_mutations, "Le45W", ["A"]))
+
+section("a mutation: onto the sequences of a real structure")
+
+
+def mutate(raw, pdb=CAL):
+    read = cw.boltz_chains(pdb)["chains"]
+    letters = sorted({c["from"]["chain"] for c in read if c["type"] == "protein"})
+    return read, *mutations.apply_mutations(mutations.parse_mutations(raw, letters), pdb, read)
+
+
+def differ(a, b):
+    return [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+
+
+read, changed, why = mutate("A-18-TRP")
+check("calmodulin A-18 is a leucine, at an index that is not its number",
+      CAL_SEQ[CAL_AT] == "L" and CAL_AT == 14, str(CAL_AT))
+check("Leu to Trp changes the sequence at that index", changed[0]["sequence"][CAL_AT] == "W")
+check("and nowhere else", differ(CAL_SEQ, changed[0]["sequence"]) == [CAL_AT]
+      and len(changed[0]["sequence"]) == len(CAL_SEQ))
+check("the provenance says what, where and from what", why == [
+    {"chain": "A", "number": 18, "insertion": "", "id": "A", "index": CAL_AT,
+     "from": "LEU", "to": "TRP"}], str(why))
+check("the chains it was given are not touched", read[0]["sequence"] == CAL_SEQ)
+check("and the ligand is the same ligand", changed[1] == read[1])
+check("the chain keeps the numbers it came from, so the answer is in the file's own",
+      changed[0]["from"] == read[0]["from"])
+for number in (CAL_CHAINS[0]["from"]["numbers"][0], CAL_CHAINS[0]["from"]["numbers"][-1]):
+    index = CAL_CHAINS[0]["from"]["numbers"].index(number)
+    got = mutate(f"A-{number}-D")[1][0]["sequence"] if CAL_SEQ[index] != "D" else CAL_SEQ
+    check(f"the first and last residues (A-{number}) are reachable",
+          differ(CAL_SEQ, got) == [index] and got[index] == "D")
+several = mutate("A:L18W, A-48-ALA")
+check("two at once change two places", differ(CAL_SEQ, several[1][0]["sequence"])
+      == sorted([CAL_AT, CAL_CHAINS[0]["from"]["numbers"].index(48)])
+      and [w["number"] for w in several[2]] == [18, 48])
+check("with the name and the number the file gives",
+      mutate("A:Leu18Trp")[2] == why and mutate("A:L18W")[2] == why)
+
+for text, needle in (
+        ("A-18-LEU", "that is already the wild-type residue"),
+        ("A:L18L", "that is already the wild-type residue"),
+        ("L18l", "that is already the wild-type residue"),
+        ("A:V18W", "A-18 is LEU in this structure, not VAL: numbering?"),
+        ("A:Val18Trp", "A-18 is LEU in this structure, not VAL: numbering?"),
+        ("A-1-ALA", "A-1 is not in this structure"),
+        ("A-9999-ALA", "A-9999 is not in this structure"),
+        ("A-18B-ALA", "A-18B is not in this structure"),
+        ("Z-18-ALA", "no chain Z"),
+        ("A-149-ALA", "A-149 is CA, an ion"),
+        ("A-153-ALA", "A-153 is EOH, a ligand"),
+        ("A-181-ALA", "A-181 is HOH, a water")):
+    said = says(mutate, text)
+    check(f"{text}: {needle[:60]}", needle in said and "not a protein residue" in said
+          if "ion" in needle or "ligand" in needle or "water" in needle else needle in said, said[:120])
+said = says(mutate, "A-1-ALA")
+check("a residue that is not there says what the chain does cover",
+      "runs 4 to 147" in said, said)
+
+section("a mutation: a structure with a gap, insertion codes and odd residues")
+
+
+def relabel(pdb, chain, table):
+    """Residue numbers and insertion codes rewritten: {old number: (new number, code)}."""
+    out = []
+    for line in pdb.splitlines():
+        if line.startswith(("ATOM", "HETATM")) and line[21] == chain \
+                and int(line[22:26]) in table:
+            number, code = table[int(line[22:26])]
+            line = f"{line[:22]}{number:4d}{code or ' '}{line[27:]}"
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def without(pdb, chain, numbers):
+    return "\n".join(l for l in pdb.splitlines() if not (
+        l.startswith("ATOM") and l[21] == chain and int(l[22:26]) in numbers)) + "\n"
+
+
+# Chain A: residues 1-14 | gap | 19-40, and 26 and 27 are 25A and 25B.
+ORIGINAL = sequence(N["A"], 0)
+GAPS = relabel(without(TWO, "A", {15, 16, 17, 18}), "A", {26: (25, "A"), 27: (25, "B")})
+pieces = [c for c in cw.boltz_chains(GAPS)["chains"] if c["from"]["chain"] == "A"]
+check("the fixture is two pieces, 14 and 22 residues, with 25 three times",
+      [len(c["sequence"]) for c in pieces] == [14, 22]
+      and pieces[1]["from"]["numbers"].count(25) == 3, str([len(c["sequence"]) for c in pieces]))
+
+
+def where(raw):
+    read, new, why = mutate(raw, GAPS)
+    at = [i for i, (a, b) in enumerate(zip(read, new)) if a is not b]
+    return read, new, why, at
+
+
+for text, original, piece, index in (
+        ("A-14-W", 14, 0, 13), ("A-19-W", 19, 1, 0), ("A-24-W", 24, 1, 5),
+        ("A-25-W", 25, 1, 6), ("A-25A-W", 26, 1, 7), ("A-25B-W", 27, 1, 8),
+        ("A-28-W", 28, 1, 9), ("A-40-W", 40, 1, 21)):
+    read, new, why, at = where(text)
+    check(f"{text} is residue {original} of the original: piece {piece}, index {index}",
+          at == [piece] and why[0]["id"] == read[piece]["id"] and why[0]["index"] == index
+          and differ(read[piece]["sequence"], new[piece]["sequence"]) == [index]
+          and new[piece]["sequence"][index] == "W"
+          and read[piece]["sequence"][index] == ORIGINAL[original - 1],
+          f"{why}")
+check("the number it has is the one it is given, insertion code and all",
+      where("A-25A-W")[2][0]["number"] == 25 and where("A-25A-W")[2][0]["insertion"] == "A")
+check("a number that is not in the structure because it was cropped away is refused",
+      "A-16 is not in this structure" in says(mutate, "A-16-W", GAPS))
+said = says(mutate, "A-26-W", GAPS)
+check("and so is one that is now an insertion code", "A-26 is not in this structure" in said, said)
+said = says(mutate, "A-25C-W", GAPS)
+check("one that has no such code says so", "has no insertion code C: write A-25" in said, said)
+said = says(mutate, "A-25-W", relabel(without(TWO, "A", {25}), "A", {26: (25, "A"), 27: (25, "B")}))
+check("a number with codes only says which to write", "A-25 is not in this structure" in said
+      and "insertion code: write A-25A or A-25B" in said, said)
+
+odd_pdb = "\n".join(
+    l[:17] + "SEP" + l[20:] if l.startswith("ATOM") and l[21] == "A" and int(l[22:26]) == 5
+    else l[:17] + "HID" + l[20:] if l.startswith("ATOM") and l[21] == "A" and int(l[22:26]) == 6
+    else l[:17] + "MSE" + l[20:] if l.startswith("ATOM") and l[21] == "A" and int(l[22:26]) == 7
+    else l for l in TWO.splitlines()) + "\n"
+check("a modified residue has no wild type to mutate from",
+      "SEP in this structure, which is not one of the 20" in says(mutate, "A-5-W", odd_pdb))
+read, new, why = mutate("A-6-ALA", odd_pdb)
+check("a histidine under another name is a histidine", why[0]["from"] == "HIS"
+      and new[0]["sequence"][5] == "A" and read[0]["sequence"][5] == "H")
+check("and is already one", "already the wild-type" in says(mutate, "A-6-HIS", odd_pdb))
+check("a methionine that is selenomethionine is a methionine",
+      mutate("A-7-LEU", odd_pdb)[2][0]["from"] == "MET"
+      and "already the wild-type" in says(mutate, "A-7-M", odd_pdb))
+check("a stated wild type of the same residue under another name is right",
+      mutate("A:His6Ala", odd_pdb)[2][0]["from"] == "HIS")
+
+DNA = TWO.replace("END\n", "\n".join(
+    cw.pdb_atom(9100 + i, "HETATM", atom, "DT", "B", 900, (20.0 + i, 5.0, 5.0), element=atom[0])
+    for i, atom in enumerate(("P", "O5'", "C5'", "C4'"))) + "\nEND\n")
+said = says(mutate, "B-900-ALA", DNA)
+check("a nucleotide is not a protein residue", "B-900 is DT, a nucleotide" in said, said)
+
+SAME = []
+for line in TWO.splitlines():
+    SAME.append(line)
+    if line.startswith("ATOM") and line[21] == "A" and int(line[22:26]) == 3:
+        SAME.append(line[:17] + "SER" + line[20:])
+said = says(mutate, "A-3-W", "\n".join(SAME) + "\n")
+check("two residue types at one position are not guessed between",
+      "A-3 is more than one residue" in said, said)
+
+section("a mutation: the job it makes")
+base = design.build_predict_spec_for_text(CAL, "cal.pdb", {})
+spec = design.build_predict_spec_for_text(CAL, "cal.pdb", {"mutate": "L18W", "group": "cam-1"})
+check("it is a job for the mutant sequence, and for nothing else",
+      differ(base["chains"][0]["sequence"], spec["chains"][0]["sequence"]) == [CAL_AT]
+      and spec["chains"][0]["sequence"][CAL_AT] == "W"
+      and [c for c in spec["chains"][1:]] == base["chains"][1:])
+check("compared with the structure as it is, not as it was changed",
+      spec["reference"] == base["reference"]
+      and "LEU" in spec["reference"]["pdb"] and cw.boltz_chains(
+          spec["reference"]["pdb"])["chains"][0]["sequence"] == CAL_SEQ)
+check("and it says where, in the spec the queue carries",
+      spec["source"] == {"file": "cal.pdb", "group": "cam-1", "mutations": [
+          {"chain": "A", "number": 18, "insertion": "", "id": "A", "index": CAL_AT,
+           "from": "LEU", "to": "TRP"}]}, str(spec["source"]))
+check("named for the change", spec["name"] == "cal.pdb-L18W", spec["name"])
+check("with a note a reader cannot miss that the reference is the original",
+      any("A-18 LEU->TRP: the model was asked for this sequence" in n
+          and "the reference is the unmutated structure" in n and "distance from the original" in n
+          for n in spec["notes"]), str(spec["notes"])[:90])
+check("and that a predicted mutant is not an energy or an affinity",
+      any("not a stability change, an affinity or an effect on function" in n
+          for n in spec["notes"]))
+check("and, with no seed, that a wild type run with another is not a comparison",
+      any("No seed was given" in n and "same `seed`" in n for n in spec["notes"]))
+_seeded = design.build_predict_spec_for_text(CAL, "cal.pdb", {"mutate": "L18W", "seed": 7})
+check("a seed given is a seed shared, so there is nothing to say",
+      not any("No seed" in n for n in _seeded["notes"]) and _seeded["run"]["seed"] == 7
+      and design.build_predict_spec_for_text(CAL, "cal.pdb", {"seed": 7})["run"]["seed"] == 7)
+check("every form asks for the same job",
+      all(design.build_predict_spec_for_text(CAL, "cal.pdb", {"mutate": form})["source"][
+          "mutations"] == spec["source"]["mutations"]
+          for form in ({"A-18": "TRP"}, "A-18-TRP", "A:L18W", "A:Leu18Trp", "L18W")))
+check("it is a job the validator and the queue's far side take",
+      design.validate_spec(json.loads(json.dumps(spec)))["source"] == spec["source"])
+check("named, in a structure of two chains, with the chain",
+      design.build_predict_spec_for_text(TWO, "two.pdb", {"mutate": "B-3-W"})["name"]
+      == "two.pdb-B.W3W".replace("W3W", f"{sequence(N['B'], 1)[2]}3W"))
+many = design.build_predict_spec_for_text(
+    CAL, "cal.pdb", {"mutate": "A-18-W A-48-A A-5-G A-6-G A-7-G"})
+check("and a long list is a short name", many["name"].endswith("_2more") and len(many["name"]) < 60,
+      many["name"])
+
+unchanged = {"version", "kind", "predictor", "mode", "model", "name", "chains", "binder",
+             "reference", "notes", "source", "run"}
+for options in ({}, {"mutate": None}, {"mutate": {}}, {"mutate": ""}, {"mutate": []},
+                {"group": ""}, {"group": None}):
+    plain = design.build_predict_spec_for_text(CAL, "cal.pdb", options)
+    check(f"a job asking for no mutation is the job it always was ({options})",
+          json.dumps(plain) == json.dumps(base) and plain["source"] == {"file": "cal.pdb"}
+          and plain["name"] == "cal.pdb" and set(plain) <= unchanged
+          and not plain.get("notes"))
+check("with a group alone it is still the wild type, labelled",
+      design.build_predict_spec_for_text(CAL, "cal.pdb", {"group": "cam-1"})["source"]
+      == {"file": "cal.pdb", "group": "cam-1"}
+      and design.build_predict_spec_for_text(CAL, "cal.pdb", {"group": "cam-1"})["chains"]
+      == base["chains"])
+for bad in ("has space", "a" * 65, "semi;colon", 5, ["x"], "../x"):
+    check(f"a group of {str(bad)[:12]!r} is refused", "group is a label" in says(
+        design.build_predict_spec_for_text, CAL, "cal.pdb", {"group": bad}))
+check("and typed chains can be grouped too",
+      design.build_predict_spec_for_entities(TYPED, "t", {"group": "g_1.x-y"})["source"]
+      == {"file": "t", "group": "g_1.x-y"})
+
+said = says(design.build_predict_spec_for_text, CAL, "cal.pdb", {"mutate": "A-18-HID"})
+check("a bad mutation is refused with its reason, as `mutate`", said.startswith("mutate: ")
+      and "HID" in said, said[:90])
+check("a chain that is not being predicted is refused by name",
+      "B-3 is on chain B, which is not among the chains being predicted (A)" in says(
+          design.build_predict_spec_for_text, TWO, "two.pdb", {"chains": "A", "mutate": "B-3-W"}),
+      says(design.build_predict_spec_for_text, TWO, "two.pdb", {"chains": "A", "mutate": "B-3-W"}))
+check("no chain, two chains: refused, and which to write",
+      "write the chain" in says(design.build_predict_spec_for_text, TWO, "two.pdb",
+                                {"mutate": "L3W"}))
+said = says(design.build_predict_spec_for_entities, TYPED, "t", {"mutate": "A-3-W"})
+check("typed chains have no residue numbers to mutate, and say so", "no structure here" in said, said)
+said = says(design.build_predict_spec_for_text, CAL, "cal.pdb", {
+    "mutate": "L18W", "msa": {"A": ">q\n" + CAL_SEQ + "\n"}})
+check("an alignment of the wild type is not passed off as the mutant's",
+      "has an alignment, whose first sequence is the wild type's" in said, said)
+check("but one for a chain nothing was changed in is fine",
+      design.build_predict_spec_for_text(TWO, "two.pdb", {
+          "mutate": "A-3-W", "msa": {"B": ">q\n" + sequence(N["B"], 1) + "\n"}})["chains"][1]["msa"])
+check("a binder and a mutation go together",
+      design.build_predict_spec_for_text(TWO, "two.pdb", {"mutate": "B-3-W", "binder": "B"})[
+          "binder"] == ["B"])
+check("and the target is untouched when the binder is mutated",
+      design.build_predict_spec_for_text(TWO, "two.pdb", {"mutate": "B-3-W"})["chains"][0]
+      == design.build_predict_spec_for_text(TWO, "two.pdb", {})["chains"][0])
+
+
+class Design:
+    """A finished design on disk, as much of a job as `build_predict_spec` reads."""
+
+    id = 3
+    spec = {"kind": "predict", "model": "mock"}
+    designs = [{"name": "boltz_01"}]
+
+    def __init__(self, path):
+        self.path = path
+
+    def design_path(self, index):
+        return self.path
+
+
+_file = TEMP / "design.pdb"
+_file.write_text(TWO)
+mine = design.build_predict_spec(Design(_file), 0, {"mutate": "B-3-W", "group": "d"})
+check("a design this deployment made can be mutated and predicted too",
+      mine["source"]["job"] == 3 and mine["source"]["design"] == 0
+      and mine["source"]["mutations"][0]["to"] == "TRP" and mine["source"]["group"] == "d"
+      and mine["chains"][1]["sequence"][2] == "W", str(mine["source"]))
+
+section("a mutation: refused again where it is read, if it lies")
+
+
+def lying(change):
+    copy = json.loads(json.dumps(spec))
+    change(copy)
+    return says(design.validate_spec, copy)
+
+
+check("an honest one is accepted", design.validate_spec(json.loads(json.dumps(spec))))
+for label, change, needle in (
+        ("a wild type that is not the structure's",
+         lambda s: s["source"]["mutations"][0].update({"from": "VAL"}), "has LEU there"),
+        ("a residue it did not change to",
+         lambda s: s["source"]["mutations"][0].update({"to": "ALA"}), "has LEU there"),
+        ("a number that is not that residue's",
+         lambda s: s["source"]["mutations"][0].update({"number": 19}), "is not where that residue"),
+        ("an index that is somewhere else",
+         lambda s: s["source"]["mutations"][0].update({"index": CAL_AT + 1}),
+         "is not where that residue"),
+        ("a chain it is not a piece of",
+         lambda s: s["source"]["mutations"][0].update({"id": "B"}), "not a piece of structure"),
+        ("a change that was not made",
+         lambda s: s["chains"][0].update({"sequence": CAL_SEQ}), "nothing was changed"),
+        ("a second change nobody listed",
+         lambda s: s["chains"][0].update({"sequence": s["chains"][0]["sequence"][:40] + "W"
+                                          + s["chains"][0]["sequence"][41:]}),
+         "does not say so"),
+        ("a change to itself",
+         lambda s: s["source"]["mutations"][0].update({"to": "LEU"}), "to itself"),
+        ("a field it should not have",
+         lambda s: s["source"]["mutations"][0].update({"extra": 1}), "is {chain"),
+        ("a residue that is not one of the 20",
+         lambda s: s["source"]["mutations"][0].update({"to": "HID"}), "not what it should be"),
+        ("a number that is a string",
+         lambda s: s["source"]["mutations"][0].update({"number": "18"}), "not what it should be"),
+        ("the same position twice",
+         lambda s: s["source"]["mutations"].append(dict(s["source"]["mutations"][0])),
+         "same position"),
+        ("no structure to be a mutant of",
+         lambda s: s.pop("reference"), "carries none"),
+        ("a list that is not a list",
+         lambda s: s["source"].update({"mutations": {"A-18": "TRP"}}), "must be a list"),
+        ("a group that is not a label",
+         lambda s: s["source"].update({"group": "no good"}), "group is a label")):
+    said = lying(change)
+    check(f"{label} is refused", needle in said, said[:140])
+check("a spec that claims nothing is not examined for it", design.validate_spec(
+    json.loads(json.dumps(base)))["source"] == {"file": "cal.pdb"})
+empty = json.loads(json.dumps(spec))
+empty["source"]["mutations"] = []
+check("and an empty list claims nothing", design.validate_spec(empty))
+
+section("a mutation: what the unchanged worker makes of it")
+geometry({c: [list(p) for p in points] for c, points in cw.traces(cw.atom_lines(TWO)).items()})
+wild = design.validate_spec(design.build_predict_spec_for_text(TWO, "two.pdb", {"binder": "B"}))
+mutant = design.validate_spec(design.build_predict_spec_for_text(
+    TWO, "two.pdb", {"binder": "B", "mutate": "A-10-W B-3-W", "group": "p"}))
+there, here = run(wild), run(mutant)
+check("the mutant is predicted, from the sequence it was changed to",
+      bool(here["designs"]) and not here["error"], here["error"])
+
+
+def residues(pdb):
+    return {(l[21], int(l[22:26])): l[17:20] for l in cw.atom_lines(pdb) if l[12:16] == " CA "}
+
+
+was, now = residues(there["designs"][0]["pdb"]), residues(here["designs"][0]["pdb"])
+check("it comes back changed at those residues, in the numbers of the file, and nowhere else",
+      sorted(k for k in was if was[k] != now[k]) == [("A", 10), ("B", 3)]
+      and now[("A", 10)] == "TRP" and now[("B", 3)] == "TRP", str(
+          sorted(k for k in was if was[k] != now[k])))
+mine = here["designs"][0]["metrics"]
+check("it is compared with the original, and the distance is reported",
+      mine["rmsd_to_reference"] < 0.05 and mine["target_rmsd"] < 0.05 and mine["pose_rmsd"] < 0.05,
+      str({k: mine.get(k) for k in ("rmsd_to_reference", "target_rmsd", "pose_rmsd")}))
+
+# Two identical copies, one of them changed: the worker pairs a prediction with
+# its reference by chain letter and residue count -- a letter of the sequence is
+# never compared -- and groups copies as interchangeable by identical sequence,
+# which a mutant of one copy is no longer.
+_copy = [cw.with_coordinates(l[:21] + "B" + l[22:], [v + 25 for v in cw.coordinates(l)])
+         for l in cw.atom_lines(PAIR)]
+HOMO = threaded(cw.stack_pdb(list(cw.atom_lines(PAIR)), _copy),
+                {"A": sequence(40, 11), "B": sequence(40, 11)})
+geometry({c: [list(p) for p in points] for c, points in cw.traces(cw.atom_lines(HOMO)).items()})
+dimer = design.validate_spec(design.build_predict_spec_for_text(HOMO, "dimer.pdb", {}))
+twisted = design.validate_spec(design.build_predict_spec_for_text(
+    HOMO, "dimer.pdb", {"mutate": "A-7-W"}))
+check("two identical copies are interchangeable to the worker, and a mutant of one is not",
+      cw.same_sequence_groups(dimer["chains"]) == [["A", "B"]]
+      and cw.same_sequence_groups(twisted["chains"]) == [])
+first = run(twisted)["designs"][0]
+check("and the mutant still comes back paired with the original, chain for chain",
+      first["metrics"]["rmsd_to_reference"] < 0.05 and residues(first["pdb"])[("A", 7)] == "TRP"
+      and residues(first["pdb"])[("B", 7)] == residues(run(dimer)["designs"][0]["pdb"])[("B", 7)],
+      str(first["metrics"].get("rmsd_to_reference")))
+check("a mutation that is the same in both copies keeps them interchangeable",
+      cw.same_sequence_groups(design.build_predict_spec_for_text(
+          HOMO, "dimer.pdb", {"mutate": "A-7-W B-7-W"})["chains"]) == [["A", "B"]])
+
+section("a mutation: the mock, and the agent's tool")
+held = Job()
+mock.run(mutant, held)
+check("the mock takes a mutant like any other job, and still predicts nothing",
+      held.designs and held.designs[0][2]["placeholder"])
+check("the tool's arguments reach the one options object",
+      agent_tools._predict_options(None, {"mutate": "L18W", "group": "g"})
+      == {"mutate": "L18W", "group": "g"}
+      and agent_tools._predict_options(None, {"mutate": {"A-18": "TRP"}})
+      == {"mutate": {"A-18": "TRP"}}
+      and agent_tools._predict_options(None, {"mutate": "", "group": None}) == {})
+_text, _placeholder = agent_tools._text, agent_tools._refuse_placeholder_input
+agent_tools._text = lambda context, name: CAL
+agent_tools._refuse_placeholder_input = lambda context, *names: None
+agent_tools._goal_of = lambda _: "design a real binder"
+try:
+    queue = Queue("mock", "remote")
+    # The tool sends the wild type with its mutant (the pair is what compare_mutant reads), so one
+    # call queues two jobs, the mutant first. `group` is not an argument the model can set: the
+    # tool draws it, so a `group` passed here is ignored.
+    said = ask(queue, "remote", file="cal.pdb", mutate="L18W", group="pair-1")
+    mutant_spec, wild_spec = (queue.sent + [{}, {}])[:2]
+    check("asked for by the tool, a pair is queued: the mutant first, then its wild type",
+          isinstance(said, dict) and len(queue.sent) == 2
+          and mutant_spec.get("source", {}).get("mutations", [{}])[0].get("to") == "TRP"
+          and not wild_spec.get("source", {}).get("mutations"), str(said)[:120])
+    check("the pair shares one non-zero seed, one sample count and one group the tool drew",
+          len(queue.sent) == 2
+          and mutant_spec["run"].get("seed") and mutant_spec["run"]["seed"] == wild_spec["run"].get("seed")
+          and mutant_spec["run"]["numDesigns"] == wild_spec["run"]["numDesigns"] >= 2
+          and mutant_spec["source"]["group"] == wild_spec["source"]["group"]
+          and mutant_spec["source"]["group"] not in ("", "pair-1"),
+          f"{mutant_spec.get('run')} / {wild_spec.get('run')}")
+    check("and the reply carries the note that it is not an energy",
+          isinstance(said, dict) and any("A-18 LEU->TRP" in n for n in said["notes"]))
+    queued = len(queue.sent)
+    check("a refusal is the tool's, with the reason", "already the wild-type residue" in str(
+        ask(queue, "remote", file="cal.pdb", mutate="A-18-LEU")))
+    check("typed chains cannot be mutated, and the tool says why", "needs a workspace `file`" in str(
+        ask(queue, "remote", entities=TYPED, mutate="A-3-W")))
+    check("nothing was queued by a refusal", len(queue.sent) == queued, f"{queued} -> {len(queue.sent)}")
+finally:
+    agent_tools._text, agent_tools._refuse_placeholder_input = _text, _placeholder
+    agent_tools._goal_of = _goal
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

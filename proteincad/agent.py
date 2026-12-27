@@ -41,6 +41,7 @@ until somebody presses Approve. The budget is a hard stop, not a hint.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -50,7 +51,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import agent_tools, headless, llm
+from . import agent_tools, compaction, headless, llm, skills
 from .agent_tools import NeedsApproval, ToolContext, ToolError
 
 # States a campaign can be in. The browser renders each one differently, so
@@ -81,7 +82,7 @@ BUDGET = {"turns": 40, "tool_calls": 240, "gpu_jobs": 12}
 # A reply big enough to be a structure file is not a tool result, it is a file.
 # Tool results are what the model reads, and reading 46 kB of PDB teaches it
 # nothing it cannot get from `measure_structure`.
-MAX_RESULT_CHARS = 24_000
+MAX_RESULT_CHARS = compaction.MAX_RESULT_CHARS
 
 # How much coordinate data the viewer may hand a new campaign. Generous enough
 # for a whole screen of motors, bounded so a browser cannot fill the disk.
@@ -134,6 +135,68 @@ ASKS_LEAVE = re.compile(
     r"with your (approval|permission|go-ahead))\b", re.I)
 
 
+# ------------------------------------------------------- repeated refusals
+#
+# 30 Nov: one campaign sent the same `submit_design` fifteen times, and every
+# one was refused with the same sentence, until the turn budget ended it. Each
+# repeat cost a whole model turn -- the instructions, the tools and the thread,
+# some 60k tokens or more -- to be told again what the first answer already
+# said. The budget counts turns, tool calls and GPU jobs, and none of them can
+# tell a campaign that is working from one that is going nowhere.
+#
+# So the loop remembers what it has refused. Identical means the same tool, the
+# same arguments and the same refusal: a call whose answer changed is a call
+# the world changed under, and starts again. Counted per exchange, so a
+# person's message gives it a clean slate, and cleared by a success.
+#
+#     2nd   run it, and say on the answer that this was the second time
+#     3rd   do not run it; the answer is the one it has already got, and says so
+#     4th   the model has not read the answer: stop, and hand it to the person
+#
+# Nothing here judges a call. A refusal that the model changes in any way, or
+# that a different answer follows, is never counted against it. The text lives
+# here and in web/src/agent/loop.js, word for word, because a check test
+# compares them.
+REPEAT_NOTE_AT = 2
+REPEAT_SKIP_AT = 3
+REPEAT_STOP_AT = 4
+
+
+def repeat_note(count: int) -> str:
+    """What the answer says when an identical call is refused again and run."""
+    return (f"[proteinCAD] This exact call has now been refused {count} times with this "
+            "same answer. Sending it again cannot change it: read the refusal, change "
+            "what you send, or use another route.")
+
+
+def repeat_skipped(count: int) -> str:
+    """What the answer says when an identical call is not run again."""
+    ending = ("This campaign is stopped for the person to decide."
+              if count >= REPEAT_STOP_AT else
+              "One more identical call stops this campaign for them.")
+    return (f"[proteinCAD] Not run. This exact call was refused {count - 1} times with "
+            "the answer above, and a call does not get a different answer by being "
+            "sent again. Change the arguments, use another tool, or stop and tell the "
+            f"person what is blocking you. {ending}")
+
+
+def repeat_stopped(name: str, count: int) -> str:
+    """Why the campaign stopped, for the person."""
+    return (f"the agent sent the same `{name}` call {count} times and it was refused the "
+            "same way each time. Read the refusal in the record; say what to change, "
+            "or what route to take, and it carries on.")
+
+
+def refusal_key(name: str, arguments: dict) -> str:
+    """The call, whatever order its arguments were written in.
+
+    A digest rather than the arguments: a fold job's are kilobytes, and this is
+    kept in the campaign file for as long as the exchange lasts.
+    """
+    text = json.dumps(arguments, sort_keys=True, default=str, separators=(",", ":"))
+    return f"{name}|{len(text)}|{hashlib.sha1(text.encode()).hexdigest()[:16]}"
+
+
 def _stop_check_for(state: dict, text: str) -> str:
     """The note to push back with, or "" when this turn really is the end.
 
@@ -173,10 +236,38 @@ def _instructions() -> str:
             raise RuntimeError(
                 f"the agent's instructions are missing: {path} could not be read "
                 f"({error}). It ships with web/; restore it from git.") from error
+        # The playbook list goes on the end, once, with the rest: it is part of
+        # the prefix a provider caches, so it must not change under a campaign.
+        _INSTRUCTIONS = skills.instructions_with_skills(_INSTRUCTIONS).strip()
     return _INSTRUCTIONS
 
 
 _INSTRUCTIONS: str | None = None
+
+
+def preload_skills(campaign, text: str, *, queue: bool) -> list:
+    """Put the playbooks a piece of text asks for in front of the model, once each.
+
+    Called with the goal when a campaign starts and with each thing the person
+    says afterwards, so "now make it hinge on calcium" brings the hinge playbook
+    in at the moment the work turns into one. Logged as its own event, for the
+    same reason a stop-check nudge is: the person reading the campaign can see
+    which procedure it was handed, and a replay from the log hands it again.
+    `queue` is for a campaign the provider already holds a thread for, where only
+    what is new is sent; at the start there is nothing yet to queue behind.
+    """
+    seen = campaign.state.setdefault("skills", [])
+    names = skills.match(text, exclude=seen)
+    prompt = skills.preload_prompt(names)
+    if not prompt:
+        return []
+    seen.extend(names)
+    campaign.append({"type": "skills", "names": names,
+                     "text": "playbooks loaded for this: " + ", ".join(names),
+                     "prompt": prompt})
+    if queue:
+        campaign.state.setdefault("unsent", []).append(llm.user_message(prompt))
+    return names
 
 
 class Campaign:
@@ -191,6 +282,10 @@ class Campaign:
         self.state = state
         self.lock = threading.Lock()
         self._seq = state.get("events", 0)
+        # Set by `AgentStore.delete` before the folder goes. A thread that is
+        # still stepping this record -- stalled in a model call, say -- finds
+        # every write below a no-op rather than rebuilding the folder.
+        self.deleted = False
 
     # ---------------------------------------------------------------- making
 
@@ -213,6 +308,8 @@ class Campaign:
             "budget": {**BUDGET, **(budget or {})},
             "spent": {"turns": 0, "tool_calls": 0, "gpu_jobs": 0, "searches": 0},
             "usage": {"input": 0, "output": 0, "total": 0, "cached": 0, "reasoning": 0},
+            # Where the conversation was folded, once it has been: see compaction.py.
+            "compaction": None,
             # The provider's copy of the thread. An optimisation: when it is
             # gone, the transcript below is replayed instead.
             "response_id": "",
@@ -254,6 +351,7 @@ class Campaign:
         campaign = cls(directory, state)
         campaign.save()
         campaign.append({"type": "goal", "text": goal})
+        preload_skills(campaign, goal, queue=False)
         if scene:
             campaign.append({"type": "scene", "scene": scene})
             campaign.state["scene"] = {"at": time.time(), "scene": scene}
@@ -341,6 +439,8 @@ class Campaign:
         return campaign
 
     def save(self) -> None:
+        if self.deleted:
+            return
         self.state["updated"] = time.time()
         self.state["events"] = self._seq
         path = self.dir / "campaign.json"
@@ -361,6 +461,8 @@ class Campaign:
             return None
 
     def save_thread(self, thread: dict) -> None:
+        if self.deleted:
+            return
         path = self.dir / "thread.json"
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(thread))
@@ -374,6 +476,8 @@ class Campaign:
         with self.lock:
             self._seq += 1
             event = {"seq": self._seq, "at": time.time(), **event}
+            if self.deleted:
+                return event
             with (self.dir / "events.ndjson").open("a") as handle:
                 handle.write(json.dumps(event, default=str) + "\n")
             self.state["events"] = self._seq
@@ -397,6 +501,8 @@ class Campaign:
     # ------------------------------------------------------------ the record
 
     def add_note(self, kind: str, text: str) -> None:
+        if self.deleted:
+            return
         stamp = time.strftime("%Y-%m-%d %H:%M")
         with (self.dir / "notes.md").open("a") as handle:
             handle.write(f"\n## {kind} · {stamp}\n\n{text}\n")
@@ -447,6 +553,7 @@ class Campaign:
     def write_file(self, name: str, text: str) -> Path:
         path = (self.dir / "files" / name).resolve()
         self._inside(path, self.dir / "files")
+        self._not_deleted()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         return path
@@ -462,6 +569,7 @@ class Campaign:
         """
         path = (self.dir / "files" / name).resolve()
         self._inside(path, self.dir / "files")
+        self._not_deleted()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
@@ -479,6 +587,7 @@ class Campaign:
     def add_artifact(self, name: str, text: str, meta: dict) -> dict:
         path = (self.dir / "artifacts" / name).resolve()
         self._inside(path, self.dir / "artifacts")
+        self._not_deleted()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         record = {
@@ -534,6 +643,11 @@ class Campaign:
         self._inside(path, self.dir / "artifacts")
         return path
 
+    def _not_deleted(self) -> None:
+        """A tool still running when its campaign was deleted writes nothing."""
+        if self.deleted:
+            raise ToolError("this campaign was deleted, so nothing was written")
+
     def _inside(self, path: Path, root: Path) -> None:
         """The model names these files, so this is the boundary that holds.
 
@@ -550,9 +664,16 @@ class Campaign:
 
     @property
     def cancelled(self) -> bool:
-        return self.state.get("status") == CANCELLED
+        # Three ways to be stopped, because the status word alone is not enough:
+        # a thread that was inside a model call when Stop was pressed sets
+        # `running` again the moment the reply comes back, and a Stop that the
+        # loop can undo is not a Stop. `cancel_requested` is the one it does not
+        # touch; `deleted` is a campaign whose folder is gone.
+        return (self.deleted or bool(self.state.get("cancel_requested"))
+                or self.state.get("status") == CANCELLED)
 
     def cancel(self) -> None:
+        self.state["cancel_requested"] = True
         self.state["status"] = CANCELLED
         self.state["pending"] = None
         self.save()
@@ -574,7 +695,8 @@ class Campaign:
         # this every second and a half, and the scene is the largest thing in
         # the state -- a sequence for every chain on screen. The panel already
         # knows what is on screen; it is the one that sent it.
-        state = {k: v for k, v in self.state.items() if k not in ("batch", "scene")}
+        state = {k: v for k, v in self.state.items()
+                 if k not in ("batch", "scene", "refusals")}
         state["waiting_on"] = len([c for c in self.state.get("batch", [])
                                    if "output" not in c])
         # The workspace, so what the agent has built is visible even before it
@@ -649,6 +771,12 @@ class Agent:
         if state.get("thread_model") not in (None, self.model.settings.model):
             state["response_id"] = ""
 
+        self._maybe_compact()
+
+        # What this turn takes off the queue, kept so that a turn that is stopped
+        # before its reply lands can put it back: the next one still owes the
+        # model those answers.
+        taken = list(state.get("unsent") or [])
         items = self._input_items()
         if not items and state.get("response_id"):
             # Nothing new to say and the thread is where we left it: the turn
@@ -689,6 +817,18 @@ class Agent:
                 effort=effort,
             )
 
+        if self.campaign.cancelled:
+            # Stopped while the model was answering. The reply is dropped -- acting
+            # on it is the one thing Stop was pressed to prevent -- and the thread
+            # is left where it was, with what this turn took back in the queue.
+            # The status goes back to `cancelled` because this turn set it to
+            # `thinking` after the stop had already set it.
+            state["unsent"] = taken + list(state.get("unsent") or [])
+            if not self.campaign.deleted:
+                state["status"] = CANCELLED
+            self.campaign.save()
+            return False
+
         if reply.get("thread"):
             self.campaign.save_thread(reply["thread"])
         state["response_id"] = reply["id"] if reply.get("stored") else ""
@@ -697,6 +837,9 @@ class Agent:
         state["spent"]["searches"] = int(state["spent"].get("searches", 0)) + reply["searches"]
         for key, value in reply["usage"].items():
             state["usage"][key] = int(state["usage"].get(key, 0)) + int(value)
+        # What this turn read, and when: the two numbers `_maybe_compact` weighs.
+        state["last_input"] = int(reply["usage"].get("input", 0))
+        state["last_turn_at"] = time.time()
         self.campaign.save()
 
         for note in reply.get("notices") or []:
@@ -759,6 +902,18 @@ class Agent:
                 self._answer(call, {"error": arguments}, ok=False)
                 continue
 
+            # An identical call that has been refused twice with the same answer
+            # is not run a third time: see REPEATED REFUSALS above.
+            key = refusal_key(name, arguments)
+            seen = (state.get("refusals") or {}).get(key) or {}
+            if int(seen.get("n", 0)) >= REPEAT_SKIP_AT - 1:
+                seen["n"] = count = int(seen["n"]) + 1
+                self._answer(call, {"error": seen["error"],
+                                    "repeated": repeat_skipped(count)}, ok=False)
+                if count >= REPEAT_STOP_AT:
+                    state["stuck"] = repeat_stopped(name, count)
+                continue
+
             context = self._tool_context()
             cost = agent_tools.cost_of(context, name, arguments)
 
@@ -781,19 +936,24 @@ class Agent:
                 self._block(f"{gate.tool} needs your approval: {gate.why}")
                 return False
             except (ToolError, headless.HeadlessError) as error:
-                self._answer(call, {"error": str(error)}, ok=False)
+                self._refused(call, key, str(error))
                 continue
             except Exception as error:
                 # A tool raising something unplanned is this code's bug, but
                 # the campaign should not die of it: the model is told, and the
                 # type is in the record for whoever reads it later.
-                self._answer(call, {"error": f"{type(error).__name__}: {error}"}, ok=False)
+                self._refused(call, key, f"{type(error).__name__}: {error}")
                 continue
 
             # Only a call that actually ran counts as GPU work. A failed one
             # still counts as a tool call -- see `_answer`.
-            if cost == "gpu":
-                state["spent"]["gpu_jobs"] = int(state["spent"].get("gpu_jobs", 0)) + 1
+            if cost in ("gpu", "long"):
+                # "long" is the person's laptop, not money: it is spent the same way, one
+                # approval per run, but it is not a GPU job and does not count as one.
+                if cost == "gpu":
+                    # One job, except a wild type sent with its mutant: two jobs, one click.
+                    state["spent"]["gpu_jobs"] = (int(state["spent"].get("gpu_jobs", 0))
+                                                  + agent_tools.gpu_jobs_in(name, arguments))
                 # An approval pays for one run. It used to stay in the list for good,
                 # so a model that issued the same submission twice in one turn was
                 # asked once and billed twice, the second time with nobody shown it.
@@ -802,6 +962,7 @@ class Agent:
                 spent = agent_tools.approval_key(name, arguments)
                 state["approved"] = [key for key in state.get("approved", []) if key != spent]
             self._remember(name, result)
+            (state.get("refusals") or {}).pop(key, None)
             self._answer(call, result, ok=True)
 
         # Everything answered. The outputs become the next turn's input, ahead
@@ -809,6 +970,15 @@ class Agent:
         state["unsent"] = [llm.function_output(call["call_id"], call["output"])
                            for call in state.get("batch", [])] + list(state.get("unsent") or [])
         state["batch"] = []
+        stuck = state.pop("stuck", "")
+        if stuck:
+            # Every call in the batch has its answer by now, so the person's
+            # reply picks up exactly here. The count starts again: whoever
+            # carries it on has said it should be tried.
+            state["refusals"] = {}
+            self.campaign.save()
+            self._block(stuck)
+            return False
         self.campaign.save()
         return True
 
@@ -841,6 +1011,20 @@ class Agent:
             scans = state.setdefault("scans", [])
             if result["scan"] not in scans:
                 scans.append(result["scan"])
+
+    def _refused(self, call: dict, key: str, error: str) -> None:
+        """Answer a call the tool refused, and count it if it is the same refusal again."""
+        table = self.campaign.state.setdefault("refusals", {})
+        text = error[:300]
+        seen = table.pop(key, None) or {}
+        count = int(seen.get("n", 0)) + 1 if seen.get("error") == text else 1
+        table[key] = {"n": count, "error": text}
+        while len(table) > 24:          # bounded: the oldest is the least likely to come back
+            table.pop(next(iter(table)))
+        answer = {"error": error}
+        if count >= REPEAT_NOTE_AT:
+            answer["repeated"] = repeat_note(count)
+        self._answer(call, answer, ok=False)
 
     def _answer(self, call: dict, result: dict, ok: bool) -> None:
         """Give one call its answer, and charge the budget for having made it.
@@ -883,73 +1067,79 @@ class Agent:
         """
         state = self.campaign.state
         if not state.get("response_id"):
+            # What was never sent goes in whole: the newest answers are the ones
+            # the model has not read yet, and a replay is no moment to shorten them.
+            whole = {item["call_id"]: item["output"] for item in state.get("unsent") or []
+                     if item.get("type") == "function_call_output"}
             state["unsent"] = []
             self.campaign.save()
-            return self._transcript()
+            return self._transcript(whole)
         items = list(state.get("unsent") or [])
         if items:
             state["unsent"] = []
             self.campaign.save()
         return items
 
-    def _transcript(self) -> list:
+    def _transcript(self, whole: dict | None = None) -> list:
         """The campaign, as model input, from the event log.
 
         The log is append-only and ordered, so this is a replay rather than a
-        reconstruction. Tool results are included as they were sent.
+        reconstruction. Tool results are included as they were sent, from the
+        summaries the log keeps -- except past the compaction line, where the
+        older work is folded into a timeline (proteincad/compaction.py), and
+        for the answers in `whole`, which are the ones not yet sent.
         """
-        items: list = []
-        pending_calls: dict[str, dict] = {}
-        for event in self.campaign.events(limit=10_000):
-            kind = event.get("type")
-            if kind == "goal":
-                items.append(llm.user_message(event["text"]))
-            elif kind == "scene":
-                items.append(llm.user_message(
-                    "What is on screen in the viewer right now:\n"
-                    + json.dumps(event["scene"], default=str)[:8000]))
-            elif kind == "handover":
-                items.append(llm.user_message(
-                    "Every structure on screen has been copied into your workspace, "
-                    "so you can open it by name right now -- nobody needs to send it "
-                    "to you: " + ", ".join(event.get("files") or [])))
-            elif kind == "message" and event.get("role") == "user":
-                items.append(llm.user_message(event["text"]))
-            elif kind == "nudge":
-                items.append(llm.user_message(event["prompt"]))
-            elif kind == "message":
-                items.append(llm.assistant_message(event["text"]))
-            elif kind == "call":
-                call = llm.function_call(event["call_id"], event["name"],
-                                         json.dumps(event.get("arguments") or {},
-                                                    default=str))
-                pending_calls[event["call_id"]] = call
-                items.append(call)
-            elif kind == "result":
-                # Replayed from the summary: the full result is on disk, and a
-                # replay that re-uploaded every PDB would be larger than the
-                # campaign. The summary is what the model needs to remember
-                # having seen.
-                if event["call_id"] in pending_calls:
-                    items.append(llm.function_output(
-                        event["call_id"],
-                        _truncate(json.dumps(event.get("result"), default=str))))
-                    pending_calls.pop(event["call_id"], None)
-            elif kind == "declined":
-                if event["call_id"] in pending_calls:
-                    items.append(llm.function_output(event["call_id"],
-                                                     json.dumps({"declined": event["text"]})))
-                    pending_calls.pop(event["call_id"], None)
+        through = int((self.campaign.state.get("compaction") or {}).get("through", 0))
+        return compaction.render(self.campaign.events(limit=10_000), through, whole)
 
-        # A call with no output would make the next request invalid: the API
-        # insists every function_call it is shown has an answer. One can be
-        # left over when the process died between running a tool and writing
-        # its result.
-        for call_id in pending_calls:
-            items.append(llm.function_output(
-                call_id, json.dumps({"error": "proteinCAD restarted before this call "
-                                              "finished; its result is lost"})))
-        return items
+    def _static_tokens(self) -> int:
+        """About what the instructions and the tools cost every turn, wherever the thread is."""
+        tools = json.dumps(agent_tools.schemas(), separators=(",", ":"))
+        return (len(_instructions()) + len(tools)) // 4
+
+    def _maybe_compact(self) -> None:
+        """Fold the older half of a long conversation, before the next turn reads it.
+
+        The conversation is what the last turn read, less the fixed part. A
+        long one is compacted at once; a middling one only when more than a few
+        minutes have passed, because then the provider's cache has gone and the
+        turn pays for all of it again either way. See proteincad/compaction.py
+        for what is kept, and why this is a replay and not a summary.
+        """
+        state = self.campaign.state
+        hard = compaction.hard_limit()
+        read = int(state.get("last_input", 0))
+        if not hard or not read or read < int(state.get("compact_not_before", 0)):
+            return
+        conversation = max(0, read - self._static_tokens())
+        idle = time.time() - float(state.get("last_turn_at", 0) or 0)
+        if not compaction.due(conversation, idle, hard):
+            return
+        events = self.campaign.events(limit=10_000)
+        before = state.get("compaction") or {}
+        line = compaction.plan(events, int(before.get("through", 0)))
+        if not line:
+            return
+        folded = compaction.render(events, line)
+        after = compaction.size(folded)
+        if after > conversation * (1 - compaction.MIN_SAVING):
+            # Not worth a cache. Say nothing and look again once it has grown.
+            state["compact_not_before"] = read + max(10_000, conversation // 4)
+            self.campaign.save()
+            return
+        state["compaction"] = {"through": line, "at": time.time(),
+                               "times": int(before.get("times", 0)) + 1}
+        state["compact_not_before"] = 0
+        state["last_input"] = 0
+        # The provider's thread is the long one; the next turn starts a new one
+        # from the folded replay. `unsent` is kept: the answers in it go in whole.
+        state["response_id"] = ""
+        self.campaign.save()
+        self.campaign.append({
+            "type": "compacted", "through": line, "before": conversation, "after": after,
+            "text": f"compacted the conversation: about {conversation // 1000}k tokens "
+                    f"-> {max(1, after // 1000)}k (older tool results folded into a "
+                    "timeline; the goal, your messages and the notes kept whole)"})
 
     # ----------------------------------------------------------- end states
 
@@ -1342,10 +1532,12 @@ class AgentStore:
             raise ToolError("there is nothing in that message")
         campaign.append({"type": "message", "role": "user", "text": text})
         campaign.state["exchange"] = {"calls": 0, "pushes": 0}
+        campaign.state["refusals"] = {}
         # Queued as an input item as well as logged. The log is the record, but
         # a campaign whose thread the provider still holds is sent only what is
         # new -- so a message that was merely logged would never be read.
         campaign.state.setdefault("unsent", []).append(llm.user_message(text))
+        preload_skills(campaign, text, queue=True)
         if campaign.state.get("status") in (CANCELLED, FAILED, BLOCKED, IDLE):
             campaign.state["error"] = ""
             if campaign.state.get("status") == CANCELLED:
@@ -1353,6 +1545,7 @@ class AgentStore:
                 # alternative is a dead record and a new campaign that has to
                 # be told everything again.
                 campaign.state["status"] = IDLE
+                campaign.state["cancel_requested"] = False
         campaign.save()
         # A message arriving mid-batch is answered after the batch: the model
         # is owed its outputs first, and this is now in the queue behind them.
@@ -1416,11 +1609,16 @@ class AgentStore:
         it is the person's to do -- there is no tool for it, so the agent can
         never delete a record, its own or an earlier campaign's.
 
-        Refused while the campaign is working: a thread stepping a record whose
-        folder disappears would write it straight back, half a campaign with no
-        goal. "Working" is a live thread, not the word in the state -- a server
-        that was stopped mid-turn leaves `thinking` on disk with nobody behind
-        it, and that campaign would otherwise be undeletable for ever.
+        At any moment, including while it is working. This used to refuse a
+        campaign with a live thread, and a stalled one -- a model call that never
+        answers, a `wait_for` on a job that went nowhere -- keeps its thread for
+        as long as it stalls, so the one campaign somebody most wanted gone was
+        the one that could not be deleted. A Python thread cannot be killed, so
+        the campaign is marked deleted instead: that is what its loop checks
+        between steps, and from then on every write it attempts is a no-op, so
+        nothing it does when it wakes can put the folder back. The thread then
+        ends on its own, and a model call still in flight is simply dropped.
+        GPU jobs it already started are not part of the campaign and keep going.
 
         The folder is checked rather than trusted: directly inside this store,
         not a link, and holding a campaign record. The id was already matched
@@ -1429,10 +1627,6 @@ class AgentStore:
         campaign_id = campaign.state["id"]
         folder = campaign.dir
         with self.lock:
-            thread = self.threads.get(campaign_id)
-            if thread is not None and thread.is_alive():
-                raise ToolError("that campaign is still working. Stop it first, then "
-                                "delete it.")
             inside = (folder.parent.resolve() == self.dir.resolve()
                       and folder.name == campaign_id
                       and not folder.is_symlink()
@@ -1447,10 +1641,34 @@ class AgentStore:
                 "files": len(campaign.list_files()),
                 "notes": int(campaign.state.get("note_count", 0)),
             }
-            shutil.rmtree(folder)
+            # Marked first, and under the campaign's own lock, so an event being
+            # appended finishes before the folder starts to go.
+            with campaign.lock:
+                campaign.deleted = True
+            self._remove_folder(folder)
             self.loaded.pop(campaign_id, None)
             self.threads.pop(campaign_id, None)
         return gone
+
+    @staticmethod
+    def _remove_folder(folder: Path) -> None:
+        """`rmtree`, tried again if a thread that was mid-write puts a file in the way.
+
+        The campaign is already marked deleted, so nothing new starts; what can
+        still land is a write that began before the mark, and it lands within a
+        moment. Only that is waited out -- a folder that will not go after that
+        is an error the person should be told about, not one to hide.
+        """
+        for attempt in range(5):
+            try:
+                shutil.rmtree(folder)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     # -------------------------------------------------------------- threads
 
@@ -1508,12 +1726,7 @@ def _readable(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {"unparsed": str(raw)[:400]}
 
 
-def _truncate(text: str) -> str:
-    if len(text) <= MAX_RESULT_CHARS:
-        return text
-    return (text[:MAX_RESULT_CHARS]
-            + f"\n…truncated at {MAX_RESULT_CHARS} characters. Ask for a narrower slice "
-              "of this, or read it with a tool that summarises.")
+_truncate = compaction.truncate
 
 
 # Keys whose value *is* the message rather than a payload. A 2 kB `pdb` is

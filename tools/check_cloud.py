@@ -1684,6 +1684,393 @@ with World() as world:
     check("and the panel does not claim a tier that does not exist",
           plain["tiered"] is False)
 
+section("the GPU is closed to everyone but the owners")
+#
+# The shipped configuration: an owner list and no guest allowance at all. Not a
+# small quota -- a guest told "you have used your 0 jobs, back at midnight" has
+# been lied to -- but a refusal that says nobody is waiting on a reset, given
+# before anything is counted, queued or started.
+CLOSED = {"PROTEINCAD_OWNERS": "owner@example.com",
+          "PROTEINCAD_DAILY_JOBS": "20",
+          "PROTEINCAD_GLOBAL_DAILY_JOBS": "100",
+          "PROTEINCAD_CONCURRENT_JOBS": "50"}     # and no guest variable at all
+
+with World(**CLOSED) as world:
+    guest = dict(user="stranger", email="stranger@example.com")
+
+    def refused_by(method, path, body=None, **who):
+        return world.call(method, path, body, **(who or guest))
+
+    answer = refused_by("POST", "/design", spec())
+    check("a stranger cannot send a design", answer["statusCode"] == 403,
+          str(answer["statusCode"]))
+    text = answer["json"]["error"]
+    check("and is told why, in words that say it is not a limit that resets",
+          "not open to the public yet" in text and "will not change by trying again" in text,
+          text[:90])
+    check("with what still works, and what to do instead",
+          "still works" in text and "your own machine" in text and "your own OpenAI or Anthropic key" in text)
+    check("it is a 403, not a 429 -- the agent waits on a 429 and gives up on a 403",
+          answer["statusCode"] == 403)
+    check("nothing was queued", not world.sqs.messages and not world.jobs_in_table())
+    check("nothing was stored for it", not [k for k in world.s3.objects if k[1].startswith("specs/")])
+    check("and no counter moved, global or the stranger's",
+          world.counter("GLOBAL") == 0 and world.counter("USER#stranger") == 0)
+
+    for path, body in (("/machine/start", {}),
+                       ("/machine/start", {"type": "g6.xlarge"}),
+                       ("/machine/start", {"type": "c7i.2xlarge"}),
+                       ("/machine/retire", {}),
+                       ("/machine/models/rfdiffusion", None)):
+        got = refused_by("POST", path, body)
+        check(f"a stranger cannot reach {path}"
+              + (f" ({body['type']})" if body and body.get("type") else ""),
+              got["statusCode"] == 403 and "not open to the public" in got["json"]["error"],
+              f"{got['statusCode']} {got['json'].get('error', '')[:50]}")
+    check("no machine was launched for them", not world.ec2.launched)
+    check("and no start was charged to anybody",
+          not [key for key in world.dynamo.items
+               if key[1].startswith(("LAUNCHES#", "STARTS#"))],
+          str([key for key in world.dynamo.items if key[1].startswith(("LAUNCHES#", "STARTS#"))]))
+
+    # Said before it is tried, so the page can disable Run instead of offering a
+    # button that is certain to be refused.
+    seen = world.call("GET", "/jobs", user="stranger", email="stranger@example.com",
+                      function="api")["json"]["quota"]
+    check("the stranger's quota says the GPU is closed, in the server's own words",
+          seen["closed"] is True and seen["notice"].startswith("Designing proteins on proteinCAD")
+          and seen["tier"] == "guest", str(seen)[:120])
+    check("and the numbers say zero, not a small number", seen["daily"] == 0)
+    mine = world.call("GET", "/jobs", user="owner", email="owner@example.com",
+                      function="api")["json"]["quota"]
+    check("the owner's does not", mine["closed"] is False and "notice" not in mine
+          and mine["tier"] == "owner")
+    anon = world.call("GET", "/health", function="api")["json"]
+    check("the signed-out page can be told before anyone makes an account to find out",
+          anon["open_to_public"] is False)
+
+    # The owner, exactly as before.
+    check("the owner can still send a design",
+          world.call("POST", "/design", spec(), user="owner",
+                     email="owner@example.com")["statusCode"] == 200)
+    check("and start a machine",
+          world.call("POST", "/machine/start", {}, user="owner",
+                     email="owner@example.com")["statusCode"] == 200)
+    check("and the stranger still cannot ride on the machine the owner started",
+          refused_by("POST", "/machine/models/rfdiffusion")["statusCode"] == 403)
+    check("or retire it", refused_by("POST", "/machine/retire", {})["statusCode"] == 403)
+
+    # The ways a stranger could look like the owner. All fail shut, as before.
+    check("a token with no email is closed out too",
+          world.call("POST", "/design", spec(), user="owner")["statusCode"] == 403)
+    check("an unverified address that is on the list is closed out",
+          world.call("POST", "/design", spec(), user="owner", email="owner@example.com",
+                     verified=False)["statusCode"] == 403)
+    check("an address that only resembles the owner's is closed out",
+          world.call("POST", "/design", spec(), user="x",
+                     email="owner@example.com.evil.test")["statusCode"] == 403
+          and world.call("POST", "/design", spec(), user="x",
+                         email="xowner@example.com")["statusCode"] == 403)
+
+    # Free routes stay free: reading what is on offer and checking a spec spends
+    # nothing, and a stranger can do both.
+    check("a stranger can still read what could be run",
+          world.call("GET", "/design/options", function="api", **guest)["statusCode"] == 200)
+
+for broken in ("", "x", "-3", "0"):
+    with World(PROTEINCAD_OWNERS="owner@example.com",
+               PROTEINCAD_GUEST_DAILY_JOBS=broken) as world:
+        check(f"a guest allowance of {broken!r} is closed, not open",
+              world.call("POST", "/design", spec(), user="g", email="g@example.com")
+              ["statusCode"] == 403)
+
+with World(PROTEINCAD_OWNERS="owner@example.com", PROTEINCAD_GUEST_DAILY_JOBS="1",
+           PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS="1", PROTEINCAD_CONCURRENT_JOBS="50") as world:
+    check("raising the number opens it again, with the old quota code behind it",
+          world.call("POST", "/design", spec(), user="g", email="g@example.com")
+          ["statusCode"] == 200)
+    check("and the quota says it is open",
+          world.call("GET", "/jobs", user="g", email="g@example.com",
+                     function="api")["json"]["quota"]["closed"] is False)
+    check("and the signed-out page is told so",
+          world.call("GET", "/health", function="api")["json"]["open_to_public"] is True)
+
+with World() as world:
+    check("with no owner list there is no guest, so nobody is shut out -- and the page "
+          "says the deployment is open, since it is",
+          world.call("POST", "/design", spec(), user="anyone",
+                     email="anyone@example.com")["statusCode"] == 200
+          and world.call("GET", "/health", function="api")["json"]["open_to_public"] is True)
+
+section("an owner with no personal cap")
+#
+# Twenty jobs a day and two at a time stopped an agent from finishing an
+# experiment. The cap is lifted for the owner and for nobody else, and only when
+# the deployment says `off` in so many words. What stays is as much the point as
+# what goes: the two deployment-wide caps (the ceiling on the bill if an agent
+# loops), the closed door for strangers, and the caps on the waker, which is a
+# loop and not a person.
+#
+# Small numbers, so that "no cap" is visible: three a day, one at a time, one
+# machine start, against which eight jobs and four starts are plainly not capped.
+OWNER_CAPPED = {"PROTEINCAD_OWNERS": "owner@example.com", "PROTEINCAD_DAILY_JOBS": "3",
+                "PROTEINCAD_CONCURRENT_JOBS": "1", "PROTEINCAD_MACHINE_STARTS": "1",
+                "PROTEINCAD_GLOBAL_DAILY_JOBS": "40"}
+OWNER_FREE = {**OWNER_CAPPED, "PROTEINCAD_OWNER_QUOTAS": "off"}
+ME = dict(user="owner", email="owner@example.com")
+
+
+def sent(world, count, **who):
+    return [world.call("POST", "/design", spec(), **(who or ME))["statusCode"]
+            for _ in range(count)]
+
+
+with World(**OWNER_CAPPED) as world:
+    check("with the switch unset the owner is held to one at a time, as before",
+          sent(world, 3) == [200, 429, 429])
+with World(**{**OWNER_CAPPED, "PROTEINCAD_CONCURRENT_JOBS": "50"}) as world:
+    got = sent(world, 4)
+    check("and to its jobs a day", got == [200, 200, 200, 429], str(got))
+    check("with the old words", "used your 3 jobs" in world.call(
+        "POST", "/design", spec(), **ME)["json"]["error"])
+
+with World(**OWNER_FREE) as world:
+    got = sent(world, 8)
+    check("switched off, the owner sends eight jobs past a cap of three a day and one at a time",
+          got == [200] * 8, str(got))
+    check("and the tally is still kept, so the page can say how many today",
+          world.counter("USER#owner") == 8, str(world.counter("USER#owner")))
+    mine = world.call("GET", "/jobs", function="api", **ME)["json"]["quota"]
+    check("the quota says unlimited, and gives no number to do arithmetic on",
+          mine["unlimited"] is True and mine["daily"] is None
+          and mine["concurrent"] is None and mine["starts"] is None and mine["used"] == 8,
+          str(mine)[:160])
+    check("and still says who it is", mine["tier"] == "owner" and mine["closed"] is False)
+    for _ in range(4):
+        world.machine_is("gone")
+        got = world.call("POST", "/machine/start", {}, **ME)
+    check("four machine starts in a day are four, past a cap of one",
+          got["statusCode"] == 200 and len(world.ec2.launched) >= 4, str(len(world.ec2.launched)))
+    check("each one is still tallied", world.counter("USER#owner", "STARTS") >= 4)
+
+# What the switch does not lift.
+with World(**{**OWNER_FREE, "PROTEINCAD_GLOBAL_DAILY_JOBS": "5"}) as world:
+    got = sent(world, 7)
+    check("the deployment-wide job cap still stops an owner who has no personal one",
+          got == [200] * 5 + [429, 429], str(got))
+    check("and says it is for everyone together",
+          "everyone together" in world.call("POST", "/design", spec(), **ME)["json"]["error"])
+with World(**{**OWNER_FREE, "PROTEINCAD_GLOBAL_DAILY_LAUNCHES": "2"}) as world:
+    codes = []
+    for _ in range(3):
+        world.machine_is("gone")
+        codes.append(world.call("POST", "/machine/start", {}, **ME)["statusCode"])
+    check("the deployment-wide launch cap still stops the third start", codes == [200, 200, 429],
+          str(codes))
+
+with World(**OWNER_FREE) as world:
+    stranger = dict(user="stranger", email="stranger@example.com")
+    check("a stranger is still shut out, switch or no switch",
+          world.call("POST", "/design", spec(), **stranger)["statusCode"] == 403
+          and world.call("POST", "/machine/start", {}, **stranger)["statusCode"] == 403)
+    check("so is a token with no email, and an unverified owner address",
+          world.call("POST", "/design", spec(), user="owner")["statusCode"] == 403
+          and world.call("POST", "/design", spec(), verified=False, **ME)["statusCode"] == 403)
+    check("nothing was counted for any of them",
+          world.counter("USER#stranger") == 0 and world.counter("GLOBAL") == 0)
+
+# A guest on a deployment that has opened the GPU again keeps every cap, and the
+# job path's machine start is charged to the guest and capped as the guest's --
+# the tier has to be carried from the route to the start, or this is the bug.
+OPEN_TO_GUESTS = {**OWNER_FREE, "PROTEINCAD_GUEST_DAILY_JOBS": "2",
+                  "PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS": "10"}
+with World(**OPEN_TO_GUESTS) as world:
+    guest_one = dict(user="g1", email="g1@example.com")
+    got = sent(world, 3, **guest_one)
+    check("a guest with the switch off for owners is still held to one at a time",
+          got == [200, 429, 429], str(got))
+with World(**{**OPEN_TO_GUESTS, "PROTEINCAD_CONCURRENT_JOBS": "50"}) as world:
+    got = sent(world, 3, **dict(user="g1", email="g1@example.com"))
+    check("and to the guest's own jobs a day", got == [200, 200, 429], str(got))
+with World(**{**OPEN_TO_GUESTS, "PROTEINCAD_CONCURRENT_JOBS": "50"}) as world:
+    guest_one = dict(user="g1", email="g1@example.com")
+    sent(world, 1, **guest_one)
+    world.machine_is("gone")
+    sent(world, 1, **guest_one)
+    check("a guest's second machine start in a day is refused by the guest's cap of one, "
+          "not waved through as an owner's", len(world.ec2.launched) == 1
+          and world.counter("USER#g1", "STARTS") == 1,
+          f"{len(world.ec2.launched)} launched, {world.counter('USER#g1', 'STARTS')} charged")
+
+# The waker is a loop. Today's boto3 fault is the reason a loop keeps its cap: a
+# machine that reads as dead while a job waits is restarted every five minutes.
+with World(**OWNER_FREE) as world:
+    sent(world, 1)                       # a job on the queue, a machine launched for it
+    first = len(world.ec2.launched)
+    world.machine_is("gone")
+    cloud_api.waker({})
+    world.machine_is("gone")
+    cloud_api.waker({})
+    world.machine_is("gone")
+    cloud_api.waker({})
+    check("the waker is held to its own cap of one start a day even when owners have none",
+          world.counter("USER#waker", "STARTS") == 1
+          and len(world.ec2.launched) == first + 1,
+          f"charged {world.counter('USER#waker', 'STARTS')}, launched {len(world.ec2.launched) - first} more")
+
+# Every way of not saying `off` keeps the caps. A typo costs an agent a refusal;
+# it must never cost a bill.
+for value in ("on", "", "false", "0", "no", "disabled", "of", "offf", "off please", "none"):
+    with World(**{**OWNER_CAPPED, "PROTEINCAD_OWNER_QUOTAS": value}) as world:
+        got = sent(world, 2)
+        check(f"OWNER_QUOTAS={value!r} keeps the caps", got == [200, 429], str(got))
+for value in ("off", "OFF", " off ", "Off"):
+    with World(**{**OWNER_CAPPED, "PROTEINCAD_OWNER_QUOTAS": value}) as world:
+        check(f"OWNER_QUOTAS={value!r} lifts them", sent(world, 3) == [200, 200, 200])
+
+# With no owner list everybody is an owner -- see tier_of -- and a deployment
+# with open sign-up must not turn that into an uncapped GPU for strangers.
+with World(PROTEINCAD_OWNER_QUOTAS="off", PROTEINCAD_CONCURRENT_JOBS="50") as world:
+    got = sent(world, 4, user="anyone", email="anyone@example.com")
+    check("the switch does nothing at all with no owner list", got == [200, 200, 200, 429],
+          str(got))
+    check("and the quota does not claim to be unlimited",
+          world.call("GET", "/jobs", function="api", user="anyone",
+                     email="anyone@example.com")["json"]["quota"]["unlimited"] is False)
+
+section("how many designs one job may ask for")
+#
+# Eight was a guess made while the site was open to anyone, kept as "bounds the
+# damage". The thing that actually bounds a job is the worker's one-hour wall, which
+# returns nothing when it hits it, so the owner's count is lifted and the wall is
+# what refuses: before a card is started, by the same function the agent uses.
+def total_for(world, designs, who=None, **more):
+    """The `total` the queued job was given, or the status that refused it."""
+    answer = world.call("POST", "/design", spec(run={"numDesigns": designs}, **more),
+                        **(who or ME))
+    if answer["statusCode"] != 200:
+        return answer["statusCode"]
+    return answer["json"]["total"]
+
+
+# Short designs, so that the count is what is being tested and not the clock: at 30
+# residues an hour holds 67 designs, so the ceiling of 64 is what binds. At 60 it
+# holds 60, and the wall binds first -- see the end of this section.
+SHORT = {"binder": {"contigs": "", "lengthMin": 30, "lengthMax": 30}}
+with World(**OWNER_CAPPED) as world:
+    check("an owner who still has personal caps gets the public eight",
+          total_for(world, 30) == 8)
+with World(**OWNER_FREE) as world:
+    check("an owner with none can ask for thirty, and gets thirty", total_for(world, 30) == 30)
+    check("and the ceiling is sixty-four, so a typo cannot ask for five thousand",
+          total_for(world, 5000, **SHORT) == 64)
+    mine = world.call("GET", "/predict/options", function="api", **ME)["json"]
+    check("the prediction catalogue tells that owner the same number",
+          mine.get("max_samples") == 64, str(mine.get("max_samples")))
+with World(**{**OWNER_FREE, "PROTEINCAD_OWNER_MAX_DESIGNS": "40"}) as world:
+    check("the ceiling is a setting", total_for(world, 5000, **SHORT) == 40)
+with World(**{**OWNER_FREE, "PROTEINCAD_OWNER_MAX_DESIGNS": "3"}) as world:
+    check("and never lower than what a guest gets, whatever it says",
+          total_for(world, 5000, **SHORT) == 8)
+with World(**{**OWNER_FREE, "PROTEINCAD_OWNER_MAX_DESIGNS": "lots"}) as world:
+    check("a ceiling that is not a number falls back to sixty-four rather than failing the job",
+          total_for(world, 5000, **SHORT) == 64)
+with World(PROTEINCAD_OWNER_QUOTAS="off", PROTEINCAD_CONCURRENT_JOBS="50") as world:
+    check("with no owner list there is no owner, and nobody gets more than eight",
+          total_for(world, 30, dict(user="anyone", email="anyone@example.com")) == 8)
+with World(**{**OPEN_TO_GUESTS, "PROTEINCAD_CONCURRENT_JOBS": "50"}) as world:
+    check("a guest on a deployment that has reopened the GPU is still held to eight, "
+          "or the tier is not reaching the cap",
+          total_for(world, 30, dict(user="g1", email="g1@example.com")) == 8)
+    check("while the owner on the same deployment is not", total_for(world, 30) == 30)
+with World(**{**OWNER_FREE, "PROTEINCAD_MAX_DESIGNS": "4"}) as world:
+    check("the public number is still the public number: four, where it is set to four",
+          total_for(world, 30, dict(user="x", email="x@example.com")) == 403
+          and total_for(world, 30) == 30)
+
+with World(**OWNER_FREE) as world:
+    typo = world.call("POST", "/design", spec(run={"numDesigns": 5000}), **ME)
+    words = typo["json"].get("error", "")
+    check("at 60 residues the wall comes before the ceiling: a typo is refused, "
+          "with the count that fits, and not queued as an hour that returns nothing",
+          typo["statusCode"] == 400 and "60 designs at this size" in words, words[:200])
+
+with World(**OWNER_FREE) as world:
+    # A caller that forgets to say who is asking gets the smaller allowance. Nothing
+    # in the file relies on the default any more, which is exactly why it needs a
+    # test of its own: it is the part that has to fail small.
+    check("clean_spec called with no tier gives the public count, not the owner's",
+          cloud_api.clean_spec(spec(run={"numDesigns": 30}))["run"]["numDesigns"] == 8)
+    check("and with the owner's tier gives the owner's",
+          cloud_api.clean_spec(spec(run={"numDesigns": 30}),
+                               cloud_api.OWNER)["run"]["numDesigns"] == 30)
+import ast as _ast
+_tree = _ast.parse(Path(cloud_api.__file__).read_text())
+_calls = [node for node in _ast.walk(_tree)
+          if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name)
+          and node.func.id == "clean_spec"]
+check("every call to clean_spec in the API says whose tier it is, so none quietly gets the default",
+      len(_calls) >= 10 and all(len(c.args) >= 2 or any(k.arg == "tier" for k in c.keywords)
+                                for c in _calls),
+      f"{len(_calls)} calls, {sum(1 for c in _calls if len(c.args) < 2 and not c.keywords)} without a tier")
+
+# The wall. A length that is nothing like a guess: the 720-residue job that burned an
+# hour on 17 Oct is the calibration, so six of them are 126 minutes by the same sum
+# the agent has always used.
+LONG = {"binder": {"contigs": "", "lengthMin": 720, "lengthMax": 720}}
+with World(**OWNER_FREE) as world:
+    refused = world.call("POST", "/design", spec(run={"numDesigns": 6}, **LONG), **ME)
+    words = refused["json"].get("error", "")
+    check("six designs of 720 residues are refused before anything is queued",
+          refused["statusCode"] == 400 and "cannot finish" in words, words[:120])
+    check("in the agent's own words: the arithmetic, the wall and what fits",
+          "126 minutes" in words and "60 minutes" in words and "2 designs at this size" in words,
+          words[:240])
+    check("and nothing was counted, queued or started for it",
+          world.counter("USER#owner") == 0 and not world.jobs_in_table()
+          and not world.ec2.launched)
+    check("two of them fit, and are accepted",
+          total_for(world, 2, **LONG) == 2)
+    dry = world.call("POST", "/design/validate", spec(run={"numDesigns": 6}, **LONG),
+                     function="api", **ME)["json"]
+    check("the free dry run says the same, as a refusal and not an error",
+          dry.get("accepted") is False and "cannot finish" in dry.get("error", ""), str(dry)[:140])
+    check("a hand-written contig is left alone, as the agent leaves it",
+          total_for(world, 6, binder={"contigs": "A1-75/0 60-80", "lengthMin": 900,
+                                      "lengthMax": 900}) == 6)
+with World(**{**OWNER_CAPPED, "PROTEINCAD_CONCURRENT_JOBS": "9"}) as world:
+    check("a guest-sized count is refused for time as well: the guard is not a privilege",
+          total_for(world, 6, **LONG) == 400)
+with World(**{**OWNER_FREE, "PROTEINCAD_JOB_TIMEOUT": "7200"}) as world:
+    check("a longer wall is believed: five of them are 105 minutes and fit in two hours",
+          total_for(world, 5, **LONG) == 5)
+with World(**OWNER_FREE) as world:
+    check("and are refused at the default hour", total_for(world, 5, **LONG) == 400)
+
+# A route that spends has to pass the caller's tier on, or this whole section is
+# decoration: a new route written next year that calls `queue()` with its default
+# tier would be open to everybody. So the rule is checked in the source, by shape.
+section("every route that can spend asks which tier is calling")
+import ast as _ast
+_source = (ROOT / "proteincad" / "cloud_api.py").read_text()
+_tree = _ast.parse(_source)
+_missing = []
+_checked = []
+for node in _tree.body:
+    if not isinstance(node, _ast.FunctionDef):
+        continue
+    for deco in node.decorator_list:
+        if (isinstance(deco, _ast.Call) and isinstance(deco.func, _ast.Attribute)
+                and deco.func.attr == "route"
+                and isinstance(deco.func.value, _ast.Name) and deco.func.value.id == "SUBMIT"):
+            method, path = (a.value for a in deco.args[:2])
+            _checked.append(f"{method} {path}")
+            body = _ast.get_source_segment(_source, node)
+            if "tier_of(request)" not in body:
+                _missing.append(f"{method} {path}")
+check("the submit function has routes to check", len(_checked) >= 10, str(len(_checked)))
+check("every one of them reads the caller's tier", not _missing, ", ".join(_missing))
+
 section("a guest slot is handed back when the job is not taken")
 with World(**TIERED) as world:
     world.sqs.fail = True
@@ -1759,6 +2146,51 @@ with World() as world:
     check("and a structure that is not one is refused",
           world.call("POST", "/fold", {"pdb": "not a pdb"},
                      function="submit")["statusCode"] == 400)
+
+    # 21 Dec 2026: 4HHB.cif was queued as if it were a PDB file. The API says it
+    # reads .cif, and every line of an mmCIF atom loop begins ATOM, so nothing
+    # objected; the GPU took the first letter of each residue's name for its chain
+    # and failed with `no usable binder chain (asked for A; it holds A, C, G, H, L,
+    # M, P, S, T, V)`. What reaches the worker is now the PDB the file describes.
+    import cif_text
+    from proteincad.colab_worker import alpha_carbons, atom_lines
+    calmodulin = Path("tools/fixtures/calmodulin-1cll.pdb").read_text()
+    as_cif = cif_text.pdb_to_cif(calmodulin, "1CLL", label_of={"A": "X"})
+    jobs_before = len(world.jobs_in_table())
+    sent = world.call("POST", "/fold", {
+        "pdb": as_cif, "name": "1CLL.cif", "chains": ["A"],
+        "settings": {"sequencer": "ligandmpnn", "numDesigns": 1},
+    }, function="submit")
+    check("a .cif is accepted and designs the chain asked for",
+          sent["statusCode"] == 200 and sent["json"]["designing"] == ["A"],
+          str(sent["json"])[:90])
+    reached = json.loads(world.s3.objects[
+        ("proteincad-data", f"specs/{sent['json']['id']}.json")])
+    seen = reached["complex"]["pdb"]
+    check("what is stored for the worker is fixed-column PDB, with no mmCIF left in it",
+          "_atom_site" not in seen and "loop_" not in seen)
+    wanted_ca = len(alpha_carbons(l for l in atom_lines(calmodulin)
+                                  if l[21] == "A" and l[16] in " A1"))
+    check("and chain A in it has the alpha carbons the worker looks for",
+          wanted_ca > 100 and len(alpha_carbons(
+              l for l in atom_lines(seen) if l[21] == "A")) == wanted_ca,
+          f"{len(alpha_carbons(l for l in atom_lines(seen) if l[21] == 'A'))} of {wanted_ca}")
+    check("and it counted as one job", len(world.jobs_in_table()) == jobs_before + 1)
+
+    # The same atoms with the header cut off are what the worker used to be handed:
+    # rows that begin with the PDB marker, which is why nothing before it objected.
+    rows_only = "\n".join(l.replace("ATOM ", "ATOM  ", 1) for l in as_cif.splitlines()
+                          if l.startswith(("ATOM", "HETATM")))
+    check("(and those rows do carry the marker the route looks for)",
+          rows_only.startswith("ATOM  "))
+    jobs_before, objects_before = len(world.jobs_in_table()), len(world.s3.objects)
+    cut = world.call("POST", "/fold", {"pdb": rows_only, "name": "1CLL.cif", "chains": ["A"]},
+                     function="submit")
+    check("atom rows with no header are refused, with the reason",
+          cut["statusCode"] == 400 and "columns 31-54" in cut["json"].get("error", ""),
+          str(cut["json"])[:100])
+    check("and nothing was queued or stored for them",
+          len(world.jobs_in_table()) == jobs_before and len(world.s3.objects) == objects_before)
 
 section("scoring a site on the hosted deployment")
 with World() as world:
@@ -3984,6 +4416,126 @@ with World() as world:
     check("a deployment with no switch to read refuses nothing on that account",
           world.call("POST", "/predict", CHAINS)["statusCode"] == 200)
 
+# ----------------------------------------------------------- point mutation
+
+section("a point mutation over the hosted API")
+CAM = (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text()
+CHANGE = {"chain": "A", "number": 18, "insertion": "", "id": "A", "index": 14,
+          "from": "LEU", "to": "TRP"}
+
+
+def predicted(world, settings, **who):
+    return world.call("POST", "/predict", {"pdb": CAM, "name": "cam.pdb", "settings": settings},
+                      **who)
+
+
+def hosted_roomy(**more):
+    """The hosted API with room for a dozen jobs, which a pair and their refusals need."""
+    world = World(**BOOT, PROTEINCAD_DAILY_JOBS="50", PROTEINCAD_CONCURRENT_JOBS="50",
+                 PROTEINCAD_GLOBAL_DAILY_JOBS="50", **more)
+    cloud_api.set_client("ssm", FakeSsm())
+    cloud_api._BOOT.update(at=0.0)
+    return world
+
+
+with hosted_roomy() as world:
+    wild = predicted(world, {"group": "cam-1"})
+    mutant = predicted(world, {"group": "cam-1", "mutate": "A:L18W"})
+    check("a wild type and a mutant are both queued", wild["statusCode"] == 200
+          and mutant["statusCode"] == 200 and len(world.sqs.messages) == 2,
+          str(mutant["json"])[:100])
+    stored = json.loads(world.s3.objects[("proteincad-data", f"specs/{mutant['json']['id']}.json")])
+    check("the spec the worker reads is for the mutant sequence",
+          stored["chains"][0]["sequence"][14] == "W"
+          and json.loads(world.s3.objects[("proteincad-data", f"specs/{wild['json']['id']}.json")])[
+              "chains"][0]["sequence"][14] == "L")
+    check("and carries where, and which group", stored["source"] == {
+        "file": "cam.pdb", "mutations": [CHANGE], "group": "cam-1"}, str(stored["source"]))
+    check("compared with the structure as it was",
+          cw.boltz_chains(stored["reference"]["pdb"])["chains"][0]["sequence"][14] == "L")
+    check("the reply says what was changed, with the note that it is not an energy",
+          mutant["json"]["source"]["mutations"] == [CHANGE]
+          and any("A-18 LEU->TRP" in n for n in mutant["json"]["notes"])
+          and any("not a stability change" in n for n in mutant["json"]["notes"]))
+    rows = {row["job_id"]: row for row in world.jobs_in_table()}
+    check("the job record keeps it, through the table's own encoding, insertion code and all",
+          rows[mutant["json"]["id"]]["source"] == stored["source"]
+          and rows[wild["json"]["id"]]["source"] == {"file": "cam.pdb", "group": "cam-1"},
+          str(rows[mutant["json"]["id"]]["source"]))
+    listing = world.call("GET", "/jobs", function="api")["json"]["jobs"]
+    check("the list is enough to pair them after a reload",
+          sorted((j["source"]["group"], bool(j["source"].get("mutations"))) for j in listing)
+          == [("cam-1", False), ("cam-1", True)], str([j["source"] for j in listing])[:120])
+    check("and so is the job", world.call("GET", f"/jobs/{mutant['json']['id']}",
+                                         function="api")["json"]["source"] == stored["source"])
+    plain = predicted(world, {})
+    check("a job that asks for neither is the job it was",
+          plain["json"]["source"] == {"file": "cam.pdb"}, str(plain["json"]["source"]))
+
+    before = (len(world.sqs.messages), len(world.jobs_in_table()), len(world.s3.objects))
+    for label, settings, needle in (
+            ("a protonation state", {"mutate": "A-18-HIE"}, "HIE"),
+            ("a deletion", {"mutate": "A:L18del"}, "deletion"),
+            ("the wild type", {"mutate": "L18L"}, "already the wild-type residue"),
+            ("the wrong wild type", {"mutate": "A:Val18Trp"}, "A-18 is LEU in this structure"),
+            ("a ligand", {"mutate": "A-153-W"}, "not a protein residue"),
+            ("a residue that is not there", {"mutate": "A-500-W"}, "is not in this structure"),
+            ("one position twice", {"mutate": "L18W L18A"}, "given twice"),
+            ("a group that is not a label", {"group": "a b"}, "group is a label"),
+            ("an object that is not a mutation", {"mutate": {"18": "W"}}, "chain-number")):
+        got = predicted(world, settings)
+        check(f"{label} is a 400 with the reason", got["statusCode"] == 400
+              and needle in got["json"]["error"], f"{got['statusCode']} {got['json']}"[:140])
+    check("and none of them was queued, billed or stored",
+          (len(world.sqs.messages), len(world.jobs_in_table()), len(world.s3.objects)) == before)
+    got = world.call("POST", "/predict", {"entities": [
+        {"type": "protein", "sequence": "ACDEFGHIKL"}], "settings": {"mutate": "A-3-W"}})
+    check("typed chains cannot be mutated: a 400", got["statusCode"] == 400
+          and "no structure here" in got["json"]["error"], str(got["json"])[:100])
+
+    # A spec somebody wrote by hand reaches the same validator.
+    honest = stored
+    lie = json.loads(json.dumps(stored))
+    lie["source"]["mutations"][0]["from"] = "VAL"
+    for label, body, code, needle in (
+            ("an honest hand-sent mutant", honest, 200, ""),
+            ("one whose provenance says another wild type", lie, 400, "has LEU there"),
+            ("one whose sequence was changed where nothing says so",
+             {**honest, "chains": [{**honest["chains"][0], "sequence":
+                                    honest["chains"][0]["sequence"][:40] + "W"
+                                    + honest["chains"][0]["sequence"][41:]}] + honest["chains"][1:]},
+             400, "does not say so")):
+        got = world.call("POST", "/design", body)
+        check(f"{label} through POST /design: {code}", got["statusCode"] == code
+              and needle in got["json"].get("error", ""), f"{got['statusCode']} {got['json']}"[:140])
+
+    # A design this deployment made, mutated and predicted again.
+    done = predicted(world, {})["json"]["id"]
+    world.s3.objects[("proteincad-data", f"results/{done}/design_000.pdb")] = CAM.encode()
+    world.dynamo.update_item(
+        TableName="proteincad-jobs", Key=cloud_api.job_key(done),
+        **cloud_api.set_fields(status="done", progress=1, designs=[
+            {"name": "boltz_01", "metrics": {}, "atoms": 1133,
+             "key": f"results/{done}/design_000.pdb"}]))
+    got = world.call("POST", f"/jobs/{done}/designs/0/predict", {"mutate": "L18W", "group": "g2"})
+    check("a design it made can be mutated and predicted again", got["statusCode"] == 200
+          and got["json"]["source"] == {"job": done, "design": 0, "name": "boltz_01",
+                                        "mutations": [CHANGE], "group": "g2"},
+          f"{got['statusCode']} {got['json']}"[:140])
+    got = world.call("POST", f"/jobs/{done}/designs/0/predict", {"mutate": "L18L"})
+    check("and is refused the same way", got["statusCode"] == 400
+          and "already the wild-type" in got["json"]["error"])
+
+with hosted_roomy(PROTEINCAD_OWNERS="owner@example.com") as world:
+    got = predicted(world, {"mutate": "L18W", "group": "cam-1"}, user="g", email="g@example.com")
+    check("a guest's mutant is shut out as every GPU job is, and nothing is queued",
+          got["statusCode"] == 403 and "not open to the public" in got["json"]["error"]
+          and not world.sqs.messages and not world.jobs_in_table(),
+          f"{got['statusCode']} {got['json']}"[:120])
+    got = predicted(world, {"mutate": "L18W", "group": "cam-1"}, **ME)
+    check("the owner's is queued", got["statusCode"] == 200
+          and got["json"]["source"]["mutations"] == [CHANGE], str(got["json"])[:120])
+
 # ------------------------------------------------------------------- docking
 
 section("docking, hosted")
@@ -4705,6 +5257,13 @@ BODY = {
 with World() as world:
     check("a deployment with nowhere to keep campaigns says so",
           world.call("GET", "/account/campaigns", function="api")["statusCode"] == 501)
+
+with World(**ACCOUNT) as world:
+    for said, kept in (({"turns": 3}, '{"turns":3}'), ({"x": "y" * 2000}, None)):
+        keep_campaign(world, {"state.json": b"{}"}, commit={"rev": 1, "outcome": said})
+        found = [item for key, item in world.dynamo.items.items() if key[1] == "CAMPAIGN#" + CID]
+        check("an outcome is kept on the index row only when it is small",
+              (found[0].get("outcome") or {}).get("S") == kept)
 
 with World(**ACCOUNT) as world:
     ticket, done = keep_campaign(world, BODY)

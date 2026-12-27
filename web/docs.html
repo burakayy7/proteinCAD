@@ -459,7 +459,7 @@ parentheses. Every keyword:</p>
   <tr><td><code>sidechain</code></td><td>Everything in a residue that isn't backbone</td></tr>
   <tr><td><code>hydrogen</code> / <code>h</code></td><td>Hydrogens</td></tr>
   <tr><td><code>chain A</code>, <code>chain A,B</code></td><td>By chain id</td></tr>
-  <tr><td><code>resi 10-45</code>, <code>resi 7,9,20-30</code></td><td>By residue number; ranges and lists both work</td></tr>
+  <tr><td><code>resi 10-45</code>, <code>resi 7,9,20-30</code></td><td>By residue number; ranges and lists both work. Separate numbers with commas (spaces after them are fine) or <code>+</code>: <code>resi 7, 9, 20-30</code>. There is no <code>to</code></td></tr>
   <tr><td><code>resn ALA</code>, <code>resn HIS,ASP</code></td><td>By residue name</td></tr>
   <tr><td><code>name CA</code>, <code>name N,CA,C</code></td><td>By atom name</td></tr>
   <tr><td><code>elem C</code>, <code>elem Fe,Zn</code></td><td>By element</td></tr>
@@ -660,10 +660,14 @@ the transcript, the notes, the files in its workspace and the results it saved.
 That cannot be undone. Save anything you want to keep from a result first
 (<b>Download</b>), or build on it so a copy is in a newer campaign.</p>
 
-<p>A campaign that is still working cannot be deleted: press <b>Stop</b>, then
-delete it. The agent has no way to delete a campaign itself, and once one is gone
-it is no longer offered when you ask the agent to build on earlier work. GPU jobs
-a campaign started are not part of it and are not cancelled by deleting it.</p>
+<p>A campaign can be stopped and deleted at any moment. Bob's chat has a
+<b>Stop</b> and a <b>Delete chat</b> under the conversation the whole time one is
+open, so a run that has stalled can be ended where you are looking at it; the
+Agent tab has the same two beside the campaign. Deleting one that is still
+working stops it first, so there is no need to press Stop and wait. The agent has
+no way to delete a campaign itself, and once one is gone it is no longer offered
+when you ask the agent to build on earlier work. GPU jobs a campaign started are
+not part of it and are not cancelled by deleting it.</p>
 
 <h3 id="agent-money">What it may spend</h3>
 
@@ -1446,7 +1450,7 @@ set up:</p>
 <p>With <b>ec2</b> on your own copy you get a <b>GPU</b> section showing the state. The instance
 is kept stopped, because a GPU bills by the second whether or not it's
 computing. The first job that needs it starts it — about a minute or two — and
-it stops itself once nothing has needed it for fifteen minutes. The countdown is
+it stops itself once nothing has needed it for twenty minutes. The countdown is
 right there, along with a <b>Stop now</b> button.</p>
 
 <p>Pressing <b>Start</b> while you're still setting a design up means even the
@@ -1461,7 +1465,7 @@ because it explains a wait you'll otherwise find puzzling.</p>
 point: a GPU costs about fifty cents an hour whether or not it's computing, and
 one sitting idle overnight for nobody is the most expensive thing a project like
 this can do. So the machine is <em>created</em> when somebody wants it and
-destroyed fifteen minutes after the last job.</p>
+destroyed twenty minutes after the last job.</p>
 
 <p>Which means the first design of a session has real steps to get through, and
 the <b>GPU machine</b> section shows them happening rather than hiding them:</p>
@@ -1504,7 +1508,7 @@ models this job needs" while it does.</p>
   somebody else's run, and nothing in the account has the permission to do it.
   <b>Retire</b> asks instead: the machine finishes anything running or queued,
   then shuts itself down, and the next design starts a fresh one. Press it twice,
-  because everyone shares the machine. It also goes on its own after fifteen idle
+  because everyone shares the machine. It also goes on its own after twenty idle
   minutes.</li>
   <li><b>Starting it again is a fresh download.</b> Nothing survives, because
   nothing exists. That's the trade for it costing next to nothing
@@ -1563,10 +1567,14 @@ fifty cents an hour and somebody is paying for it. So:</p>
   colours, selections, measuring, export — all of it works signed out. So do
   density maps and the Motion tab, which run in your browser. That's most of
   the tool.</li>
-  <li><b>Sending a design needs one, and anyone can make one.</b> Click
-  <b>Create account</b> in the Account section. Give an email address and a
-  password; a code arrives by email; type it back in. The account doesn't work
-  until you do, so use an address you can read.</li>
+  <li><b>Sending a design needs an account, and designing on proteinCAD's own GPUs is
+  not open to the public yet.</b> Anyone can make an account (click <b>Create
+  account</b> in the Account section, give an email address and a password, type
+  back the code that arrives), and it keeps your agent campaigns and settings with
+  you on any laptop, and lets you use the agent with your own OpenAI or Anthropic
+  key. It does not include the GPU: Run is disabled and says so. To design
+  anyway, run proteinCAD on your own machine against a GPU you pay for &mdash; the
+  whole project is open source (<code>python3 -m proteincad</code>).</li>
   <li><b>Already have one?</b> <b>Sign in</b> is the other button. Either way
   you come back to where you were, with whatever you had loaded still
   loaded.</li>

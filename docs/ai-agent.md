@@ -377,6 +377,32 @@ each turn instead — slower, same answers.
 
 ---
 
+**Playbooks, web fetch, and MCP.** Both providers get the same eighteen playbooks
+(`web/skills/`): short procedures, each from something that cost the owner turns,
+loaded when the goal or a later message matches and listed in the prompt for the rest
+(`list_skills`, `load_skill`), plus fourteen long-form references that only `load_skill`
+fetches. The prompt itself is now 26 KB, not 118: what only some goals need is in a
+playbook. On Claude the search tool is the newer
+`web_search_20260318`, `web_fetch_20260318` can be switched on beside it (off by
+default, and capped, because a fetched page is re-read every turn), and a refusal of
+either costs only that tool. The same tools can be driven from Claude Code or Claude
+Desktop over MCP, behind the same approval gate. None of this has met a real Claude
+API yet; what is written, what was tested and how to run the one real check are in
+[skills-and-mcp.md](skills-and-mcp.md), and what it is all for, where it works and what it
+costs in tokens is in [whats-possible.md](whats-possible.md).
+
+**Long conversations, and a loop of identical refusals.** A conversation that has grown
+past about 90,000 tokens (or 40,500 with a cold cache) is folded: every older tool call
+becomes one line, the person's messages, the model's notes and the ten newest calls stay
+whole, and the provider's server-side thread is dropped so the next turn replays the fold.
+It is a deterministic replay of the event log, not a model-written summary, so it costs no
+extra call and rebuilds identically after a restart (`proteincad/compaction.py`,
+`web/src/agent/compaction.js`). Switch it off with `PROTEINCAD_AGENT_COMPACT_AT=0` or
+`?compact=0`. The same call refused three times in a row is no longer run: the second runs
+with a note, the third is answered with the same refusal unrun, and the fourth stops the
+campaign as blocked. Neither has met a real model; the detail is in
+[whats-possible.md](whats-possible.md).
+
 ## What it can do
 
 49 tools, each a wrapper around a door that already existed.
@@ -1681,6 +1707,16 @@ answered is now in your proteinCAD account. It was not, and the panel and docs
 used to say so. API keys are not in it: they have their own route, table and
 KMS key, and a test (`check_agent.py`) fails if `sync.js` can name one.
 
+**Studying chats later.** Three additions, made so that inputs can be set
+against outcomes. A `result` event whose timeline form is shortened also carries
+`full`, the text the model was sent (cut at 24,000 characters). The record holds
+`effort`, `prompt_id` (changes when the instructions or tools do), `tools_used`,
+`failed_calls` and `last_reply`. Each index row holds `outcome`: those facts as
+compact JSON, at most 1,200 characters, so chats can be compared by reading the
+`Accounts` table alone. None of this says whether a chat went well; nobody
+records that judgement. Chats saved before this have none of it, signed-out
+chats are never sent, and deleting a chat removes it.
+
 **Which copy wins.** `state.rev`, a counter, never a clock. A device remembers
 the revision it last had in step with the account; if the account has moved
 since and this device has nothing unsaved it takes the account's copy, and if
@@ -1755,13 +1791,58 @@ click — and the panel links to that page.
 
 **The model bill is yours. The GPU bill is the deployment owner's.** Those are
 different bills and only the first one follows the key — which is why there
-are two tiers of allowance, set in `cdk.json`:
+are two tiers of allowance, set in `cdk.json`. **As shipped (20 December 2026)
+the guest tier is zero, which closes the GPU to everybody who is not an owner**:
+no job, no fold, no machine start, no weights download, a 403 that says the GPU is
+not open to the public yet and that it will not change by trying again. It is a
+different answer from a quota (a 429 that resets at midnight) on purpose: the
+agent waits on a 429 and stops on a 403, and the prompt tells it so. The page
+reads `quota.closed` and `quota.notice` and disables Run in the server's words;
+`GET /health` carries `open_to_public` for the signed-out page. Raise the two
+guest numbers to open it again.
 
 | | owner | guest |
 |---|---|---|
-| jobs per day, each | `dailyJobs` (20) | `guestDailyJobs` (2) |
-| jobs per day, all of them together | — | `guestGlobalDailyJobs` (10) |
-| the deployment's ceiling | `globalDailyJobs` (100), which applies to both |
+| jobs per day, each | none while `ownerQuotas` is `off` (else `dailyJobs`, 20) | `guestDailyJobs` (**0**) |
+| jobs at once, each | none while `ownerQuotas` is `off` (else `concurrentJobs`, 2) | `concurrentJobs` |
+| designs in one job | `ownerMaxDesigns` (64) while `ownerQuotas` is `off` (else `maxDesigns`, 8) | `maxDesigns` (8) |
+| machine starts per day, each | none while `ownerQuotas` is `off` (else `machineStarts`, 5) | `machineStarts` |
+| jobs per day, all of them together | — | `guestGlobalDailyJobs` (**0**) |
+| the deployment's ceiling | `globalDailyJobs` (100) and `globalDailyLaunches` (20), which apply to both |
+
+**The owner has no personal cap (20 December 2026).** Twenty jobs a day and two at a
+time stopped an agent from finishing an experiment, so `proteincad:ownerQuotas` ships
+as `off`. It lifts the three personal limits for a verified owner and nobody else,
+and only when the value is exactly `off` and there is an owner list; anything else,
+including a typo, keeps them. The page then says "no daily or at-once limit on this
+account" instead of "N of 20", and the campaign is no longer cut to what is left of
+the day (`quota.unlimited`; the server sends `null` for the numbers, so nothing can
+do arithmetic on them). The two deployment-wide caps still bind the owner, the
+waker keeps its own start cap, and the campaign's `gpu_jobs` budget and the approval
+click are unchanged.
+
+**How many designs a job holds is the agent's call.** The old eight was a guess made when
+the site was open to anyone, and cut a job to about a fifth of what the one-hour wall
+allows. The real bound is time: a job still running at the wall returns nothing, so the
+hosted API now refuses an RFdiffusion job its calibrated estimate says cannot finish
+(before a card starts, in the free `build_spec` dry run too) and names the count that
+fits. The agent is told to take the smallest of what the question needs, what fits in
+40 minutes, and what a one- or two-design pilot's measured seconds allow for the engines
+with no estimate; to batch rather than split, since every job pays the model load again;
+and that unneeded calls are a cost on the person's own model bill.
+
+With the server not refusing, **the agent is the cap**, and it is told so: the
+`YOU ARE THE CAP` paragraph of MONEY AND HONESTY in `web/agent-instructions.md`
+(one written question per job, free tools and `read_record` first, one probe then
+scale, designs in a job rather than jobs in a queue, one machine, stop at the answer,
+say what was spent) and the playbooks `capacity-and-cost`,
+`stall-recovery-and-unattended`, `preflight-and-triage`, `real-design-contract` and
+`goal-to-protocol-brief`. It replaces "if you are unsure whether to spend a job,
+spend it", which was written to stop campaigns finishing on `mock` and had become
+permission to roam. What the rule must not do is the other thing: turn thrift into a
+placeholder, or into asking leave for a job the plan already justifies. Neither is
+measured on a real model yet; `tools/check_agent.py` only holds that the words are
+there.
 
 An owner is an email address on `proteincad:owners`, a comma-separated list.
 Addresses rather than Cognito subjects, because a subject does not exist until

@@ -33,6 +33,7 @@ Not the key, not the model, not even the endpoint:
                                 OpenAI: none | minimal | low | medium | high
                                 Claude: low | medium | high | xhigh | max
     PROTEINCAD_AGENT_WEB_SEARCH let the model search the web    (on)
+    PROTEINCAD_AGENT_WEB_FETCH  let Claude read a page, capped  (off)
     PROTEINCAD_AGENT_STORE      keep a thread between turns     (on)
     PROTEINCAD_AGENT_TIMEOUT    seconds per request             (300)
     PROTEINCAD_AGENT_MAX_TOKENS reply cap, Claude only          (32000;
@@ -125,6 +126,19 @@ ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
 _FALLBACK_MODELS = ("claude-fable-5", "claude-opus-5", "claude-sonnet-5-5")
 _UPDATE_MODELS = ("claude-fable-5", "claude-mythos-5", "claude-opus-5-5",
                   "claude-sonnet-5-5")
+# The web tools. The dated variants filter what they fetch before it reaches the
+# conversation (so a long page costs the summary, not the page) and need a 4.6 or
+# later model; the basic one is what every model takes. A model or account that
+# refuses the newer type is moved to the older by `_drop_unsupported`, and one that
+# refuses `web_fetch` loses only that.
+WEB_SEARCH = "web_search_20260318"
+WEB_SEARCH_BASIC = "web_search_20250305"
+WEB_FETCH = "web_fetch_20260318"
+# A fetched page enters the conversation whole and is read again on every later
+# turn, so it is off unless asked for and, when on, capped: at most this many
+# fetches in one request, and this many tokens of any one page.
+WEB_FETCH_MAX_USES = 3
+WEB_FETCH_MAX_TOKENS = 6000
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 UPDATES_BETA = "thinking-display-updates-2026-08-18"
 # A paused turn is resumed this many times before it is called stuck.
@@ -364,6 +378,8 @@ class Settings:
     base_url: str = DEFAULT_BASE_URL
     effort: str = DEFAULT_EFFORT
     web_search: bool = True
+    # Claude only, and off: see WEB_FETCH_MAX_TOKENS.
+    web_fetch: bool = False
     store: bool = True
     timeout: int = 300
     # Required by the Messages API and meaningless to the Responses API, which
@@ -390,6 +406,7 @@ class Settings:
             base_url=asked_url or PROVIDERS[provider]["base_url"],
             effort=effort if effort in ALL_EFFORTS else DEFAULT_EFFORT,
             web_search=_flag("AGENT_WEB_SEARCH", True),
+            web_fetch=_flag("AGENT_WEB_FETCH", False),
             store=_flag("AGENT_STORE", True),
             timeout=int(_env("AGENT_TIMEOUT", "300")),
             max_tokens=int(_env("AGENT_MAX_TOKENS", "32000")),
@@ -408,6 +425,8 @@ class Settings:
             "provider_label": PROVIDERS[self.provider]["label"],
             "effort": clamp_effort(self.effort, self.provider),
             "web_search": self.web_search and "web_search" not in self.dropped,
+            "web_fetch": self.web_fetch and self.provider == "anthropic"
+                         and "web_fetch" not in self.dropped,
             "stored_thread": self.store and self.provider == "openai",
             # The provider's own address is not worth saying; anything else is,
             # because then the model is somebody else's and that matters.
@@ -909,7 +928,17 @@ class AnthropicModel(Model):
                 body["tools"] = converted
             if self.settings.web_search and "web_search" not in dropped:
                 body.setdefault("tools", []).append(
-                    {"type": "web_search_20250305", "name": "web_search"})
+                    {"type": WEB_SEARCH_BASIC if "web_search_dynamic" in dropped
+                     else WEB_SEARCH, "name": "web_search"})
+            # Reading a page the search found, or one the person named. It can only
+            # fetch an address already in the conversation, and it is opt-in
+            # (PROTEINCAD_AGENT_WEB_FETCH=1) because a page costs its length in
+            # input tokens on this turn and every one after.
+            if self.settings.web_fetch and "web_fetch" not in dropped:
+                body.setdefault("tools", []).append(
+                    {"type": WEB_FETCH, "name": "web_fetch",
+                     "max_uses": WEB_FETCH_MAX_USES,
+                     "max_content_tokens": WEB_FETCH_MAX_TOKENS})
 
         if "thinking" not in dropped:
             body["thinking"] = {"type": "adaptive"}
@@ -966,7 +995,17 @@ class AnthropicModel(Model):
         if ("thinking" in lowered or "adaptive" in lowered) and "thinking" in body:
             body.pop("thinking")
             return "thinking"
+        if "web_fetch" in lowered and "tools" in body:
+            kept = [tool for tool in body["tools"]
+                    if not str(tool.get("type", "")).startswith("web_fetch")]
+            if len(kept) != len(body["tools"]):
+                body["tools"] = kept
+                return "web_fetch"
         if "web_search" in lowered and "tools" in body:
+            for tool in body["tools"]:
+                if tool.get("type") == WEB_SEARCH:      # the older type before none
+                    tool["type"] = WEB_SEARCH_BASIC
+                    return "web_search_dynamic"
             kept = [tool for tool in body["tools"]
                     if not str(tool.get("type", "")).startswith("web_search")]
             if len(kept) != len(body["tools"]):
@@ -1020,7 +1059,8 @@ class AnthropicModel(Model):
                         "arguments": broken.get(call_id)
                                      or json.dumps(block.get("input") or {}),
                     })
-                elif kind == "server_tool_use" and block.get("name") == "web_search":
+                elif kind == "server_tool_use" and block.get("name") in ("web_search",
+                                                                          "web_fetch"):
                     searches += 1
                 elif kind == "fallback":
                     notices.append(

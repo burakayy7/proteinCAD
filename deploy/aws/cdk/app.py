@@ -196,6 +196,11 @@ settings = Settings(
     # a fraction of a cent a boot against a g4dn hour at about fifty.
     root_volume_gb=context("rootVolumeGb", 180, int),
     max_designs=context("maxDesigns", 8, int),
+    # The same count for an owner with no personal caps (`ownerQuotas` off), and only
+    # then. A ceiling against typos, not a budget: an hour of RFdiffusion holds about
+    # 60 designs of 60 residues, so the worker's wall is what really bounds a job and
+    # the API refuses the ones it cannot beat. Never below `maxDesigns`.
+    owner_max_designs=context("ownerMaxDesigns", 64, int),
     daily_jobs=context("dailyJobs", 20, int),
     concurrent_jobs=context("concurrentJobs", 2, int),
     global_daily_jobs=context("globalDailyJobs", 100, int),
@@ -204,14 +209,24 @@ settings = Settings(
     # email addresses -- the pool verifies and uniquifies those, so one cannot
     # be claimed by somebody who does not hold it. Empty means no guest tier
     # and one allowance for everybody, which is what this was before.
+    #
+    # Guests get zero, which CLOSES the GPU to them: no job, no machine start,
+    # no model download, a 403 that says so. Raise `guestDailyJobs` to open it
+    # again, to a paid tier or to friends; the quota code is the same code.
     owners=context("owners", ""),
-    guest_daily_jobs=context("guestDailyJobs", 2, int),
-    guest_global_daily_jobs=context("guestGlobalDailyJobs", 10, int),
+    # `off` lifts the three PER-PERSON caps -- jobs a day, jobs at once, machine
+    # starts a day -- for an owner, and only an owner. Anything else keeps them,
+    # and so does an empty `owners` (everybody is an owner then). The two
+    # deployment-wide caps below stay for everybody: they are what bounds the
+    # bill if an agent loops. See `uncapped` in proteincad/cloud_api.py.
+    owner_quotas=context("ownerQuotas", "on"),
+    guest_daily_jobs=context("guestDailyJobs", 0, int),
+    guest_global_daily_jobs=context("guestGlobalDailyJobs", 0, int),
     account_mb=context("accountMb", 5120, int),
     guest_account_mb=context("guestAccountMb", 250, int),
     machine_starts=context("machineStarts", 5, int),
     global_daily_launches=context("globalDailyLaunches", 20, int),
-    idle_minutes=context("idleMinutes", 15, int),
+    idle_minutes=context("idleMinutes", 20, int),
     job_timeout=context("jobTimeout", 3600, int),
     job_memory=context("jobMemory", "12g"),
     budget_usd=context("budgetUsd", 120, int),

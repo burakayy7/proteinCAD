@@ -117,6 +117,10 @@ export class StructureView {
     // only ever feed the 'opening' colour scheme.
     this.openingValues = null;
     this.openingThreshold = null;
+    // Per-residue shift (Å) between a wild-type and a mutant prediction, and the
+    // top of its scale. Only ever feeds the 'shift' colour scheme.
+    this.shiftValues = null;
+    this.shiftMax = 3;
 
     this.material = createMaterial({ vertexColors: true });
     this.instanceMaterial = createMaterial({ vertexColors: false });
@@ -134,6 +138,8 @@ export class StructureView {
       chainOverrides: this.chainColorOverrides,
       openingValues: this.openingValues,
       openingThreshold: this.openingThreshold,
+      shiftValues: this.shiftValues,
+      shiftMax: this.shiftMax,
     });
   }
 
@@ -168,6 +174,13 @@ export class StructureView {
     this.openingValues = values;
     this.openingThreshold = threshold;
     if (this.colorScheme === 'opening') this.refreshColors();
+  }
+
+  /** Hand the view a per-residue shift to colour by, or null to forget it. */
+  setShift(values, max = 3) {
+    this.shiftValues = values;
+    this.shiftMax = max;
+    if (this.colorScheme === 'shift') this.refreshColors();
   }
 
   setChainColor(chainIndex, hex) {

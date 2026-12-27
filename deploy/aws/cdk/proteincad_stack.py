@@ -172,6 +172,7 @@ class Settings:
     ami_parameter: str
     root_volume_gb: int
     max_designs: int
+    owner_max_designs: int
     daily_jobs: int
     concurrent_jobs: int
     global_daily_jobs: int
@@ -181,6 +182,7 @@ class Settings:
     # the GPU bill belongs to whoever deployed this rather than to whoever is
     # driving. Empty `owners` means no guest tier and one allowance for all.
     owners: str
+    owner_quotas: str
     guest_daily_jobs: int
     guest_global_daily_jobs: int
     # What an account may keep with it -- campaigns, and nothing else large --
@@ -654,6 +656,13 @@ class ProteincadStack(Stack):
             PROTEINCAD_DAILY_JOBS              20  jobs per person
             PROTEINCAD_CONCURRENT_JOBS          2  at once, per person
             PROTEINCAD_MACHINE_STARTS           5  starts per person
+            PROTEINCAD_OWNER_QUOTAS           off  lifts the last three for an owner
+
+        The last line is the owner's decision of 20 Dec 2026: twenty jobs a day
+        and two at a time stopped an agent finishing an experiment. Only an
+        owner is exempt (and only with an owner list, and only on exactly
+        `off`), and the two GLOBAL caps above it still bind that owner, which
+        is what keeps a looping agent from being an unbounded bill.
 
         The binding one is the global daily job cap. A hundred jobs is more
         work than a day has hours to run it in, so at the default the machine
@@ -1192,7 +1201,25 @@ id proteincad >/dev/null 2>&1 || useradd --system --create-home \
   --home-dir /opt/proteincad --shell /usr/sbin/nologin proteincad
 usermod -aG docker proteincad
 aws s3 sync --region "$REGION" "s3://$BUCKET/code/" /opt/proteincad/src
-python3 -m pip install --quiet boto3 2>/dev/null
+
+# boto3, for the interpreter that RUNS the worker -- not for whichever `python3`
+# is first on PATH. proteincad-sqs.service says /usr/bin/python3. The DLAMI of
+# 15 December 2026 puts a Python 3.11 in /usr/local/bin ahead of it; this line
+# used to say `python3 -m pip install boto3 2>/dev/null`, so boto3 went into
+# 3.11, the worker (3.10) died on its first call to AWS with "No module named
+# boto3", systemd restarted it every five seconds, and the panel sat on
+# "starting the worker" with no reason -- until a second machine was launched
+# beside the first, because nothing had ever said ready. The error went to
+# /dev/null. The check below is why that cannot be silent again.
+WORKER_PYTHON=/usr/bin/python3
+if ! "$WORKER_PYTHON" -c 'import boto3' 2>/dev/null; then
+  "$WORKER_PYTHON" -m pip install --quiet boto3 \
+    || apt-get install -y -qq python3-boto3 \
+    || true
+fi
+"$WORKER_PYTHON" -c 'import boto3' || die "the worker runs under $WORKER_PYTHON, \
+$("$WORKER_PYTHON" --version 2>&1), which has no boto3 and could not be given one, so \
+it would die on its first call to AWS. This is a boot problem, not a job problem."
 
 # --- the root helper ---------------------------------------------------
 # What ends this machine, and what puts off the dead-man switch. The worker
@@ -1291,6 +1318,20 @@ install -m 644 /opt/proteincad/src/proteincad-sqs.service \
   /etc/systemd/system/proteincad-sqs.service
 systemctl daemon-reload
 systemctl enable --now proteincad-sqs
+
+# A worker that dies on arrival is a boot that failed, and the record has to say
+# so. Restart=always means it never stays dead: it comes back every five seconds,
+# crashes again, and from outside that looks like a machine that is still
+# starting. Three restarts in twenty-odd seconds is not a slow start. A healthy
+# worker has restarted zero times by now, and one restart is allowed for the odd
+# throttled call.
+for _ in 1 2 3 4 5 6 7 8; do
+  sleep 3
+  RESTARTS=$(systemctl show proteincad-sqs -p NRestarts --value 2>/dev/null)
+  [ "${{RESTARTS:-0}}" -ge 3 ] && die "the worker started and stopped $RESTARTS times in its first \
+half minute. Its last words: $(journalctl -u proteincad-sqs -n 4 --no-pager -o cat 2>/dev/null \
+| tr '\\n' ' ' | cut -c1-300)"
+done
 echo "proteinCAD boot done"
 """
 
@@ -1663,10 +1704,15 @@ echo "proteinCAD boot done"
                 subnet.subnet_id for subnet in self.vpc.public_subnets),
             "PROTEINCAD_INSTANCE_TYPES": ",".join(self.settings.instance_types),
             "PROTEINCAD_MAX_DESIGNS": str(self.settings.max_designs),
+            "PROTEINCAD_OWNER_MAX_DESIGNS": str(self.settings.owner_max_designs),
+            # The worker's wall, so the API can refuse a job it cannot beat instead of
+            # letting a card spend the hour finding out. One setting feeds both.
+            "PROTEINCAD_JOB_TIMEOUT": str(self.settings.job_timeout),
             "PROTEINCAD_DAILY_JOBS": str(self.settings.daily_jobs),
             "PROTEINCAD_CONCURRENT_JOBS": str(self.settings.concurrent_jobs),
             "PROTEINCAD_GLOBAL_DAILY_JOBS": str(self.settings.global_daily_jobs),
             "PROTEINCAD_OWNERS": self.settings.owners,
+            "PROTEINCAD_OWNER_QUOTAS": self.settings.owner_quotas,
             "PROTEINCAD_GUEST_DAILY_JOBS": str(self.settings.guest_daily_jobs),
             "PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS": str(
                 self.settings.guest_global_daily_jobs),

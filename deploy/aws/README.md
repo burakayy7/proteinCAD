@@ -74,7 +74,7 @@ app not being there to turn the GPU off:
 
 | | stops it after | survives |
 |---|---|---|
-| in the app (`PROTEINCAD_EC2_IDLE`) | 15 min idle | — |
+| in the app (`PROTEINCAD_EC2_IDLE`) | 20 min idle | — |
 | on the box (systemd timer) | 30 min idle | the app crashing, the laptop closing, the network going |
 
 The second is the one that matters. The worker's `/health` now reports `busy`
@@ -127,7 +127,7 @@ the weights and the Python environment add up to about 25 GB, and a machine
 that had to reinstall them on every start would take an hour to wake instead of
 a minute.
 
-With a 15-minute idle timer, an afternoon of designing costs an afternoon of
+With a 20-minute idle timer, an afternoon of designing costs an afternoon of
 GPU. Leaving the tab open overnight costs nothing, because nothing asked for
 anything and the box stopped itself.
 
@@ -282,7 +282,7 @@ sequence and fold stage — works exactly as it did on Colab.
 | `PROTEINCAD_EC2_TOKEN` | `PROTEINCAD_COMPUTE_TOKEN` | must match `PROTEINCAD_WORKER_TOKEN` on the box |
 | `PROTEINCAD_EC2_ADDRESS` | `public` | `public`, `private`, or a hostname you own |
 | `PROTEINCAD_EC2_SCHEME` | `http` | `https` if you put a certificate in front of the worker |
-| `PROTEINCAD_EC2_IDLE` | `15` | minutes with no job before the app stops it. `0` leaves it to the box |
+| `PROTEINCAD_EC2_IDLE` | `20` | minutes with no job before the app stops it. `0` leaves it to the box |
 | `PROTEINCAD_EC2_BOOT` | `600` | seconds to wait for a starting instance before giving up |
 
 ### Addressing
@@ -323,7 +323,7 @@ while you are still setting a design up and even the first one is instant.
 One is not enough, because the failure that costs money is the app not being
 there to turn the GPU off.
 
-**In the app** (`PROTEINCAD_EC2_IDLE`, 15 minutes). Stops the instance once no
+**In the app** (`PROTEINCAD_EC2_IDLE`, 20 minutes). Stops the instance once no
 job has needed it for that long. It will not stop one with a job on it, and
 before stopping it asks the worker whether it is busy — so a run started by a
 previous run of the app is not thrown away.

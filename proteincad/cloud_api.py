@@ -59,6 +59,10 @@ nothing here knows an account number.
     PROTEINCAD_INSTANCE            the GPU instance id
     PROTEINCAD_REGION              region for the clients
     PROTEINCAD_MAX_DESIGNS         cap on designs per job          (8)
+    PROTEINCAD_OWNER_MAX_DESIGNS   the same, for an owner with no personal caps
+                                   (see OWNER_QUOTAS)              (64)
+    PROTEINCAD_JOB_TIMEOUT         the worker's wall, which a job
+                                   is refused for if it cannot beat (3600)
     PROTEINCAD_MAX_SPEC_BYTES      cap on the structure in a spec  (5 MB)
     PROTEINCAD_DAILY_JOBS          per user, per UTC day           (20)
     PROTEINCAD_CONCURRENT_JOBS     per user, at once               (2)
@@ -67,8 +71,19 @@ nothing here knows an account number.
                                    the limits above. Everyone else gets the
                                    two below. Empty means there is no guest
                                    tier and everybody gets the limits above.
-    PROTEINCAD_GUEST_DAILY_JOBS    per guest, per UTC day          (2)
-    PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS  all guests together, per day  (10)
+    PROTEINCAD_OWNER_QUOTAS        `off` lifts the three limits above that are
+                                   per person -- jobs a day, jobs at once, machine
+                                   starts a day -- for an owner, and only for one.
+                                   Anything else, or nothing, keeps them. The two
+                                   deployment-wide caps stay for everybody: they
+                                   are the bill's ceiling if an agent loops. Has
+                                   no effect with no owner list. See `uncapped`.
+    PROTEINCAD_GUEST_DAILY_JOBS    per guest, per UTC day          (0)
+    PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS  all guests together, per day  (0)
+                                   Zero, the default, closes the GPU to
+                                   everyone who is not an owner: no job, no
+                                   machine start, no model download. See
+                                   `guests_closed`.
     PROTEINCAD_LINK_SECONDS        life of a presigned result link (300)
 
 The GPU machine, which exists only while it is working:
@@ -85,7 +100,7 @@ The GPU machine, which exists only while it is working:
                                    menu entry that fails at RunInstances.
     PROTEINCAD_MACHINE_STARTS      machine starts per user, per UTC day  (5)
     PROTEINCAD_GLOBAL_DAILY_LAUNCHES  launches by everyone, per day     (20)
-    PROTEINCAD_IDLE_MINUTES        idle before it shuts itself down     (15)
+    PROTEINCAD_IDLE_MINUTES        idle before it shuts itself down     (20)
 
 And the machine with no card in it, which is optional and absent unless all
 three of these are set (see `fleet_ready`):
@@ -145,7 +160,7 @@ from .design import (build_fold_spec, build_fold_spec_for_text,
                      build_placer_spec_for_text, build_predict_spec, dock_options,
                      build_predict_spec_for_entities, build_predict_spec_for_text,
                      count_atoms, design_options,
-                     placer_options, predict_options, validate_spec)
+                     placer_options, predict_options, unfinishable, validate_spec)
 
 # One table per Lambda, so the routes a function serves and the permissions its
 # role carries are the same list written twice and checkable against each other.
@@ -555,17 +570,124 @@ def tier_of(request: Request) -> str:
     return OWNER if email and email in allowed else GUEST
 
 
+def guests_closed() -> bool:
+    """Is the GPU reserved for the owners?
+
+    True when a guest's daily allowance is zero, which is the default and what
+    this deployment ships with. Closed is not a very small quota: a guest who
+    is told "you have used your 0 jobs for today, they come back at midnight"
+    has been told something false, and will wait for midnight. So it is its own
+    answer, a 403 that says nobody is waiting on a reset, and it is given
+    *before* anything is counted, queued or started.
+
+    It is the zero that closes it and not a separate switch, so that opening it
+    again later -- to a paid tier, say -- is the number the deployment already
+    has, and the quota code below it is the code that was already tested.
+    Fails shut: an unset or unreadable value is zero.
+    """
+    return number("GUEST_DAILY_JOBS", 0) <= 0
+
+
+# What a counter is told its limit is when a tier has none. The counter is still
+# kept -- the page shows "12 jobs today" -- so it needs a number, and this one is
+# past anything a day can reach.
+NO_CAP = 1_000_000_000
+
+# The id the waker starts machines under. Named once because it is the one caller
+# of `start_machine` that is not a person, and `uncapped` must never apply to it.
+WAKER = "waker"
+
+
+def uncapped(tier: str) -> bool:
+    """Does this caller have no personal cap on jobs, jobs at once or machine starts?
+
+    The owner asked for it: twenty jobs a day and two at a time stopped an agent
+    from finishing an experiment, and the discipline that matters is the agent's
+    own (see MONEY AND HONESTY in web/agent-instructions.md), not a counter that
+    refuses it halfway through a campaign.
+
+    Three things must all be true, and each fails toward the old limits:
+
+      * the deployment says `OWNER_QUOTAS=off` in so many words. Unset, empty,
+        `on` or a typo keep the caps, so a bad edit costs an agent a refusal and
+        never costs a bill;
+      * there is an owner list. With none, everybody is an owner (see `tier_of`),
+        and a deployment whose sign-up is open must not turn that into an uncapped
+        GPU for strangers;
+      * the caller IS an owner: a verified email on that list, which is what
+        `tier_of` already insists on.
+
+    What it does not lift: the deployment-wide caps (`GLOBAL_DAILY_JOBS`,
+    `GLOBAL_DAILY_LAUNCHES`), which are the ceiling on the bill when something
+    loops; the idle timer; and the guest closure. And the waker is not an owner
+    -- it is a loop, and a loop is exactly what a cap is for.
+    """
+    return (tier == OWNER and bool(owners())
+            and setting("OWNER_QUOTAS", "on").strip().lower() == "off")
+
+
+def design_cap(tier: str) -> int:
+    """How many designs one job may ask for.
+
+    Eight, for everybody, was the first number this deployment shipped with: a
+    guess made while the site was open to anyone who signed up, written down only
+    as "bounds the damage" (PUBLIC-DEPLOY.md), with no measurement behind it. At 80
+    residues eight designs is about eleven minutes of a one-hour wall, so it was
+    cutting a job to a fifth of what the wall allows, and a campaign that wanted
+    forty designs paid the model's ~100 s load five times instead of once.
+
+    An owner with no personal caps (`uncapped`) gets `OWNER_MAX_DESIGNS`, a ceiling
+    that is only there so a typo cannot ask for 5000. What actually bounds a job is
+    time, and `clean_spec` refuses the ones RFdiffusion's measured rate says cannot
+    finish. Never lower than the public cap, so a deployment cannot set the owner's
+    below a guest's by accident.
+    """
+    public = number("MAX_DESIGNS", 8)
+    if uncapped(tier):
+        return max(public, number("OWNER_MAX_DESIGNS", 64))
+    return public
+
+
+# What a person is told. One copy, here, because the page draws whatever this
+# says (`quota.notice`): the sentence is not in the JavaScript to drift from the
+# rule it describes. It says what still works, because "no" with nothing after
+# it reads as a broken site, and what to do instead, because the real answer for
+# somebody with a GPU is that this is open source.
+CLOSED_NOTICE = (
+    "Designing proteins on proteinCAD's own GPUs is not open to the public yet, "
+    "so this account cannot start a design, a fold or a machine here. Everything "
+    "that runs in your browser still works: viewing and measuring structures, the "
+    "unfolding landscape, and the agent with your own OpenAI or Anthropic key "
+    "(it just cannot send GPU jobs). To run designs yourself, run proteinCAD on "
+    "your own machine against a GPU you pay for -- it is open source: "
+    "python3 -m proteincad.")
+
+
+def refuse_guest(tier: str, what: str = "") -> None:
+    """Raise the closed answer if this caller is a guest and guests are shut out.
+
+    Called at the top of every route that can spend, before it reads or writes
+    anything. A refusal here costs nothing to undo because nothing was done.
+    """
+    if tier == GUEST and guests_closed():
+        # 403 and not 429: nothing about this comes back at midnight, and the
+        # agent's loop treats 429 as "wait", which is the wrong thing to do.
+        raise ApiError(
+            (f"{what}: " if what else "") + CLOSED_NOTICE
+            + " This will not change by trying again.", 403)
+
+
 def limits_for(tier: str) -> dict:
     """What this tier may spend. The only thing a tier decides."""
     if tier == GUEST:
         return {
-            "daily": number("GUEST_DAILY_JOBS", 2),
-            "pool": number("GUEST_GLOBAL_DAILY_JOBS", 10),
+            "daily": number("GUEST_DAILY_JOBS", 0),
+            "pool": number("GUEST_GLOBAL_DAILY_JOBS", 0),
             "pool_key": ("GUEST", "QUOTA#" + today()),
             "pool_label": "everyone who is a guest here",
         }
-    return {"daily": number("DAILY_JOBS", 20), "pool": 0, "pool_key": None,
-            "pool_label": ""}
+    return {"daily": NO_CAP if uncapped(tier) else number("DAILY_JOBS", 20),
+            "pool": 0, "pool_key": None, "pool_label": ""}
 
 
 def check_quota(user_id: str, tier: str = OWNER) -> None:
@@ -577,6 +699,7 @@ def check_quota(user_id: str, tier: str = OWNER) -> None:
     one number. If a later cap refuses, every slot taken is handed straight
     back.
     """
+    refuse_guest(tier, "this job was not queued")
     day = today()
     taken = []
     global_key = ("GLOBAL", "QUOTA#" + day)
@@ -617,6 +740,8 @@ def check_quota(user_id: str, tier: str = OWNER) -> None:
     # never hand a held slot back, and the user would be locked out until
     # somebody noticed. Counting self-heals. Two requests in the same instant
     # can both pass this, which the daily caps then bound.
+    if uncapped(tier):
+        return
     running = open_jobs(user_id)
     allowed = number("CONCURRENT_JOBS", 2)
     if running >= allowed:
@@ -648,11 +773,11 @@ def start_counters(user_id: str, of: str = GPU_FLEET) -> tuple:
              ("STARTS#" if of == GPU_FLEET else f"STARTS#{of}#") + day))
 
 
-def take_start_quota(user_id: str, of: str = GPU_FLEET) -> bool:
+def take_start_quota(user_id: str, of: str = GPU_FLEET, capped: bool = True) -> bool:
     """Charge one machine start. Global first, so a refusal costs least to undo.
 
     Starting a machine is not free even when it runs nothing: the idle timeout
-    bounds it, but fifteen idle minutes is still eight cents on top of the boot
+    bounds it, but twenty idle minutes is still eleven cents on top of the boot
     it just paid for, and somebody who can press a button fifty times can spend
     real money without designing anything. These are the cap on that.
     """
@@ -663,7 +788,9 @@ def take_start_quota(user_id: str, of: str = GPU_FLEET) -> bool:
             f"proteinCAD has started its {number('GLOBAL_DAILY_LAUNCHES', 20)} "
             f"{noun}s for today. The limit is for everyone together, and it resets in "
             f"{resets_in()}.", 429)
-    if not _take(*mine, number("MACHINE_STARTS", 5)):
+    # `capped=False` is an owner who has no personal cap. The tally is still
+    # kept, and the deployment-wide one above still applies.
+    if not _take(*mine, number("MACHINE_STARTS", 5) if capped else NO_CAP):
         _give_back(*everyone)
         return False
     return True
@@ -698,12 +825,16 @@ def quota_used(user_id: str, tier: str = OWNER) -> dict:
             return 0
         return int(item_to_dict(got.get("Item") or {}).get("jobs") or 0)
 
+    free = uncapped(tier)
     out = {
         "used": count("USER#" + user_id, "QUOTA#" + day),
-        "daily": limits["daily"],
-        "concurrent": number("CONCURRENT_JOBS", 2),
+        # None, not a big number: a page that did arithmetic on a billion would
+        # draw "999999988 jobs left". `unlimited` is the word the page reads.
+        "daily": None if free else limits["daily"],
+        "concurrent": None if free else number("CONCURRENT_JOBS", 2),
         "starts_used": count("USER#" + user_id, "STARTS#" + day),
-        "starts": number("MACHINE_STARTS", 5),
+        "starts": None if free else number("MACHINE_STARTS", 5),
+        "unlimited": free,
         "resets_in": resets_in(),
         "tier": tier,
         # Only when there is something to be other than. A deployment with no
@@ -714,6 +845,13 @@ def quota_used(user_id: str, tier: str = OWNER) -> dict:
     if limits["pool_key"] is not None:
         out["pool_used"] = count(*limits["pool_key"])
         out["pool"] = limits["pool"]
+    # Said in the payload so the page can disable Run and say why, instead of
+    # offering a button that is certain to be refused. The refusal above is the
+    # rule; this is only the page being told what the rule is.
+    closed = tier == GUEST and guests_closed()
+    out["closed"] = closed
+    if closed:
+        out["notice"] = CLOSED_NOTICE
     return out
 
 
@@ -867,8 +1005,12 @@ def check_structure(text: str, what: str) -> None:
         raise ApiError(f"{what} contains no ATOM or HETATM records.", 400)
 
 
-def clean_spec(spec) -> dict:
+def clean_spec(spec, tier: str = GUEST) -> dict:
     """Everything the hosted API checks before design.py's own validator runs.
+
+    `tier` only decides how many designs one job may ask for (`design_cap`), and it
+    defaults to the smaller allowance: a caller that forgets to say who is asking
+    gets the old cap, never a larger one.
 
     Ordered so the message names the first real problem: a wrong sort of file
     is a better answer than a complaint about its atom count.
@@ -914,9 +1056,15 @@ def clean_spec(spec) -> dict:
 
     # Decided here, never by the caller. Out here there is one runner.
     spec["model"] = "ec2"
-    cap = number("MAX_DESIGNS", 8)
+    cap = design_cap(tier)
     spec.setdefault("run", {})["numDesigns"] = max(
         1, min(int(spec["run"].get("numDesigns", 1) or 1), cap))
+    # The wall. With the count no longer a stand-in for time, say so before a card is
+    # started for a job the worker will stop an hour later and return nothing from.
+    # Free, and the same answer `/design/validate` gives, so a dry run finds it.
+    why = unfinishable(spec, number("JOB_TIMEOUT", 3600))
+    if why:
+        raise ApiError(why, 400)
     # Stage three's work is its sample count, not its result count, so
     # MAX_DESIGNS above does not bound it: it caps `keep`, which is how many
     # models come back. A capped sample count is what bounds the GPU time, and
@@ -1007,7 +1155,7 @@ def presign(key: str) -> str:
 # -------------------------------------------------------------------- queuing
 
 
-def wake_machine(user_id: str, spec: dict | None = None) -> None:
+def wake_machine(user_id: str, spec: dict | None = None, tier: str = OWNER) -> None:
     """Make sure something will pick this job up. Never fatal.
 
     Sending a design works without having pressed any button: if there is no
@@ -1070,7 +1218,7 @@ def wake_machine(user_id: str, spec: dict | None = None) -> None:
 
         kind = gpu_for_spec(spec) if one == GPU_FLEET else default_for(one)
         try:
-            start_machine(user_id, kind)
+            start_machine(user_id, kind, tier)
             return
         except ApiError as error:
             remember_wanted_gpu(kind, one)
@@ -1171,7 +1319,7 @@ def queue(spec: dict, user_id: str, tier: str = OWNER) -> dict:
         _refund(user_id, tier)
         raise ApiError("the job could not be queued; nothing was started", 502)
 
-    wake_machine(user_id, spec)
+    wake_machine(user_id, spec, tier)
     return job_to_dict(item)
 
 
@@ -1222,6 +1370,10 @@ def health(request: Request) -> dict:
         # Tells the panel to put a sign-in control up before anything is tried.
         "auth": "cognito",
         "hosted": True,
+        # Whether a stranger who makes an account can run designs here. The page
+        # says so before somebody makes one to find out. Only a statement about
+        # the deployment: it names nobody.
+        "open_to_public": not (bool(owners()) and guests_closed()),
     }
 
 
@@ -1258,7 +1410,7 @@ def predict_catalogue(request: Request) -> dict:
     image that runs one."""
     why = predictor_missing()
     catalogue = {**predict_options(), "available": not why, "why": why}
-    catalogue["max_samples"] = number("MAX_DESIGNS", 8)
+    catalogue["max_samples"] = design_cap(tier_of(request))
     return catalogue
 
 
@@ -1275,7 +1427,7 @@ def dock_catalogue(request: Request) -> dict:
         if option["key"] == "table":
             option["choices"] = list(RPXDOCK_MODELS)
         elif option["key"] == "keep":
-            option["max"] = number("MAX_DESIGNS", 8)
+            option["max"] = design_cap(tier_of(request))
             option["default"] = min(option["default"], option["max"])
     return {**catalogue, "available": not why, "why": why, "runner": "cloud"}
 
@@ -1283,7 +1435,7 @@ def dock_catalogue(request: Request) -> dict:
 @API.route("POST", "/dock/validate")
 def dock_validate(request: Request) -> dict:
     """What a dock would be taken for. Queues nothing and counts against nothing."""
-    spec = clean_spec(dock_spec(request, caller(request)))
+    spec = clean_spec(dock_spec(request, caller(request)), tier_of(request))
     return {"ok": True, "mode": spec["mode"], "runner": spec["model"], "run": spec["run"],
             **dock_reply({}, spec)}
 
@@ -1498,7 +1650,7 @@ def design_validate(request: Request) -> dict:
     against the daily job allowance would teach everyone to skip it.
     """
     try:
-        spec = clean_spec(request.json)
+        spec = clean_spec(request.json, tier_of(request))
     except ApiError as error:
         # A refusal is the answer, not a failure: the agent reads it and fixes
         # the spec. 200 with `accepted: false` rather than a 400, so a dry run
@@ -1534,7 +1686,7 @@ def job_complex(request: Request) -> dict:
 
 @SUBMIT.route("POST", "/design")
 def design(request: Request) -> dict:
-    return queue(clean_spec(request.json), caller(request), tier_of(request))
+    return queue(clean_spec(request.json, tier_of(request)), caller(request), tier_of(request))
 
 
 @SUBMIT.route("POST", "/fold")
@@ -1598,7 +1750,7 @@ def fold(request: Request) -> dict:
     except ValueError as error:
         raise ApiError(str(error), 400) from error
 
-    job = queue(clean_spec(spec), user_id, tier_of(request))
+    job = queue(clean_spec(spec, tier_of(request)), user_id, tier_of(request))
     # What the caller needs to report without fetching the spec back: which
     # chains are being designed, and how they were tied.
     run = spec.get("run") or {}
@@ -1630,7 +1782,7 @@ def job_fold(request: Request) -> dict:
     except ValueError as error:
         raise ApiError(str(error), 400) from error
     # A fold is a GPU run like any other, so it is billed like any other.
-    cleaned = clean_spec(spec)
+    cleaned = clean_spec(spec, tier_of(request))
     queued = queue(cleaned, user_id, tier_of(request))
     # Residues the design carried over from its input are held without anybody
     # asking, so which ones is part of the answer.
@@ -1679,7 +1831,7 @@ def placer(request: Request) -> dict:
     except ValueError as error:
         raise ApiError(str(error), 400) from error
 
-    job = queue(clean_spec(spec), user_id, tier_of(request))
+    job = queue(clean_spec(spec, tier_of(request)), user_id, tier_of(request))
     # What the caller reports without fetching the spec back.
     job["site"] = spec.get("site") or {}
     job["samples"] = (spec.get("run") or {}).get("samples")
@@ -1710,7 +1862,7 @@ def predict(request: Request) -> dict:
             spec = build_predict_spec_for_entities(payload.get("entities") or [], name, settings)
     except (ValueError, TypeError) as error:
         raise ApiError(str(error), 400) from error
-    spec = clean_spec(spec)
+    spec = clean_spec(spec, tier_of(request))
     return predict_reply(queue(spec, user_id, tier_of(request)), spec)
 
 
@@ -1756,7 +1908,7 @@ def dock(request: Request) -> dict:
     cardless lane where there is one, and billed and quota'd like any run.
     """
     user_id = caller(request)
-    spec = clean_spec(dock_spec(request, user_id))
+    spec = clean_spec(dock_spec(request, user_id), tier_of(request))
     return dock_reply(queue(spec, user_id, tier_of(request)), spec)
 
 
@@ -1770,7 +1922,7 @@ def job_predict(request: Request) -> dict:
         spec = build_predict_spec(StoredJob(job), index, request.json)
     except (ValueError, TypeError) as error:
         raise ApiError(str(error), 400) from error
-    spec = clean_spec(spec)
+    spec = clean_spec(spec, tier_of(request))
     return predict_reply(queue(spec, user_id, tier_of(request)), spec)
 
 
@@ -1790,7 +1942,7 @@ def job_placer(request: Request) -> dict:
         spec = build_placer_spec(StoredJob(job), index, request.json)
     except ValueError as error:
         raise ApiError(str(error), 400) from error
-    return queue(clean_spec(spec), user_id, tier_of(request))
+    return queue(clean_spec(spec, tier_of(request)), user_id, tier_of(request))
 
 
 # ------------------------------------------------------------- the machine
@@ -2162,7 +2314,7 @@ def machine_view(user_id: str = "", of: str = GPU_FLEET) -> dict:
         # carries the reason per engine; this is the raw fact behind it, for a
         # reader that wants to see the list rather than the sentence.
         "image_engines": image_engines(state) if here else [],
-        "idle_minutes": number("IDLE_MINUTES", 15),
+        "idle_minutes": number("IDLE_MINUTES", 20),
         # How this machine came up and what it spent the time on. The only way
         # to know whether a change to the boot helped is to have the number.
         "boot_mode": state.get("boot_mode", "") if here else "",
@@ -2843,7 +2995,7 @@ def launch(user_id: str, gone_ago: float = 0.0, instance_type: str = "",
         f"[{last}]", 503)
 
 
-def start_machine(user_id: str, instance_type: str = "") -> dict:
+def start_machine(user_id: str, instance_type: str = "", tier: str = OWNER) -> dict:
     """Start one if there is not one. Idempotent by design.
 
     Pressing Start when somebody else has already started it is not an error
@@ -2861,6 +3013,11 @@ def start_machine(user_id: str, instance_type: str = "") -> dict:
     and the other does not, they drain different queues, and the whole point
     of the cardless one is to be able to score sites while the card designs.
     """
+    # Before anything at all. `tier` defaults to owner because the callers that
+    # do not pass one are this process's own -- the waker, and a job that
+    # already passed `check_quota` -- and neither is a person to turn away.
+    refuse_guest(tier, "no machine was started")
+
     # Validated before anything is read or written, so an unknown type is a
     # 400 rather than a launch lock taken for a machine that cannot start.
     # The type is also what decides which machine this is: naming a c7i asks
@@ -2892,7 +3049,7 @@ def start_machine(user_id: str, instance_type: str = "") -> dict:
         # machine; show them what it is doing.
         return machine_view(user_id)
 
-    if not take_start_quota(user_id, of):
+    if not take_start_quota(user_id, of, capped=not (uncapped(tier) and user_id != WAKER)):
         release_launch_lock(of=of)
         raise ApiError(
             f"you have started the {fleet(of)['noun']} {number('MACHINE_STARTS', 5)} "
@@ -2977,7 +3134,7 @@ def machine_start(request: Request) -> dict:
     cheaper and useless, because the server grew an option.
     """
     payload = request.json if isinstance(request.json, dict) else {}
-    return start_machine(caller(request), str(payload.get("type") or ""))
+    return start_machine(caller(request), str(payload.get("type") or ""), tier_of(request))
 
 
 def retire_machine(user_id: str, of: str = GPU_FLEET) -> dict:
@@ -3030,12 +3187,18 @@ def want_fleet(payload) -> str:
 def machine_retire(request: Request) -> dict:
     """Retire the GPU machine, or `{"machine": "cpu"}` for the other one."""
     payload = request.json if isinstance(request.json, dict) else {}
-    return retire_machine(caller(request), want_fleet(payload))
+    user_id = caller(request)
+    # Not a spend, but a guest has no business telling the owner's machine to
+    # go away: with the GPU closed to them, nothing on it is theirs.
+    refuse_guest(tier_of(request), "the machine was not retired")
+    return retire_machine(user_id, want_fleet(payload))
 
 
 @SUBMIT.route("POST", "/machine/models/{name}")
 def machine_model(request: Request) -> dict:
     caller(request)
+    # Downloading weights onto the machine is paid for in disk and minutes.
+    refuse_guest(tier_of(request), "nothing was downloaded")
     return want_model(request.params["name"])
 
 
@@ -3385,6 +3548,17 @@ def account_tickets(request: Request) -> dict:
     return {"posts": posts, "usage": used}
 
 
+OUTCOME_CHARS = 1200
+
+
+def outcome_text(said) -> str:
+    """The page's few facts about a chat, as compact JSON, or nothing if too big."""
+    if not isinstance(said, dict):
+        return ""
+    text = json.dumps(said, separators=(",", ":"), ensure_ascii=False)
+    return text if len(text) <= OUTCOME_CHARS else ""
+
+
 @API.route("POST", "/account/campaigns/{campaign_id}/commit")
 def account_commit(request: Request) -> dict:
     """Record that a campaign's objects are all there, and how big they truly are."""
@@ -3415,6 +3589,9 @@ def account_commit(request: Request) -> dict:
         "updated": number_of("updated"), "rev": int(number_of("rev")),
         "bytes": size, "committed": now(),
     }
+    outcome = outcome_text(said.get("outcome"))
+    if outcome:
+        row["outcome"] = outcome
     client("dynamodb").put_item(TableName=table, Item={
         "pk": {"S": "ACCOUNT#" + user_id}, "sk": {"S": "CAMPAIGN#" + campaign_id},
         **dict_to_item(row)})
@@ -3674,7 +3851,7 @@ def wake_one(of: str) -> dict:
     try:
         # Charged to the machine rather than to a person: nobody pressed
         # anything, and the global launch cap still applies.
-        start_machine("waker", kind or default_for(of))
+        start_machine(WAKER, kind or default_for(of))
     except ApiError as error:
         print(f"[waker] could not start one: {error}", flush=True)
         return {"waiting": waiting, "launched": False, "error": str(error)}

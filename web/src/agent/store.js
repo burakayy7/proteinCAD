@@ -173,13 +173,37 @@ export class Campaign {
     this.state = state;
     this.mirror = mirror;
     this._dirty = false;
+    // Set by `BrowserAgent.delete` before the rows go. A loop still stepping this
+    // campaign -- stalled in a model call, say -- finds every write below a no-op,
+    // so nothing it does when it wakes can put the campaign back.
+    this.deleted = false;
   }
 
   get id() { return this.state.id; }
 
   get key() { return `${this.owner}/${this.state.id}`; }
 
-  get cancelled() { return Boolean(this.state.cancel_requested); }
+  get cancelled() { return Boolean(this.state.cancel_requested) || this.deleted; }
+
+  /**
+   * A write to this campaign's rows, unless it has been deleted.
+   *
+   * The check is inside the transaction, not before it: `run` opens the database
+   * first, so a write that passed an outer check could still start its
+   * transaction after `Campaign.remove` had finished and rebuild what it deleted.
+   * Here the flag is read in the same turn the transaction is made, and a
+   * transaction made before the delete runs before it.
+   */
+  _notDeleted() {
+    if (this.deleted) throw new Error('this campaign was deleted, so nothing was written');
+  }
+
+  _write(stores, work) {
+    return run(stores, 'readwrite', (...handles) => {
+      if (this.deleted) return undefined;
+      return work(...handles);
+    });
+  }
 
   static async create(owner, goal, options = {}) {
     const id = newId();
@@ -342,7 +366,8 @@ export class Campaign {
     // "which copy is newer" has to be answered the same way on both.
     this.state.rev = (this.state.rev || 0) + 1;
     const snapshot = { key: this.key, owner: this.owner, ...this.state };
-    await run(['campaigns'], 'readwrite', (store) => { store.put(snapshot); });
+    await this._write(['campaigns'], (store) => { store.put(snapshot); });
+    if (this.deleted) return;
     this._dirty = true;
     if (this.mirror) this.mirror.schedule(this);
   }
@@ -356,7 +381,7 @@ export class Campaign {
       at: Date.now() / 1000,
       ...event,
     };
-    await run(['events'], 'readwrite', (store) => { store.put(record); });
+    await this._write(['events'], (store) => { store.put(record); });
     await this.save();
     const { key, ...plain } = record;
     return plain;
@@ -425,9 +450,10 @@ export class Campaign {
   }
 
   async saveThread(thread) {
-    await run(['files'], 'readwrite', (store) => {
+    await this._write(['files'], (store) => {
       store.put({ key: this.threadKey, name: 'thread', thread, at: Date.now() / 1000 });
     });
+    if (this.deleted) return;
     // `save` is what normally tells the mirror something changed, and this does
     // not call it: the thread is deliberately kept out of the campaign record.
     if (this.mirror) this.mirror.schedule(this);
@@ -437,7 +463,8 @@ export class Campaign {
 
   async writeFile(name, text) {
     const clean = safeName(name);
-    await run(['files'], 'readwrite', (store) => {
+    this._notDeleted();
+    await this._write(['files'], (store) => {
       store.put({ key: this.key, name: clean, text: String(text),
                   bytes: String(text).length, at: Date.now() / 1000 });
     });
@@ -448,7 +475,8 @@ export class Campaign {
   async writeBinary(name, data) {
     const clean = safeName(name);
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    await run(['files'], 'readwrite', (store) => {
+    this._notDeleted();
+    await this._write(['files'], (store) => {
       store.put({ key: this.key, name: clean, binary: bytes,
                   bytes: bytes.length, at: Date.now() / 1000 });
     });
@@ -517,7 +545,8 @@ export class Campaign {
       download: `agent/${this.state.id}/artifacts/${clean}`,
       ...meta,
     };
-    await run(['artifacts'], 'readwrite', (store) => {
+    this._notDeleted();
+    await this._write(['artifacts'], (store) => {
       store.put({ key: this.key, text: String(text), ...record });
     });
     this.state.artifacts = (this.state.artifacts || []).filter((a) => a.name !== clean);
@@ -693,6 +722,8 @@ function summaryOf(row) {
     budget: row.budget,
     spent: row.spent,
     usage: row.usage,
+    // How many times the conversation was folded, and where the line is.
+    compaction: row.compaction || null,
     notes: (row.notes || []).length,
     seq: row.seq || 0,
     error: row.error || '',

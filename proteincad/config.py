@@ -32,7 +32,7 @@ runner on; everything else has a working default.
     PROTEINCAD_EC2_TOKEN            bearer token for the worker
                                                         (COMPUTE_TOKEN)
     PROTEINCAD_EC2_IDLE             minutes idle before it is
-                                    stopped; 0 never             (15)
+                                    stopped; 0 never             (20)
     PROTEINCAD_EC2_BOOT             seconds to wait for it to
                                     come up                      (600)
 
@@ -207,7 +207,7 @@ class Config:
     ec2_scheme: str = "http"
     ec2_address: str = "public"
     ec2_token: str = ""
-    ec2_idle_minutes: float = 15.0
+    ec2_idle_minutes: float = 20.0
     ec2_boot_timeout: int = 600
 
     # The hosted deployment this copy may borrow a GPU from, by being one of
@@ -351,7 +351,7 @@ def from_env(**overrides) -> Config:
         # separate only so a deployment can talk to a Colab tunnel and an EC2
         # box at the same time without them sharing a secret.
         ec2_token=str(_env("EC2_TOKEN", "") or _env("COMPUTE_TOKEN", "")),
-        ec2_idle_minutes=float(_env("EC2_IDLE", 15)),
+        ec2_idle_minutes=float(_env("EC2_IDLE", 20)),
         ec2_boot_timeout=int(_env("EC2_BOOT", 600)),
         # The hosted deployment, for borrowing its GPU. Every one of these has
         # a default read from web/config.json when it is left unset, so a

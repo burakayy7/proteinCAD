@@ -481,6 +481,87 @@ if _bash:
 else:
     check("the rendered boot script parses as bash", True, "no bash to ask")
 
+# The worker has to be able to import boto3, or it dies on its first call to AWS
+# and restarts every five seconds for ever. On 20 Dec 2026 that is exactly what
+# happened: the DLAMI of 15 Dec put a Python 3.11 first on PATH, the boot script
+# said `python3 -m pip install boto3 2>/dev/null` and so installed it there, and
+# the unit runs /usr/bin/python3 (3.10). Both machines booted, neither said
+# ready, a second was launched beside the first, and the panel said "starting the
+# worker" for twenty minutes. Nothing in the suites could see it, because the
+# suites run on the interpreter that has boto3. So: the interpreter the boot
+# script installs for is the one the unit starts, and a failure is spoken.
+_unit = (ROOT / "deploy" / "aws" / "worker" / "proteincad-sqs.service").read_text()
+_exec = re.search(r"^ExecStart=(\S+)\s", _unit, re.M)
+_unit_python = _exec.group(1) if _exec else ""
+_script = boot.replace("\\\n", "")           # line continuations, as bash reads them
+_declared = re.search(r"^WORKER_PYTHON=(\S+)$", _script, re.M)
+check("the boot script names the interpreter the worker unit starts",
+      bool(_declared) and _declared.group(1) == _unit_python,
+      f"script {_declared.group(1) if _declared else None}, unit {_unit_python}")
+check("it never installs boto3 for a bare `python3`, which is whichever is first on PATH",
+      not re.search(r"^\s*python3 -m pip install[^\n]*boto3", _script, re.M))
+check("it does not throw the installer's complaint away",
+      not re.search(r'pip install[^\n]*boto3[^\n]*2>\s*/dev/null', _script))
+_gate = _script.find('"$WORKER_PYTHON" -c \'import boto3\' || die')
+check("and it checks boto3 imports under that interpreter before the worker starts",
+      0 <= _gate < _script.find("systemctl enable --now proteincad-sqs"))
+check("a worker that restarts three times in its first half minute fails the boot, "
+      "with the last of its journal",
+      "NRestarts" in _script and "journalctl -u proteincad-sqs -n" in _script
+      and _script.index("NRestarts") > _script.index("systemctl enable --now proteincad-sqs"))
+
+# And the logic itself, run: a fake interpreter standing in for /usr/bin/python3
+# that has boto3, that gets it from pip, or that cannot. Without this the lines
+# above prove that the words are there, not that they do anything.
+_lines = _script.splitlines()
+_start = next((i for i, line in enumerate(_lines) if line.startswith("WORKER_PYTHON=")), None)
+_end = next((i for i, line in enumerate(_lines)
+             if line.startswith('"$WORKER_PYTHON" -c') and "|| die" in line), None)
+check("the boto3 gate can be found in the script, to be run below",
+      _start is not None and _end is not None and _start < _end)
+if _bash and _start is not None and _end is not None and _start < _end:
+    import os, stat, tempfile
+    _snippet = "\n".join(_lines[_start:_end + 1])
+
+    def _run_snippet(kind: str) -> tuple:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "python3"
+            have = Path(tmp) / "have-boto3"
+            if kind == "has":
+                have.write_text("")
+            # `-m pip install` succeeds (and puts boto3 there) unless told it cannot.
+            # No quotes nested inside an f-string: that is a 3.12 spelling, and
+            # this file is run by whatever python3 the person has.
+            action = "exit 1" if kind == "cannot" else "touch $H; exit 0"
+            fake.write_text(
+                "#!/bin/bash\n"
+                "H=\"" + str(have) + "\"\n"
+                'if [ "$1" = "-c" ]; then [ -e "$H" ]; exit $?; fi\n'
+                'if [ "$1 $2 $3" = "-m pip install" ]; then echo pip >> "'
+                + tmp + '/calls"; ' + action + "; fi\n"
+                'echo "Python 3.10.12"\n')
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            # `apt-get` must not be the real one, and a missing boto3 must stay missing.
+            (Path(tmp) / "apt-get").write_text("#!/bin/bash\nexit 1\n")
+            (Path(tmp) / "apt-get").chmod(0o755)
+            script = ("die() { echo \"DIED: $1\"; exit 9; }\n"
+                      + _snippet.replace("/usr/bin/python3", str(fake)) + "\necho OK\n")
+            done = subprocess.run([_bash, "-c", script], capture_output=True, text=True,
+                                  env={"PATH": f"{tmp}:/usr/bin:/bin"})
+            calls = (Path(tmp) / "calls").read_text() if (Path(tmp) / "calls").exists() else ""
+            return done.returncode, done.stdout, calls
+
+    _code, _out, _calls = _run_snippet("has")
+    check("a worker interpreter that already has boto3 is left alone",
+          _code == 0 and "OK" in _out and not _calls, _out.strip()[-60:])
+    _code, _out, _calls = _run_snippet("missing")
+    check("one that does not is given it, and the boot goes on",
+          _code == 0 and "OK" in _out and "pip" in _calls, _out.strip()[-60:])
+    _code, _out, _calls = _run_snippet("cannot")
+    check("one that cannot be given it fails the boot, naming boto3 and the interpreter",
+          _code == 9 and "DIED" in _out and "boto3" in _out and "python3" in _out
+          and "OK" not in _out, _out.strip()[-80:])
+
 check("the machine schedules its own end before anything that can hang",
       "no worker has reported in" in user_data)
 check("and it does it before the disk, the registry or the pull",
@@ -815,6 +896,71 @@ check("only the api function is told where the table and the key are",
 check("and it is told both, or it would refuse every request",
       all(("PROTEINCAD_ACCOUNT_TABLE" in env) == ("PROTEINCAD_ACCOUNT_KEY" in env)
           for env in variables.values()))
+
+section("the GPU is closed to everyone but the owners")
+# The owner's decision, 20 Dec 2026: the GPU is the owner's bill, so a stranger who
+# makes an account gets the viewer and their own agent, not the machine. Held here
+# because two ways of undoing it are both quiet. An empty owner list makes
+# *everybody* an owner (`tier_of` has no "everyone else" to be other than), and a
+# guest allowance above zero opens the tier. Neither is wrong in itself; each is a
+# decision, and a decision should fail a check rather than slip through a deploy.
+# To open it on purpose, change these two assertions in the same commit.
+# The two functions that answer a person. The waker has the same variables and
+# does not read them: it starts a machine for a job that already passed.
+HANDLERS = {name.split("/")[0]: env for name, env in variables.items()
+            if name.endswith("/proteincad.cloud_api.handler")}
+for who, env in sorted(HANDLERS.items()):
+    owners = [part.strip() for part in str(env.get("PROTEINCAD_OWNERS", "")).split(",")
+              if part.strip()]
+    check(f"{who} is told who the owners are", bool(owners), str(env.get("PROTEINCAD_OWNERS")))
+    check(f"{who} gives every address that is not one of them no daily jobs",
+          str(env.get("PROTEINCAD_GUEST_DAILY_JOBS")) == "0",
+          str(env.get("PROTEINCAD_GUEST_DAILY_JOBS")))
+    check(f"{who} gives all of them together none either",
+          str(env.get("PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS")) == "0",
+          str(env.get("PROTEINCAD_GUEST_GLOBAL_DAILY_JOBS")))
+check("both functions that enforce it were found", set(HANDLERS) >= {"api", "submit"},
+      ", ".join(sorted(HANDLERS)))
+check("the owner list is the same for both, or one would let in what the other refuses",
+      len({str(env.get("PROTEINCAD_OWNERS")) for env in HANDLERS.values()}) == 1)
+
+section("the owner has no personal cap, and the bill still has a ceiling")
+# The owner's decision, 20 Dec 2026: twenty jobs a day and two at a time stopped an
+# agent from finishing an experiment, so the owner's per-person caps are off and
+# the agent's own discipline (MONEY AND HONESTY in web/agent-instructions.md)
+# replaces them. What must NOT go with them is the deployment-wide ceiling: it is
+# the only thing between a looping agent and the bill. To put the caps back, set
+# `proteincad:ownerQuotas` to "on"; to lift the ceiling, change these deliberately.
+for who, env in sorted(HANDLERS.items()):
+    check(f"{who} is told the owner's personal caps are off",
+          str(env.get("PROTEINCAD_OWNER_QUOTAS")) == "off", str(env.get("PROTEINCAD_OWNER_QUOTAS")))
+    for name in ("PROTEINCAD_GLOBAL_DAILY_JOBS", "PROTEINCAD_GLOBAL_DAILY_LAUNCHES"):
+        raw = str(env.get(name))
+        check(f"{who} still has {name}, a positive number, as the ceiling",
+              raw.isdigit() and int(raw) > 0, raw)
+check("both functions say the same about it, or the page and the refusal would disagree",
+      len({str(env.get("PROTEINCAD_OWNER_QUOTAS")) for env in HANDLERS.values()}) == 1)
+check("and the switch only means anything with an owner list, which both have",
+      all(str(env.get("PROTEINCAD_OWNERS", "")).strip() for env in HANDLERS.values()))
+
+section("how many designs a job may ask for, and the wall that bounds it")
+# The count is a ceiling against typos; time is the real bound. The API refuses a job
+# its arithmetic says the worker will stop at the wall, which only works if the API
+# and the worker are talking about the same wall. One setting feeds both, and this
+# holds that it still does: a Lambda that believed in two hours while the worker
+# stopped at one would accept the jobs the guard exists to refuse.
+_worker_wall = re.search(r"PROTEINCAD_JOB_TIMEOUT=(\d+)", boot)
+check("the worker's boot script states its wall", bool(_worker_wall))
+for who, env in sorted(HANDLERS.items()):
+    wall = str(env.get("PROTEINCAD_JOB_TIMEOUT"))
+    check(f"{who} knows the same wall as the worker, or its refusals are about another machine",
+          bool(_worker_wall) and wall == _worker_wall.group(1), f"{wall} vs "
+          f"{_worker_wall.group(1) if _worker_wall else None}")
+    ceiling, public = str(env.get("PROTEINCAD_OWNER_MAX_DESIGNS")), str(env.get("PROTEINCAD_MAX_DESIGNS"))
+    check(f"{who} has an owner ceiling that is a number and not below the public count",
+          ceiling.isdigit() and public.isdigit() and int(ceiling) >= int(public), f"{ceiling} vs {public}")
+    check(f"{who} keeps the ceiling finite: an owner's typo must not be able to ask for thousands",
+          ceiling.isdigit() and int(ceiling) <= 256, ceiling)
 
 section("the budget, if you set an email")
 budget = of("AWS::Budgets::Budget")

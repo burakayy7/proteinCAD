@@ -87,6 +87,31 @@ async function pool(items, width, work) {
 }
 
 /**
+ * A few facts about a chat for its index row, so chats can be compared without
+ * opening their files. Kept small: the database bills by size.
+ */
+export function outcomeOf(state) {
+  const spent = state.spent || {};
+  const tools = Object.entries(state.tools_used || {})
+    .sort((a, b) => b[1] - a[1]).slice(0, 8);
+  return {
+    model: String(state.model || state.thread_model || ''),
+    effort: String(state.effort || ''),
+    prompt_id: String(state.prompt_id || ''),
+    skills: (state.skills || []).slice(0, 6),
+    turns: spent.turns || 0,
+    tool_calls: spent.tool_calls || 0,
+    failed_calls: state.failed_calls || 0,
+    gpu_jobs: spent.gpu_jobs || 0,
+    tokens: (state.usage || {}).total || 0,
+    results: (state.artifacts || []).length,
+    tools: Object.fromEntries(tools),
+    error: String(state.error || '').slice(0, 160),
+    last_reply: String(state.last_reply || '').slice(0, 200),
+  };
+}
+
+/**
  * Moving bytes to and from S3, which is not the API and takes no bearer token.
  *
  * Replaceable, because the real thing is a cross-origin POST to a bucket and a
@@ -343,6 +368,7 @@ export class Mirror {
     const done = await this.client.commit(campaign.id, {
       title: state.title, goal: state.goal, status: state.status, created: state.created,
       updated: state.updated, rev: state.rev || 0, writer: this.writer,
+      outcome: outcomeOf(state),
     });
     if (done.usage) this.usage = done.usage;
 
@@ -518,6 +544,20 @@ export class Mirror {
   /** Remove a campaign from the account. Throws if it cannot, and then nothing is deleted. */
   async remove(id) {
     if (!this.enabled) return;
+    // A campaign that was working was being uploaded as it went. An upload
+    // still in flight would land after the delete and put it back, and a retry
+    // waiting on a timer would send what is left of it once the local copy is
+    // gone, so both are dealt with before the account is asked to forget it.
+    const sending = this.running.get(id);
+    if (sending) await sending.catch(() => {});
+    const retry = this.retrying.get(id);
+    if (retry) { clearTimeout(retry); this.retrying.delete(id); }
+    this.attempts.delete(id);
+    // The settle timer too, which that upload may just have set: it would fire
+    // while the delete is on its way and send the campaign once more.
+    const settling = this.timers.get(id);
+    if (settling) { clearTimeout(settling); this.timers.delete(id); }
+    this.dirty.delete(id);
     await this.client.remove(id);
     this.rows.delete(id);
     this.failed.delete(id);

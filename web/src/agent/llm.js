@@ -76,6 +76,23 @@ export const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-5';
 const FALLBACK_MODELS = ['claude-fable-5', 'claude-opus-5', 'claude-sonnet-5-5'];
 const UPDATE_MODELS = ['claude-fable-5', 'claude-mythos-5', 'claude-opus-5-5',
   'claude-sonnet-5-5'];
+// The web tools; see proteincad/llm.py. The dated variants filter what they fetch
+// before it reaches the conversation and need a 4.6 or later model; the basic one is
+// what every model takes. A refusal moves a model to the older type, and `web_fetch`
+// alone is dropped without losing search.
+export const WEB_SEARCH = 'web_search_20260318';
+export const WEB_SEARCH_BASIC = 'web_search_20250305';
+export const WEB_FETCH = 'web_fetch_20260318';
+// A fetched page enters the conversation whole and is read again on every later
+// turn, so fetching is off unless asked for (`?web_fetch=1` on the page) and, when
+// on, capped: this many fetches in one request, this many tokens of any one page.
+export const WEB_FETCH_MAX_USES = 3;
+export const WEB_FETCH_MAX_TOKENS = 6000;
+function pageFlag(name) {
+  const where = typeof globalThis.location === 'object' && globalThis.location
+    ? String(globalThis.location.search || '') : '';
+  return new RegExp(`[?&]${name}=1(?:&|$)`).test(where);
+}
 export const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
 export const UPDATES_BETA = 'thinking-display-updates-2026-08-18';
 // A paused turn is resumed this many times before it is called stuck.
@@ -242,6 +259,7 @@ export class Settings {
     const effort = String(options.effort || DEFAULT_EFFORT).trim().toLowerCase();
     this.effort = ALL_EFFORTS.includes(effort) ? effort : DEFAULT_EFFORT;
     this.webSearch = options.webSearch === undefined ? true : Boolean(options.webSearch);
+    this.webFetch = options.webFetch === undefined ? pageFlag('web_fetch') : Boolean(options.webFetch);
     this.store = options.store === undefined ? true : Boolean(options.store);
     this.timeout = Number(options.timeout) > 0 ? Number(options.timeout) : 300;
     this.maxTokens = Number(options.maxTokens) > 0 ? Number(options.maxTokens) : 32000;
@@ -264,6 +282,7 @@ export class Settings {
       provider_label: PROVIDERS[this.provider].label,
       effort: clampEffort(this.effort, this.provider),
       web_search: this.webSearch && !this.dropped.includes('web_search'),
+      web_fetch: this.webFetch && this.provider === 'anthropic' && !this.dropped.includes('web_fetch'),
       stored_thread: this.store && this.provider === 'openai',
       endpoint: this.baseUrl === house ? '' : this.baseUrl,
       dropped: [...this.dropped],
@@ -734,7 +753,15 @@ export class AnthropicModel extends Model {
       }
       if (this.settings.webSearch && !dropped.includes('web_search')) {
         body.tools = body.tools || [];
-        body.tools.push({ type: 'web_search_20250305', name: 'web_search' });
+        body.tools.push({
+          type: dropped.includes('web_search_dynamic') ? WEB_SEARCH_BASIC : WEB_SEARCH,
+          name: 'web_search',
+        });
+      }
+      if (this.settings.webFetch && !dropped.includes('web_fetch')) {
+        body.tools = body.tools || [];
+        body.tools.push({ type: WEB_FETCH, name: 'web_fetch', max_uses: WEB_FETCH_MAX_USES,
+                         max_content_tokens: WEB_FETCH_MAX_TOKENS });
       }
     }
 
@@ -801,7 +828,19 @@ export class AnthropicModel extends Model {
       delete body.thinking;
       return 'thinking';
     }
+    if (lowered.includes('web_fetch') && body.tools) {
+      const kept = body.tools.filter((tool) => !String(tool.type || '').startsWith('web_fetch'));
+      if (kept.length !== body.tools.length) {
+        body.tools = kept;
+        return 'web_fetch';
+      }
+    }
     if (lowered.includes('web_search') && body.tools) {
+      const newer = body.tools.find((tool) => tool.type === WEB_SEARCH);
+      if (newer) {            // the older type before none
+        newer.type = WEB_SEARCH_BASIC;
+        return 'web_search_dynamic';
+      }
       const kept = body.tools.filter((tool) => !String(tool.type || '').startsWith('web_search'));
       if (kept.length !== body.tools.length) {
         body.tools = kept;
@@ -853,7 +892,8 @@ export class AnthropicModel extends Model {
             // what the other provider hands it.
             arguments: broken[callId] || JSON.stringify(block.input || {}),
           });
-        } else if (kind === 'server_tool_use' && block.name === 'web_search') {
+        } else if (kind === 'server_tool_use'
+                   && (block.name === 'web_search' || block.name === 'web_fetch')) {
           searches += 1;
         } else if (kind === 'fallback') {
           notices.push(`${(block.from || {}).model || 'the model'} declined this turn; `

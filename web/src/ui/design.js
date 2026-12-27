@@ -72,6 +72,8 @@ function siteReady(app) {
 }
 
 export function createDesign(app, container) {
+  // The Mutate section in the inspector sends predictions and says why not in these words.
+  app.predictBlocker = () => predictReady(app);
   const jobs = jobsSection(app);
   // First, because it answers the question somebody opens the tab with while
   // anything is running. The full list stays at the bottom.
@@ -127,6 +129,24 @@ function accountSection(app) {
     el('div.row.tight', null, signUp, signIn, signOut), status, error);
   node.hidden = true;
 
+  // Whether a stranger who makes an account can run designs here. Asked of the
+  // one route that needs no sign-in, so the answer is on screen before somebody
+  // spends a minute confirming an address to find out. Assumed open until the
+  // server says otherwise: an older API says nothing, and that is not "closed".
+  let openToPublic = true;
+  api.get('health').then((r) => r.json()).then((health) => {
+    openToPublic = health.open_to_public !== false;
+    signIn.title = openToPublic
+      ? 'Already have an account? Sign in to send designs to the GPU'
+      : 'Already have an account? Sign in to get your campaigns and settings back';
+    signUp.title = openToPublic
+      ? 'Create an account — an email address and a password, and a code to confirm '
+        + 'the address'
+      : 'Create an account to keep your agent campaigns and settings with you. It does '
+        + 'not include the GPU: designing on proteinCAD\u2019s GPUs is not open to the public yet';
+    draw();
+  }).catch(() => {});
+
   const draw = () => {
     node.hidden = !api.guarded();
     if (node.hidden) return;
@@ -139,8 +159,13 @@ function accountSection(app) {
     error.textContent = auth.problem || '';
 
     if (!inside) {
-      status.textContent = 'You can look at structures without an account. Sending a '
-        + 'design needs one — anyone can make one, it takes a minute.';
+      status.textContent = openToPublic
+        ? 'You can look at structures without an account. Sending a '
+          + 'design needs one — anyone can make one, it takes a minute.'
+        : 'You can look at structures without an account, and use the agent with your own '
+          + 'OpenAI or Anthropic key. An account keeps your campaigns and settings with '
+          + 'you on any laptop. Designing on proteinCAD\u2019s own GPUs is not open to the '
+          + 'public yet.';
       return;
     }
 
@@ -155,6 +180,21 @@ function accountSection(app) {
     // indistinguishable from running out of your own allowance, and the two
     // have different answers: one waits for midnight, the other does not
     // come back today however long you wait.
+    if (quota.closed) {
+      // "0 of 0 jobs today, resets in 3 hours" would say it comes back. It does not.
+      status.textContent = `${name} — signed in. ${quota.notice}`;
+      return;
+    }
+    if (quota.unlimited) {
+      // No number to say "of": there is no daily or at-once limit on this
+      // account. What bounds spending is the campaign's own GPU budget and the
+      // approval click, and that is what a person reading this needs to know.
+      const n = Number(quota.used) || 0;
+      status.textContent = `${name} — ${n} job${n === 1 ? '' : 's'} today. No daily or at-once `
+        + 'limit on this account: a campaign\u2019s own GPU budget, and your approval, are what '
+        + 'bound the spending.';
+      return;
+    }
     const pool = quota.pool
       ? ` ${quota.pool_used} of ${quota.pool} shared guest jobs used.`
       : '';
@@ -1045,7 +1085,7 @@ function gpuSection(app) {
     if (gpu.state === 'stopped') {
       return gpu.controls === false
         ? 'Off. Sending a design starts it, which takes a minute or two; it stops itself again '
-          + `after ${gpu.idle_minutes || 15} idle minutes.`
+          + `after ${gpu.idle_minutes || 20} idle minutes.`
         : 'Off — it costs only its disk like this. Run starts it, which takes a minute or '
           + 'two the first time each session.';
     }
@@ -1171,6 +1211,11 @@ function machineSection(app) {
   let trouble = '';
   let signedOut = false;
   let retries = 0;
+  // The GPU is not this account's. Every control that would start, feed or stop
+  // the machine is held, as it is when the machine cannot be seen -- but this
+  // one never clears, and says so in its own words rather than "cannot reach".
+  const shut = () => Boolean(app.quota && app.quota.closed);
+  const held = () => Boolean(trouble) || shut();
 
   // Models somebody pressed Download for before there was a machine to put
   // them on, and what we told them we were doing about it.
@@ -1641,11 +1686,13 @@ function machineSection(app) {
         : `Start the GPU machine and fetch ${model.label} onto it`;
     }
     // Nothing can be asked of a machine we cannot see.
-    if (trouble) {
+    if (held()) {
       button.disabled = true;
-      button.title = signedOut
-        ? 'Sign in first'
-        : 'Not while the machine cannot be reached';
+      button.title = shut()
+        ? 'Not open to the public yet'
+        : signedOut
+          ? 'Sign in first'
+          : 'Not while the machine cannot be reached';
     }
     mark.dataset.state = model.state;
     if (model.state === 'failed' && model.error) {
@@ -1661,7 +1708,7 @@ function machineSection(app) {
     const can = machine && (machine.controls || {}).retire
       && !machine.retiring && (machine.state === 'ready' || machine.state === 'booting');
     retireButton.hidden = !can;
-    retireButton.disabled = !!trouble || busy > 0;
+    retireButton.disabled = held() || busy > 0;
     if (!can && armed) disarm();
   };
 
@@ -1697,10 +1744,10 @@ function machineSection(app) {
 
     const absent = cpu.state === 'gone' || cpu.state === 'failed';
     cpuStart.hidden = !absent;
-    cpuStart.disabled = busy > 0 || !!trouble;
+    cpuStart.disabled = busy > 0 || held();
     cpuRetireButton.hidden = !(!cpu.retiring
       && (cpu.state === 'ready' || cpu.state === 'booting'));
-    cpuRetireButton.disabled = !!trouble || busy > 0;
+    cpuRetireButton.disabled = held() || busy > 0;
     if (cpuRetireButton.hidden && cpuArmed) cpuDisarm();
 
     // The size, only while there is nothing running: it is a choice about the
@@ -1723,7 +1770,7 @@ function machineSection(app) {
       const picked = list.find((c) => c.id === cpuPicker.value);
       cpuPicker.title = (picked && picked.help) || '';
     }
-    cpuPicker.disabled = busy > 0 || !!trouble;
+    cpuPicker.disabled = busy > 0 || held();
 
     const named = list.find((c) => c.id === cpu.type);
     switch (cpu.state) {
@@ -1774,9 +1821,9 @@ function machineSection(app) {
     state.dataset.state = { ready: 'running', gone: 'stopped', failed: 'unknown' }[machine.state]
       || 'pending';
     startButton.hidden = machine.state !== 'gone' && machine.state !== 'failed';
-    startButton.disabled = busy > 0 || !!trouble;
+    startButton.disabled = busy > 0 || held();
     drawGpuChoice(machine);
-    gpuPicker.disabled = busy > 0 || !!trouble;
+    gpuPicker.disabled = busy > 0 || held();
     drawControls(machine);
     detail.textContent = describe(machine);
     detail.title = [machine.instance, machine.zone].filter(Boolean).join(' · ');
@@ -1813,7 +1860,9 @@ function machineSection(app) {
     // code older than the deployment answering the page. Both look exactly
     // like a broken feature until they are named.
     let note = '';
-    if (trouble) {
+    if (shut()) {
+      note = app.quota.notice;
+    } else if (trouble) {
       note = signedOut
         ? 'Signed out — sign in above to see and use the GPU machine.'
         : `Cannot reach the machine (${trouble}). This is the last it said; still trying.`;
@@ -1933,6 +1982,11 @@ function machineSection(app) {
 function blockedBecause(app, kind = 'binder') {
   const blockers = app.runBlockers(kind);
   if (!blockers.length) return '';
+
+  // Said first and by itself, in the server's words: nothing below it is a step
+  // this account can take.
+  const closed = blockers.find((b) => b.kind === 'closed');
+  if (closed) return closed.message;
 
   // Not knowing comes first and on its own: every other sentence here claims
   // to know what the machine has on it, and right now we do not.
@@ -2080,6 +2134,69 @@ function foldSection(app) {
         + 'RFdiffusion3 design that were carried over from its input are held already.',
     }, 'side chains of held residues'));
 
+  // Sequence a structure that is already on screen, with these same settings.
+  // The per-design buttons in Jobs act on a backbone a job drew; this is the way
+  // in for everything else -- a protein with a haem or a metal bound, a ring
+  // built here, a part of a motor -- which is where LigandMPNN has most to see.
+  const onView = el('select.rep-select', {
+    title: 'The loaded structure to give a sequence. Chains not designed are held fixed and '
+      + 'seen, with every ligand, ion and strand of nucleic acid in the file.',
+  });
+  const onChains = el('input.num.token', {
+    type: 'text', placeholder: 'all protein', style: 'width: 7em',
+    title: 'The chains to design, e.g. B,C,D. Empty designs every protein chain. A chain you '
+      + 'leave out keeps its sequence and is still seen.',
+    onkeydown: (event) => event.stopPropagation(),
+  });
+  const onHold = el('input.num.token', {
+    type: 'text', placeholder: 'none', style: 'width: 9em',
+    title: 'Residues that keep their identity, e.g. A58,A87 or A100-104: an active site, or the '
+      + 'histidines that bind a metal. They are still context for the rest.',
+    onkeydown: (event) => event.stopPropagation(),
+  });
+  const onSelection = el('button.btn.small', {
+    title: 'Hold the protein residues that are selected',
+    onclick: () => {
+      const view = app.views.find((v) => String(v.slot) === onView.value) || app.views[0];
+      const held = app.selectionAsHold(view);
+      if (!held) { app.emit('error', 'Select some protein residues on that structure first.'); return; }
+      onHold.value = held;
+    },
+  }, 'From selection');
+  const onTie = el('input', { type: 'checkbox' });
+  const onNote = el('div.hint');
+  const onGo = el('button.btn.small.go', {
+    title: 'Design sequences for this structure with the settings above. Free on a runner of '
+      + 'this machine\'s own; on the GPU machine it is the same job a finished backbone starts.',
+    onclick: async () => {
+      const view = app.views.find((v) => String(v.slot) === onView.value) || app.views[0];
+      if (!view) { app.emit('error', 'Load a structure first, then choose it here.'); return; }
+      const blocked = blockedBecause(app, 'fold');
+      if (blocked) { app.emit('error', blocked); return; }
+      onNote.textContent = '';
+      try {
+        const job = await app.foldStructure(view, {
+          chains: onChains.value, hold: onHold.value, tie: onTie.checked });
+        const mine = (job.designing || []).join(', ');
+        onNote.textContent = `Job #${job.id}: designing ${mine ? `chain ${mine}` : 'the protein chains'}`
+          + `${(job.tiedChains || []).length ? ', tied' : ''}. Its sequences appear in Jobs.`;
+      } catch (e) { app.emit('error', e.message); }
+    },
+  }, 'Sequence');
+  let viewsDrawn = '';
+  const drawViews = () => {
+    const now = JSON.stringify(app.views.map((view) => [view.slot, view.label]));
+    if (now === viewsDrawn) return;
+    viewsDrawn = now;
+    const keep = onView.value;
+    clear(onView);
+    if (!app.views.length) onView.append(el('option', { value: '' }, 'load a structure'));
+    for (const view of app.views) {
+      onView.append(el('option', { value: String(view.slot) }, view.label));
+    }
+    if (keep && [...onView.options].some((o) => o.value === keep)) onView.value = keep;
+  };
+
   const node = section('Sequence and fold',
     el('div.hint', null,
       'A backbone has no sequence — every residue comes back as glycine. ProteinMPNN '
@@ -2119,10 +2236,20 @@ function foldSection(app) {
         + 'back up. The site is the one picked in "Score a site" below; with nothing '
         + 'picked it is the residues this design was aimed at.',
     }, 'score the site of each design'), scoreWhere),
+    el('div.row.tight', null, el('span.muted', {
+      title: onView.title,
+    }, 'sequence what is loaded'), onView, el('span.muted', null, 'chains'), onChains),
+    el('div.row.tight', null, el('span.muted', { title: onHold.title }, 'hold'), onHold, onSelection,
+      onTie, el('span.muted', {
+        title: 'One sequence for every designed chain, which is what copies of one subunit '
+          + '(a ring) need. Untied they get one sequence each.',
+      }, 'tie'), onGo),
+    onNote,
     status
   );
 
   const update = () => {
+    drawViews();
     sync();
     sequencer.value = app.design.sequencer || 'auto';
     // LigandMPNN's own, so drawn only when it is the one named.
@@ -2145,10 +2272,11 @@ function foldSection(app) {
       (job) => job.status === 'done' && job.kind === 'binder' && (job.designs || []).length);
     status.textContent = ready.length
       ? `Press "sequence" on a finished design below. ${ready.length} job${ready.length === 1 ? '' : 's'} ready.`
-      : 'Run a design first — every finished backbone then gets a "sequence" button.';
+      : 'Sequence what is loaded above, or run a design — every finished backbone then gets a "sequence" button.';
   };
 
   app.on('design', update);
+  app.on('structures', update);
   update();
   return node;
 }

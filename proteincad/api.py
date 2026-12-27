@@ -1071,9 +1071,10 @@ def agent_delete(request: Request) -> dict:
 
     A POST rather than a DELETE because it is one of the routes the panel
     already reaches through every proxy and the browser's own CORS rules, and a
-    new verb is a new thing to allow in each. Refused while the campaign is
-    working -- stop it first. Answers with what went, not with the campaign,
-    which no longer exists to be described.
+    new verb is a new thing to allow in each. Allowed at any moment, including
+    while the campaign is working or stalled: it is stopped and then removed, and
+    a loop that has not noticed yet can no longer write to it. Answers with what
+    went, not with the campaign, which no longer exists to be described.
     """
     campaign = _campaign(request)
     try:
