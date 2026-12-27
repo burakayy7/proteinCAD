@@ -14,7 +14,7 @@ against a real Claude model: there was no Anthropic key on the machine that buil
 
 | | Bob on the site (browser) | The server agent on your own computer | Claude Code / Claude Desktop | An OpenAI client |
 |---|---|---|---|---|
-| **Playbooks** (eighteen procedures and fourteen long-form references, preloaded by goal, `load_skill` for the rest) | after the push | yes, from the working tree | not needed: it reads them as MCP resources and prompts | yes, same prompt and same preloads as Claude |
+| **Playbooks** (twenty-two procedures and sixteen long-form references, preloaded by goal, `load_skill` for the rest) | after the push | yes, from the working tree | not needed: it reads them as MCP resources and prompts | yes, same prompt and same preloads as Claude |
 | **The agent's tools over MCP** | no: a page cannot start a process on your computer | n/a: it is the server | yes, **local only** | not tried with any OpenAI client |
 | **`web_search`** | both providers (as before) | both | n/a | yes |
 | **`web_fetch`** (read a named page) | Claude only, **off**; `?web_fetch=1` on the page turns it on | Claude only, **off**; `PROTEINCAD_AGENT_WEB_FETCH=1` | n/a | no |
@@ -46,12 +46,13 @@ would need the same approval gate. It is a decision, not an afterthought.
 ## What it can do now
 
 - **Start a goal with the right procedure in hand.** The goal and each later message
-  are matched against eighteen playbooks: the ten from before (preflight, GPU capacity,
+  are matched against twenty-two playbooks: the ten from before (preflight, GPU capacity,
   stalls, tool-gap reports, the real-design contract, goal to protocol, earlier campaigns,
   the ion-gated hinge, build by construction, axle and ring) and eight that came out of
   the prompt (choosing the engine, sequence and site checks, placing and assembling parts,
   bend and joint checks, a latch-and-key switch, two-state sequence design, ion-site tools,
-  reading switch evidence). At most two are put in front of the model, once each, and the
+  reading switch evidence) and four added since (known conformational shifts, point
+  mutation, relax and energy, BioEmu ensembles). At most two are put in front of the model, once each, and the
   panel says which. The rest are listed in the prompt for `load_skill`.
 - **Read the long form when a playbook is not enough.** Each of those eight names a
   `...-reference` playbook that holds, word for word, what the prompt used to say about
@@ -87,10 +88,14 @@ once an Anthropic key exists. **None of this has been measured on a real model.*
 | The tool table (57 tools, compact) | 131 KB, ~32,700 tokens | 100 KB, ~25,000 tokens | fifteen long descriptions shortened |
 | **Together** | **~63,100 tokens** | **~31,500 tokens** | **about half** |
 
-The "now" column is what I measured on 20 December. Later the same day other work put a
-refusal paragraph and a long "you are the cap" section (the same advice as `capacity-and-cost`)
-into the prompt, which is now 32 KB with the playbook list, and every turn ~33,000 tokens.
-`python3 tools/measure_tokens.py` prints today's figure; the 36,000-token test is the ceiling.
+The "now" column is what I measured on 20 December. **It has grown since, and the growth is
+real:** a refusal paragraph and a long "you are the cap" section (the same advice as
+`capacity-and-cost`) went into the prompt, and 65 tools (not 57) and 22 listed playbooks
+(not 18) are described on every turn. On 26 December that is about **37,400 tokens**: ~8,100
+for the prompt with its playbook list (32 KB) and ~29,300 for the tool table (117 KB). That
+is 19% above the 20 December figure and 41% below the 19 December one.
+`python3 tools/measure_tokens.py` prints today's figure; the 37,500-token test is the ceiling
+(raised from 36,000 on 24 December, and about 70 tokens under it as this was written).
 
 Nothing was deleted. The prompt text went word for word into references
 (`web/skills/*-reference/`), and each shortened tool description is kept whole in a
@@ -104,18 +109,18 @@ engines and the dock tables on every turn.
 
 | | size | when you pay |
 |---|---|---|
-| The playbook list in the prompt (18 lines) | ~4.6 KB, **~1,150 tokens** | every turn, normally from the cache (already counted above) |
+| The playbook list in the prompt (22 lines) | ~5.3 KB, **~1,300 tokens** | every turn, normally from the cache (already counted above) |
 | Playbooks preloaded for a goal | at most 2, at most 14 KB, **up to ~3,500 tokens** | once, then carried in the thread; typical goals 4 to 9 KB |
 | A reference, when the model asks for it | 2 to 18 KB | once, when `load_skill` is called |
 | `web_fetch` | nothing by default | only if switched on |
 
-So a goal that matches two playbooks now carries about 31,500 + 3,500 = **35,000 tokens
+So a goal that matches two playbooks now carries about 37,400 + 3,500 = **41,000 tokens
 before the conversation**, against about 63,000 plus nothing relevant preloaded before.
 
 **What is not saved.** The thread still grows with every tool result, and in the twelve
 recorded campaigns input was over 99% of all tokens, averaging 60,000 to 123,000 tokens a
-turn in the long ones. Halving the fixed part cuts every one of those turns by about
-31,000 tokens; it does nothing about the part that grows. That part is what compaction
+turn in the long ones. Cutting the fixed part from 63,100 to 37,400 saves about
+25,700 tokens on every one of those turns; it does nothing about the part that grows. That part is what compaction
 is for.
 
 ### Automatic compaction
@@ -170,8 +175,8 @@ of them. The model is told the rule in the prompt (`WHEN THE ROUTE IS BLOCKED`) 
 - `web_fetch` is **off**. A page enters the conversation whole and is re-read on every
   later turn. When on, it is capped at 3 fetches per request and 6,000 tokens per page.
   Both are Messages API parameters (`max_uses`, `max_content_tokens`).
-- Tests fail if what every turn sends passes 36,000 tokens, the prompt passes 30 KB, the
-  tool prose passes 50 KB, the playbook list passes 5,000 characters, a playbook passes
+- Tests fail if what every turn sends passes 37,500 tokens, the prompt passes 30 KB, the
+  tool prose passes 53 KB, the playbook list passes 5,300 characters, a playbook passes
   7,000 characters, a reference passes 22,000, or more than two are preloaded, so adding
   prose cannot quietly make every run dearer again.
 - The list and the preloaded text are appended, never edited, and the list is sorted, so

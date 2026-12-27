@@ -89,6 +89,15 @@ cannot. It is stage two's other designer: `sequencer` left alone means it where
 the structure holds something to see and the machine has it, and it runs on a Mac
 with no GPU. See [docs/ligandmpnn.md](docs/ligandmpnn.md).
 
+**Engines that are written and have not run.** Four more were wired on 26 December and
+have never run on any hardware: ProDiT (a sixth backbone engine: sequence and shape
+together, aimed at a function), DynamicMPNN (a sequence for two conformations at once),
+Boltz-2 (templates, and a binding affinity for one small molecule) and BioEmu-2 (an
+ensemble from a sequence). Asking for one that is not installed says what is missing
+rather than using another. [docs/status.md](docs/status.md) has each one's state;
+[prodit](docs/prodit.md), [dynamicmpnn](docs/dynamicmpnn.md), [boltz](docs/boltz.md) and
+[bioemu2](docs/bioemu2.md) say what was read and what was never seen.
+
 **Scoring a site.** Whether the pocket is a pocket. PLACER rebuilds the side
 chains around a residue you pick — or the pose of a ligand already in the file —
 fifty times over, and the spread of that ensemble is the number. It is the only
@@ -116,6 +125,19 @@ sequence reaches *both* states. Through the agent — see
 hold still, and drag a slider between them. The Motion tab's third landscape —
 see [Dragging between two states](#dragging-between-two-states).
 
+**Known shifts.** Two deposited structures of one protein, paired by sequence rather than
+by residue number, give the hinge: the rigid parts, the axis and the angle. A slider with a
+Play button animates it. See [docs/conformational-shift.md](docs/conformational-shift.md).
+
+**Mutating a residue.** The Mutate panel puts one side chain on the backbone as it is, free
+and at once, and says whether it fits. Whether the backbone gives is a prediction pair on a
+GPU. Neither is a change in stability. See [docs/point-mutation.md](docs/point-mutation.md).
+
+**Checking geometry.** `stereochemistry` measures strain, overlaps and buried polar atoms,
+and adds the clashscore and the Ramachandran, rotamer and C-beta outliers where the
+Richardson lab's programs are installed. Local only, and never a verdict that a design is
+clean. See [docs/molprobity.md](docs/molprobity.md).
+
 **Asking for it.** The Agent tab takes the goal instead of the clicks: it
 researches, crops, builds a job, runs it, fold-checks what came back, scans the
 landscape and hands you a PDB. It drives the same API the panels do, anything
@@ -140,15 +162,29 @@ proteincad/          Python: server, API, config, job queue, design runners
   scans.py           where scans are kept: hashed so one is never run twice,
                      resumable so a fine one can be stopped
   colab_worker.py    standalone GPU-side worker (Colab, EC2, anywhere). Every
-                     model lives here: the five backbone engines, ProteinMPNN,
-                     LigandMPNN, ESMFold, Boltz-1, PLACER and RPXDock, each one's option
-                     catalogue next to the code that turns it into a run
+                     model lives here: the backbone engines (five that have run,
+                     ProDiT that has not), ProteinMPNN, LigandMPNN, DynamicMPNN,
+                     ESMFold, Boltz-1 and -2, PLACER, RPXDock and BioEmu, each one's
+                     option catalogue next to the code that turns it into a run
   ec2.py             starting and stopping an on-demand GPU, from the app
   agent.py           the design agent: a campaign on disk, and a loop that
                      takes one step at a time. Resumable, budgeted, gated
   agent_tools.py     what the agent can do, and the schemas it says it with.
                      Every tool is a wrapper around a door that already
                      existed, so it cannot ask for a job a person could not
+  skills.py          the playbooks the agent is handed: matching a goal to them,
+                     and the index. web/src/agent/skills.js is the page's copy
+  compaction.py      folding a long conversation: one line per old tool call, no
+                     model call. web/src/agent/compaction.js is the page's copy
+  mcp.py             the agent's tools and playbooks over MCP, for Claude Code and
+                     Desktop. Local only (.mcp.json, ./proteincad-mcp)
+  mutate.py, mutations.py, shift.py
+                     point mutation: a side chain on a fixed backbone, the
+                     mutant's sequence, and what moved against sampling noise
+  stereo.py, geometry.py
+                     the stereochemistry backends: clashscore (reduce, probe) and
+                     Ramachandran, rotamer, C-beta, RMSZ (cctbx)
+  assay_bridge.py    relax and energy, through the sibling simulations repository
   llm.py             the model provider, over the Responses API. Standard
                      library only; the key never leaves this side
   headless.py        the viewer's own core, run in node (see tools/agent_core.mjs)
@@ -166,7 +202,21 @@ docs/placer.md       stage three: scoring a site with PLACER, how to read a
 docs/rfdiffusion3.md the fifth engine: how it is wired, what upstream do not
                      say, and what has and has not been verified
 docs/rfdiffusion-aa.md  the fourth: designing around a ligand
-docs/boltz.md        predicting a complex, and the other fold check
+docs/boltz.md        predicting a complex, and the other fold check; Boltz-2
+docs/boltz2-plan.md  the reasoning behind Boltz-2, and the three places it was wrong
+docs/prodit.md       the sixth engine: sequence and shape together, not run
+docs/dynamicmpnn.md  a sequence for two conformations at once, not run
+docs/bioemu2.md      an ensemble instead of a structure, not run
+docs/ligandmpnn.md   choosing amino acids with the ligand in view
+docs/conformational-shift.md  two deposited states: the hinge, the axis, the angle
+docs/point-mutation.md  one residue: a model that fits, a prediction that moves
+docs/molprobity.md   the clashscore and the rest of MolProbity, and where each stops
+docs/relax.md        relax and energy, through the simulations repository
+docs/guiding-potentials.md  steering a diffusion run toward a geometry
+docs/skills-and-mcp.md  the agent's playbooks and its MCP server
+docs/whats-possible.md  what the agent can do, where, and what it costs in tokens
+docs/prompting-bob.md  eight prompt rules from 26 campaigns
+docs/noncommercial.md  every licence block, for a non-commercial use
 docs/rpxdock.md      docking, and what RPXDock does not say about itself
 docs/boot-modes.md   the two ways the hosted machine boots, and going back
 docs/rosetta-backend.md  scoring a landscape in kcal/mol
@@ -183,6 +233,8 @@ deploy/aws/          two ways to deploy, and one kept for its reasoning:
                        CodeBuilds that make it and its weights
 web/
   index.html         the shell
+  skills/            the agent's playbooks: one folder and one SKILL.md each,
+                     and index.json, which tools/export_skills.py writes
   config.example.json where the API is, on a hosted copy. Absent by default
   src/
     core/            structure model, density map model, selection language
@@ -1531,6 +1583,17 @@ RFdiffusion3 on this machine's own `rfd3` runner. The budget
 (turns, tool calls, GPU jobs) is a hard stop and counts attempts, failures
 included.
 
+**It is handed procedures, not only tools.** `web/skills/` holds twenty-two short
+playbooks and sixteen longer references, each written from a campaign that cost turns. The
+goal picks up to two before the first turn and the rest are listed for `load_skill`. A
+conversation past about 90,000 tokens is folded without a model call, and the same call
+refused three times in a row is no longer run. The same tools can be driven from Claude Code
+or Claude Desktop over MCP, local only, behind the same approval gate. What every turn sends
+before the conversation is about 37,400 tokens (`python3 tools/measure_tokens.py`; counted,
+not billed) and a test fails above 37,500. None of it has met a real Claude API. See
+[docs/skills-and-mcp.md](docs/skills-and-mcp.md) and
+[docs/whats-possible.md](docs/whats-possible.md).
+
 **The campaign is the memory, not the conversation.**
 
 ```
@@ -1547,7 +1610,7 @@ provider's stored thread expires the log is replayed and it carries on; if
 proteinCAD restarts mid-turn the campaign reopens blocked with a note saying so,
 rather than looking like it is still running.
 
-That is the local one. **The hosted agent** has the same prompt, the same 45 tools
+That is the local one. **The hosted agent** has the same prompt, the same tools
 and the same geometry code, and differs in where things live: campaigns are in the
 browser's IndexedDB, keyed by account; the GPU is the hosted one, under your
 quota; landscapes are scored geometrically only; and closing the tab stops it
@@ -1724,6 +1787,21 @@ python3 tools/check_cloud.py    # the Lambda API, quotas, ownership,
                                 #   the launch lock, zone fallback, on-demand
                                 #   weights and the queue worker — against
                                 #   stand-in AWS
+python3 tools/check_ligandmpnn.py  # LigandMPNN, against a stand-in program
+python3 tools/check_prodit.py   # ProDiT: the plan, the config it writes, the
+                                #   refusals. It has never run, so this holds the
+                                #   code to upstream's source, not to its output
+python3 tools/check_dynamicmpnn.py  # DynamicMPNN, the same
+python3 tools/check_bioemu2.py  # BioEmu, the same
+python3 tools/check_mutate.py   # point mutation (and node tools/check_mutate.mjs)
+python3 tools/check_shift.py    # a mutant against its wild type, over sampling noise
+python3 tools/check_molprobity.py  # the clashscore: what it counts, refuses, installs
+python3 tools/check_geometry.py # the `cctbx` backend row (check_cctbx.py: the validator
+                                #   under it)
+python3 tools/check_campaign.py # the campaign journal and what it may cite
+python3 tools/check_licences.py # every licence block is written down
+python3 tools/export_agent_tools.py --check   # web/agent-tools.json is current
+python3 tools/export_skills.py --check        # so is web/skills/index.json
 python3 tools/check_pins.py     # asks PyPI whether every pinned dependency exists
 python3 tools/check_stack.py    # the rendered CloudFormation, once
                                 #   `cdk synth` has made one. Skips if it has not
@@ -1821,7 +1899,8 @@ behind them, and say so.
 - Boltz-1 here fetches no alignments and takes no templates, so a natural protein
   is predicted much worse than a designed one, and the published screen for a
   two-state design (predict the sequence against each endpoint as a template)
-  cannot be run.
+  cannot be run with it. Boltz-2 takes templates and is wired, and has never run:
+  its weights are not published.
 - The sequence step sees a ligand only if it is LigandMPNN, which `auto` picks
   where the machine has it. The one on the hosted GPU has not been run yet, and
   ProteinMPNN, the fallback, cannot see one: for a design built around a ligand,

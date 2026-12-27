@@ -377,12 +377,12 @@ each turn instead — slower, same answers.
 
 ---
 
-**Playbooks, web fetch, and MCP.** Both providers get the same eighteen playbooks
+**Playbooks, web fetch, and MCP.** Both providers get the same twenty-two playbooks
 (`web/skills/`): short procedures, each from something that cost the owner turns,
 loaded when the goal or a later message matches and listed in the prompt for the rest
-(`list_skills`, `load_skill`), plus fourteen long-form references that only `load_skill`
-fetches. The prompt itself is now 26 KB, not 118: what only some goals need is in a
-playbook. On Claude the search tool is the newer
+(`list_skills`, `load_skill`), plus sixteen long-form references that only `load_skill`
+fetches. The prompt itself is now 32 KB with the playbook list, not 118: what only some goals need
+is in a playbook. On Claude the search tool is the newer
 `web_search_20260318`, `web_fetch_20260318` can be switched on beside it (off by
 default, and capped, because a fetched page is re-read every turn), and a refusal of
 either costs only that tool. The same tools can be driven from Claude Code or Claude
@@ -405,7 +405,7 @@ campaign as blocked. Neither has met a real model; the detail is in
 
 ## What it can do
 
-49 tools, each a wrapper around a door that already existed.
+65 tools, each a wrapper around a door that already existed.
 
 **Research** — `search_pdb` (the RCSB's own search API, with titles, method and
 resolution), plus the provider's hosted web search when it is available.
@@ -452,7 +452,10 @@ target, any workspace file, or chains it types: protein, DNA, RNA and small
 molecules. It is the only tool here that looks at an interface, and its reply
 carries one sentence, `reading`, saying which number decided it. A target that
 was not itself reproduced is reported as no evidence either way rather than as a
-failure. See [boltz.md](boltz.md).
+failure. `predictor: boltz2` is the same program's newer checkpoint and the only
+one that takes `templates` (a structure to aim at, which is what the two-state
+screen needs) or answers `affinity_binder` for one small molecule; it has not run
+on hardware here and its numbers are not Boltz-1's. See [boltz.md](boltz.md).
 
 **Putting parts together** — `dock_structures`. RPXDock over two or three files or
 designs: a ring, a cage, a sheet, a ring onto an axle. `dry_run` is free and says
@@ -470,6 +473,19 @@ things that would cost a job, and the rest is a tool call: one file,
 `web/rfd3-guide.md`, that both agents read and that a person can.
 `tools/check_agent.py` holds it to the code — every setting, protocol and metric
 it names has to exist, and every one that exists has to be explained.
+
+**Other states, one residue, an ensemble, an energy** — `other_states`,
+`conformational_shift` and `shift_frame` find the second deposited state of a
+protein, measure what moved between the two (the rigid parts, the hinge, the axis,
+the angle) and write a frame of the path as a file
+([conformational-shift.md](conformational-shift.md)). `mutate_residue` puts one side
+chain on the backbone as it is and `compare_mutant` reads a Boltz-1 mutant pair
+against its wild type: a fit and a prediction, never a stability
+([point-mutation.md](point-mutation.md)). `ensemble_check` reads a BioEmu ensemble
+against a scrambled control; the sampler itself has never run
+([bioemu2.md](bioemu2.md)). `relax_structure` and `structure_energy` are OpenMM, in
+the server agent only, through the sibling `simulations` repository
+([relax.md](relax.md)). `current_scene` says what is on screen.
 
 **The queue** — `job_status`, `list_jobs`, `cancel_job`, `wait_for`,
 `save_result`.
