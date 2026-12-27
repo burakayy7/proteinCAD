@@ -463,27 +463,36 @@ a cosine of 1.000000, and a point on its axis to 0.0058 Å.
 
 ### What has not been done
 
-* **Side chains are interpolated in Cartesian space, and at the midpoint some
-  of them collapse.** Measured 26 Dec on 4AKE->1ANK with the repository's own
-  `reduce` + `probe` backend. The design note above says the atom-by-atom
-  remainder is "small" where it is faded in; for the backbone it is (mean
-  1.22 Å over 856 atoms), but for side chains it is not (mean 1.92 Å over 800,
-  288 of them over 2 Å, worst 8.19 Å), because a side chain that changes
-  rotamer between the two deposits has two placements that do not average to
-  anything real. 179 of the 2919 covalent bonds that are a bond at BOTH
-  deposits are more than 20 % wrong at t = 0.5; the worst is A36 ARG CZ-NH1,
-  1.33 Å shrunk to 0.17 Å. MolProbity clashscore for chain A alone: **15.6 at
-  t = 0, 134.9 at t = 0.5, 14.4 at t = 1** (deposited 4AKE scores 15.3, 1ANK
-  27.1 as deposited with their second copies and ligands). The endpoints are
-  exact and the backbone is sound at every frame -- worst Cα 0.51 Å, worst
-  peptide C-N 0.41 Å -- so a **cartoon or trace** animation is honest. A
-  **sticks, ball-and-stick or space-fill** animation shows the distortion, and
-  no intermediate frame should be used as a structural model. The 446 "new
-  clashes" the panel reports at the worst frame were this all along, and were
-  read as ordinary morph noise until somebody scored a frame.
-  The fix is to stop interpolating side chains as free atoms: carry each
-  residue's side chain on its own rigid screw, which preserves its internal
-  geometry at every frame by construction. Not done.
+* **Side chains turn their own chi bonds; the backbone does not yet.** The
+  first version interpolated every atom in Cartesian space, and at the midpoint
+  side chains collapsed: 179 of the 2919 covalent bonds that are a bond in
+  BOTH deposits were more than 20 % wrong at t = 0.5, A36 ARG CZ-NH1 shrank
+  from 1.33 Å to 0.17, and MolProbity clashscore for chain A went 15.6 -> 134.9
+  -> 14.4 across the path. `web/src/core/sidechains.js` now carries every atom
+  that is not N, CA or C on its residue's own frame and rotates it about its
+  own chi bonds -- the carbonyl oxygen included, about CA-C with psi -- so bond
+  lengths and angles are the deposit's exactly, at every frame, by
+  construction. Measured after: **1** bond of 2919 over 20 % wrong (a proline
+  ring pucker at 77 %), ARG36's guanidinium 1.34 Å, clashscore **15.6 -> 54.9
+  -> 14.4**, new clashes in the quality harness 422 -> 209 against the straight
+  line's unchanged 544. Over all 20 curated pairs: 4645 broken bonds of 107871
+  (4.31 %) -> 428 (0.40 %). The endpoints did not move and the straight line is
+  bit-identical, which is what makes the comparison between the two paths worth
+  printing. Cost: 0.041 -> 0.18 ms a frame for the largest pair, still 5695 fps.
+* **What is left is the backbone frame.** N, CA and C are still placed by the
+  domain screw plus the Cartesian remainder, so in a pair whose transition is
+  very far from rigid the N-CA and CA-C bonds can still be pulled: 137 of the
+  remaining 428 are in 1SU4->1IWO, the calcium pump, and the frame distortion
+  drags the carbonyl with it. The showcase pairs are clean -- 4AKE->1AKE 2
+  bonds, 1OMP->1ANF 3, 1BMF 1. The fix is the same idea once more: place each
+  residue's N, CA and C as a rigid triangle fitted onto their remainder
+  targets. Not done, because it moves atoms the relaxation has already placed
+  and would need the backbone measures re-proved.
+* **The midpoint still clashes between residues, and always will.** 54.9 is not
+  15. The remaining overlaps are whole side chains passing through each other
+  as the domains swing (A1 MET CE against A3 ILE HD11, 1.79 Å), which no
+  interpolation between two endpoints can avoid without repacking at each
+  frame. An intermediate frame is still not a structural model.
 * No frame has been through a force field; "no new clashes" is a 2.2 Å
   heavy-atom criterion, not a validation.
 * The curated table is 20 proteins, each checked against the deposited titles

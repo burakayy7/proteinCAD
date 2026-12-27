@@ -799,6 +799,125 @@ if (!built.length) {
   }
 }
 
+section('side chains turn their bonds instead of being dragged through themselves');
+{
+  const a = cached('4ake');
+  const b = cached('1ank');
+  if (!a || !b || !align || !findDomains) {
+    skip('the side-chain rebuild', 'needs 4ake.cif, 1ank.cif, align.js and domains.js');
+  } else {
+    const from = parseStructure(a.text, a.name);
+    const to = parseStructure(b.text, b.name);
+    const matched = align.matchChains(from, to, { only: { from: 'A', to: 'A' } });
+    const pairing = pairStructures(from, to, { pairs: matched.pairs });
+    const decomposition = findDomains(from, to, pairing);
+    const tr = buildTransition(from, to, pairing, decomposition, { method: 'screw' });
+
+    check('every paired residue got a plan', tr.side_chain_residues === 214,
+      `${tr.side_chain_residues} residues, ${tr.side_chain_chis} chi bonds`);
+    check('and what the rebuild cannot reach is small, which is what the original '
+      + 'design note assumed of the whole remainder',
+      tr.side_chain_residual_rms < 0.5 && tr.side_chain_residual_worst < 2,
+      `residual rms ${tr.side_chain_residual_rms} A, worst ${tr.side_chain_residual_worst} A, `
+      + `against a raw remainder of ${tr.remainder_rmsd} rms and ${tr.remainder_worst} worst`);
+
+    const f0 = frameAt(tr, 0);
+    const f5 = frameAt(tr, 0.5);
+    const f1 = frameAt(tr, 1);
+    const gap = (f, i, j) => Math.hypot(f.x[i] - f.x[j], f.y[i] - f.y[j], f.z[i] - f.z[j]);
+
+    // The endpoints are the whole point: a rebuild that drifts from the
+    // deposit has replaced crystallography with a model of it. Fraction 0 is
+    // the first deposit rigidly superposed into the second's frame, so it is
+    // compared by its own internal distances rather than by coordinates --
+    // every atom's x differs by up to 52 Å, and all of that is the
+    // superposition.
+    let driftStart = 0;
+    const span = (f, i, j) => Math.hypot(f.x[i] - f.x[j], f.y[i] - f.y[j], f.z[i] - f.z[j]);
+    const deposit = { x: from.x, y: from.y, z: from.z };
+    for (let i = 0; i + 7 < from.x.length; i += 3) {
+      driftStart = Math.max(driftStart, Math.abs(span(f0, i, i + 7) - span(deposit, i, i + 7)));
+    }
+    let driftEnd = 0;
+    for (let k = 0; k < pairing.atoms.from.length; k++) {
+      const p = pairing.atoms.from[k];
+      const q = pairing.atoms.to[k];
+      driftEnd = Math.max(driftEnd, Math.abs(f1.x[p] - to.x[q]),
+        Math.abs(f1.y[p] - to.y[q]), Math.abs(f1.z[p] - to.z[q]));
+    }
+    check('fraction 0 is the first deposit, rigidly placed: every internal distance kept',
+      driftStart < 1e-3, `worst ${driftStart.toExponential(2)} A over `
+      + `${Math.floor((from.x.length - 7) / 3)} interatomic distances`);
+    check('and fraction 1 is the second, atom for atom', driftEnd < 1e-3,
+      `worst ${driftEnd.toExponential(2)} A`);
+
+    // Internal geometry at the midpoint. Only bonds that ARE a bond at both
+    // ends, so a side chain the two crystals genuinely disagree about is not
+    // counted against the construction.
+    let checked = 0;
+    let broken = 0;
+    let worst = 1;
+    let worstAt = '';
+    for (const res of from.residues) {
+      for (let i = res.start; i <= res.end; i++) {
+        for (let j = i + 1; j <= res.end; j++) {
+          if (from.element[i] === 1 || from.element[j] === 1) continue;
+          const d0 = gap(f0, i, j);
+          const d1 = gap(f1, i, j);
+          if (d0 > 1.8 || d1 > 1.8 || Math.abs(d0 - d1) > 0.1) continue;
+          checked++;
+          const ratio = gap(f5, i, j) / d0;
+          if (ratio < 0.8 || ratio > 1.2) broken++;
+          if (ratio < worst) {
+            worst = ratio;
+            worstAt = `${res.name}${res.seq} ${from.atomName[i]}-${from.atomName[j]}`;
+          }
+        }
+      }
+    }
+    check('no bond is squashed at the midpoint: at most 3 of them off by a fifth',
+      broken <= 3, `${broken} of ${checked} bonds, worst ${worstAt} at `
+      + `${(worst * 100).toFixed(0)}% of its real length`);
+    console.log(`       ${checked} covalent bonds that are a bond in BOTH deposits; ${broken} `
+      + 'are more than 20% wrong at t = 0.5. Dragging the atoms gave 179.');
+
+    // The two that found this, named so a regression says which one came back.
+    const find = (seq, name) => {
+      for (const res of from.residues) {
+        if (res.seq !== seq || from.chains[res.chainIndex].id !== 'A') continue;
+        for (let i = res.start; i <= res.end; i++) if (from.atomName[i] === name) return i;
+      }
+      return -1;
+    };
+    const cz = find(36, 'CZ');
+    const nh1 = find(36, 'NH1');
+    check('arginine 36 still has a guanidinium halfway along',
+      cz >= 0 && nh1 >= 0 && gap(f5, cz, nh1) > 1.2,
+      cz >= 0 ? `CZ-NH1 ${gap(f5, cz, nh1).toFixed(2)} A at t = 0.5, `
+        + `${gap(f0, cz, nh1).toFixed(2)} in the crystal (it was 0.17)` : 'not found');
+    const c41 = find(41, 'C');
+    const o41 = find(41, 'O');
+    check('and serine 41 still has a carbonyl: the oxygen turns about CA-C with psi',
+      c41 >= 0 && o41 >= 0 && gap(f5, c41, o41) > 1.1,
+      c41 >= 0 ? `C-O ${gap(f5, c41, o41).toFixed(2)} A at t = 0.5, `
+        + `${gap(f0, c41, o41).toFixed(2)} in the crystal (it was 0.61)` : 'not found');
+
+    // The backbone is the domains' business and must not have moved.
+    const q = compareMethods(from, to, pairing, decomposition);
+    check('the backbone measures are untouched by any of this',
+      q.screw.worst_ca === 0.37 && q.screw.worst_peptide === 0.421,
+      `worst Ca ${q.screw.worst_ca} A, worst peptide C-N ${q.screw.worst_peptide} A`);
+    check('and the straight line is exactly what it always was, so the comparison still means '
+      + 'something', q.linear.worst_ca === 0.834 && q.linear.worst_peptide === 1.028
+      && q.linear.new_clashes === 544,
+      `worst Ca ${q.linear.worst_ca}, worst C-N ${q.linear.worst_peptide}, `
+      + `${q.linear.new_clashes} new clashes`);
+    check('the screw path now makes fewer than half the new clashes the straight line does',
+      q.screw.new_clashes < q.linear.new_clashes / 2,
+      `${q.screw.new_clashes} against ${q.linear.new_clashes} (it was 422 against 544)`);
+  }
+}
+
 if (!findDomains) {
   skip('findDomains', 'web/src/core/domains.js is absent, so hand-entered domains were used');
 }

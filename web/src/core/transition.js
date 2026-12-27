@@ -53,7 +53,15 @@
 //   from the construction to the real structure. So each residue's own rigid fit
 //   onto its second-state position is folded into its screw, and the atom-by-atom
 //   remainder is faded in with smoothstep(t): zero at t = 0, all of it at t = 1,
-//   half of it in the middle where it is small and where it is measured.
+//   half of it in the middle.
+//
+//   That last sentence used to end "half of it in the middle WHERE IT IS SMALL",
+//   and for the backbone it is: 1.22 A mean over adenylate kinase's 856 paired
+//   backbone atoms. For side chains it is not -- 1.92 A mean, worst 8.19 -- and
+//   half of a rotamer change is a side chain inside itself. See sidechains.js:
+//   every atom that is not N, CA or C is now carried on its own residue frame
+//   and turned about its own chi bonds, so the only thing still interpolated
+//   atom by atom is the backbone, plus the 0.30 A rms the rebuild cannot reach.
 //
 //   **An axis through the origin.** The point a screw returns on its axis is only
 //   defined up to sliding along that axis, and for a body that does not rotate it
@@ -95,6 +103,7 @@
 // through web/src/agent/core.js.
 
 import { Kind } from './structure.js';
+import { planSideChains, applySideChains, measureResidual } from './sidechains.js';
 import { ELEMENT_H } from './elements.js';
 import { kabschRotation } from './landscape.js';
 import { CA_BOND } from './morph.js';
@@ -445,6 +454,8 @@ export function buildTransition(from, to, pairing, decomposition, options = {}) 
     linker_residues: blended,
     carried_residues: carried,
     remainder: null,
+    side_chains: null,
+    side_chain_mask: null,
     warnings,
   };
 
@@ -494,6 +505,27 @@ export function buildTransition(from, to, pairing, decomposition, options = {}) 
     : null;
   if (transition.relaxation) {
     for (const sentence of transition.relaxation.warnings) warnings.push(sentence);
+  }
+
+  // Side chains turn their own bonds rather than being dragged atom by atom.
+  // See web/src/core/sidechains.js: the remainder above is mostly a rotamer
+  // that differs between the two deposits, and half of a rotamer change is not
+  // half a side chain -- it is a side chain inside itself. The residual left
+  // after the rebuild is measured here, by doing the rebuild at w = 1 against
+  // a frame whose backbone has already arrived, and only that is faded in.
+  if (method === 'screw') {
+    const plan = planSideChains(from, to, pairing);
+    if (plan) {
+      transition.side_chains = plan;
+      const mask = new Uint8Array(pairing.atoms.from.length);
+      for (const k of plan.covered) mask[k] = 1;
+      transition.side_chain_mask = mask;
+      const arrived = measureResidual(plan, frameAt(transition, 1), to);
+      transition.side_chain_residual_rms = round(arrived.rms, 3);
+      transition.side_chain_residual_worst = round(arrived.worst, 3);
+      transition.side_chain_residues = plan.residue_count;
+      transition.side_chain_chis = plan.chi_count;
+    }
   }
 
   if (method === 'screw') {
@@ -555,12 +587,17 @@ export function frameAt(transition, t, out = null) {
 
   const remainder = transition.remainder;
   const paired = transition.pairing.atoms.from;
+  const owned = transition.side_chain_mask;
   for (let k = 0; k < paired.length; k++) {
+    if (owned && owned[k]) continue;        // the rebuild below places this one
     const a = paired[k];
     frame.x[a] += w * remainder[3 * k];
     frame.y[a] += w * remainder[3 * k + 1];
     frame.z[a] += w * remainder[3 * k + 2];
   }
+  // After the backbone, never before it: a side chain is hung off its own
+  // placed N, CA and C.
+  applySideChains(transition.side_chains, frame, w);
   frame.fraction = f;
   return frame;
 }
