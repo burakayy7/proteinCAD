@@ -55,6 +55,25 @@ import { ELEMENT_H } from './elements.js';
 export const R_KCAL = 0.0019872041;
 export const ROOM_T = 298.15;
 
+/**
+ * How to read these numbers, in the model's own words.
+ *
+ * The paragraph above, word for word, so that anything reporting dG_open to
+ * somebody else -- the panel, either agent -- cannot say something gentler
+ * about the numbers than the file that produces them does. It is exported
+ * rather than retyped at the far end for exactly that reason, and
+ * `tools/check_agent.mjs` asserts that this string still appears in the
+ * comment it was taken from, so the two cannot drift apart.
+ */
+export const RANKING_CAVEAT = 'The ensemble model\'s energy function is a surface-area model: '
+  + 'a large favourable term for burying apolar area, a smaller unfavourable one for burying '
+  + 'polar area, and a conformational entropy term. A protein\'s actual stability is a few '
+  + 'kcal/mol left over from the cancellation of two terms of forty, which means the absolute '
+  + 'free energies are far more sensitive to the three coefficients than the ranking is. That '
+  + 'is a property of every surface-area model and not a defect of this one, but it decides '
+  + 'how the output should be read: trust "this helix is the floppiest thing in the domain" '
+  + 'well before "this helix opens at 3.1 kcal/mol".';
+
 /* ---------------------------------------------------------------- energetics */
 
 // Free energy per square Angstrom of *exposed* surface, cal/mol/A^2. Apolar is

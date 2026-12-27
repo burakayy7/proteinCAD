@@ -3241,6 +3241,25 @@ geometryTool('normal_modes', (args) => {
   return { action: 'modes', request, output: null };
 });
 
+// dG_open: which stretch of a chain gives way first, and how a lid named with
+// `segment` compares. A `geometryTool` because it is one file in and numbers
+// out; every refusal in it is raised by the action, so the Python tool says
+// the same words over the same request and `tools/check_agent.mjs` compares
+// both replies key by key.
+geometryTool('segment_stability', (args) => {
+  const request = {};
+  // Passed through only when given, and never defaulted here: the action owns
+  // every range check and every refusal, so a number defaulted on this side
+  // would be this agent answering a question the Python one leaves to the core.
+  for (const key of ['chain', 'segment', 'max_open', 'max_units', 'partitions',
+    'residual_limit']) {
+    if (args[key] !== undefined && args[key] !== null && args[key] !== '') {
+      request[key] = args[key];
+    }
+  }
+  return { action: 'segment_stability', request, output: null };
+});
+
 geometryTool('pore_profile', (args) => ({
   action: 'pore',
   request: {
@@ -3322,6 +3341,26 @@ geometryTool('measure_interface', (args) => {
   return { action: 'interface', request, output: null };
 });
 
+// The lid-softening dial. Every default, every threshold and every refusal is
+// `ACTIONS.soften_interface`, which the Python tool reaches through node, so
+// the two agents cannot answer differently -- including the refusal of a
+// truncation that would cut into the ligand's shell, which is word for word the
+// same string because there is only one copy of it.
+geometryTool('soften_interface', (args) => {
+  const request = { segment: args.segment, base: args.base };
+  // Nothing is coerced or defaulted here. `truncate: 0` and
+  // `allow_cut_into_ligand_shell: false` are both meaningful values and both
+  // falsy, so a `||` on either would answer for the core -- and would answer
+  // differently from the Python tool, which passes them straight through.
+  for (const key of ['ligand', 'truncate', 'truncate_from', 'cutoff', 'skip_adjacent',
+    'ligand_shell', 'allow_cut_into_ligand_shell', 'min_buried_side_chain', 'limit']) {
+    if (args[key] !== undefined && args[key] !== null && args[key] !== '') {
+      request[key] = args[key];
+    }
+  }
+  return { action: 'soften_interface', request, output: null };
+});
+
 body('merge_structures', async (context, args) => {
   const given = Array.isArray(args.parts) ? args.parts : [];
   if (!given.length) throw new ToolError('merge_structures needs `parts`');
@@ -3361,7 +3400,15 @@ body('link_lobes', async (context, args) => {
     const { file, ...rest } = entry;
     parts.push({ ...rest, structure: { text: await readText(context, source), name: source } });
   }
-  const { pdb, ...plan } = ACTIONS.link_lobes({ lobes: parts, length: args.length });
+  // `insert_after` and `allow_cut_in_structure` are the insertion mode, and the
+  // core ignores them when they are absent: the one-junction path is byte for
+  // byte the one it was.
+  const { pdb, ...plan } = ACTIONS.link_lobes({
+    lobes: parts,
+    length: args.length,
+    insert_after: args.insert_after,
+    allow_cut_in_structure: args.allow_cut_in_structure,
+  });
   const stems = sources.map((source) => source.replace(/\.[^.]*$/, ''));
   const out = name(args.name || (stems[0] !== stems[1]
     ? `${stems[0]}-${stems[1]}-lobes.pdb` : `${stems[0]}-lobes.pdb`));
@@ -3521,6 +3568,25 @@ export const NO_RELAX_IN_A_BROWSER = 'this agent is running in a web browser, so
 
 body('relax_structure', async () => { throw new ToolError(NO_RELAX_IN_A_BROWSER); });
 body('structure_energy', async () => { throw new ToolError(NO_RELAX_IN_A_BROWSER); });
+
+// Rosetta FastDesign is PyRosetta: a 1.5 GB compiled extension on somebody's machine,
+// and not a thing a tab can reach. Same shape as the refusal above -- it says the
+// server is where this runs, gives the one install command WORD FOR WORD as
+// `proteincad/rosetta_design.py` writes it (tools/check_agent.mjs compares the two
+// files), and says nothing was designed. There is no browser stand-in for a design:
+// the owner's rule is that a mock is never put in a real design's place, and a
+// sequence invented out here would read exactly like one Rosetta chose.
+export const NO_ROSETTA_DESIGN_IN_A_BROWSER = 'this agent is running in a web browser, so '
+  + 'it cannot reach PyRosetta at all -- this is not a matter of it being uninstalled. '
+  + 'FastDesign is a 1.5 GB compiled Python extension running on a CPU, which means '
+  + 'proteinCAD running locally: `python3 -m proteincad`, then `python3 -m '
+  + 'proteincad.landscape setup-rosetta`. Nothing was designed and no sequence is returned '
+  + 'here; do not report a sequence, a score or a REU number from this call, and do not put '
+  + 'a geometric or contact number in their place. What this browser can do towards the '
+  + 'same end: `soften_interface` and `segment_stability` for the interface and the lid, '
+  + '`fold_design` for a sequence on the hosted GPU.';
+
+body('fastdesign', async () => { throw new ToolError(NO_ROSETTA_DESIGN_IN_A_BROWSER); });
 
 /* ----------------------------------------------------------------- the record */
 

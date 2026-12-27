@@ -150,9 +150,13 @@ def _tool_list() -> list:
             description += ("\n\n[Costs GPU time. Refused until the person approves it with "
                             "`approve_spend`, unless the arguments make it free.]")
         if entry.get("cost") == "long":
-            description += ("\n\n[A run estimated at over ten minutes of this computer is refused "
-                            "until the person approves it with `approve_spend`; shorter runs "
-                            "need no approval.]")
+            # The line is the tool's own: ten minutes for the OpenMM pair (docs/relax.md),
+            # fifteen for `fastdesign`, which the owner set apart on 26 Dec 2026 because
+            # its estimate runs 1.0x to 3.9x above the real wall time.
+            line = "fifteen" if name == "fastdesign" else "ten"
+            description += (f"\n\n[A run estimated at over {line} minutes of this computer is "
+                            "refused until the person approves it with `approve_spend`; shorter "
+                            "runs need no approval.]")
         schema = dict(entry["parameters"] or {"type": "object", "properties": {}})
         schema.setdefault("type", "object")
         out.append({"name": name, "description": description, "inputSchema": schema})

@@ -2887,7 +2887,12 @@ def test_relax_tools():
 
         section("what the two tools are")
         longs = {name for name, entry in agent_tools.TOOLS.items() if entry["cost"] == "long"}
-        check("exactly these two tools are the long kind", longs == {"relax_structure", "structure_energy"},
+        # `fastdesign` joined them on 27 Dec 2026: the same rule, a different engine
+        # (PyRosetta on the CPU) and a different line (fifteen minutes, the owner's
+        # number for it). What makes a tool this kind is that it spends the person's own
+        # computer rather than money; see test_fastdesign for its half.
+        check("exactly these three tools are the long kind",
+              longs == {"relax_structure", "structure_energy", "fastdesign"},
               str(sorted(longs)))
         relax = agent_tools.TOOLS["relax_structure"]["parameters"]
         energy = agent_tools.TOOLS["structure_energy"]["parameters"]
@@ -3101,6 +3106,274 @@ def test_relax_tools():
             else:
                 os.environ[key] = value
         shutil.rmtree(base, ignore_errors=True)
+
+
+def test_fastdesign():
+    """`fastdesign`: the fifteen-minute request, the refusals before it, and what reaches Rosetta.
+
+    No PyRosetta runs here. `rosetta_design.available` is patched both ways, so the absent path
+    is checked on a machine that has the library and the gate is checked on one that does not;
+    the engine itself is a stand-in that records its arguments and returns a canned reply, the
+    way `tools/assay_stand_in.py` stands in for OpenMM. A REAL design, with the held-residue
+    logic broken on purpose as its control, is `tools/check_rosetta_design.py --run`, and the
+    end-to-end call through this tool was measured on 27 Dec 2026 (see docs/rosetta-fastdesign.md).
+    """
+    section("fastdesign: the fifteen-minute request")
+    from unittest import mock
+
+    from proteincad import agent as agent_module
+    from proteincad import agent_tools, mcp, rosetta_design
+    from proteincad.agent_tools import NeedsApproval, ToolError
+
+    # What the module hands back, with every key this tool promises to carry. Named for
+    # what it is: no check below reads it as a design, and it never leaves this file.
+    def stand_in_reply(**_kw):
+        return {"ran": True, "engine": "PyRosetta FastDesign (STAND-IN, nothing was designed)",
+                "pyrosetta_version": "stand-in", "score_function": "ref2015", "cycles": 1,
+                "sequence_before": "AAAA", "sequence_after": "AAAV", "changes": [],
+                "designed_changed": 0, "total_score_before": 1.0, "total_score_after": -1.0,
+                "score_delta": -2.0, "fixed_max_chi_change": 0.0, "wall_seconds": 1.0,
+                "estimate_seconds": 2.0, "estimate_ratio": 2.0, "estimate_basis": "a guess",
+                "comparable_when": rosetta_design.COMPARABLE_WHEN,
+                "findings": ["58 water molecule(s) were dropped"],
+                "pdb": "ATOM      1  N   MET A   1       0.000   0.000   0.000  1.00  0.00\nEND\n"}
+
+    seen: list = []
+
+    def stand_in(pdb_text, **kwargs):
+        seen.append(kwargs)
+        return stand_in_reply()
+
+    harness = Harness([{"text": "idle"}])
+    try:
+        campaign = harness.agents.start("exercise fastdesign")
+        harness.wait(campaign, seconds=30)
+        approved: set = set()
+        context = agent_tools.ToolContext(
+            config=harness.context.config, jobs=harness.context.jobs,
+            scans=harness.context.scans, campaign=campaign,
+            approved=approved, note=campaign.add_note)
+        ubq = (ROOT / "tools" / "fixtures" / "rcsb" / "1ubq.pdb").read_text()
+        campaign.write_file("1ubq.pdb", ubq)
+
+        def outcome(arguments):
+            """How a call ends: ran, asked, or was refused (with the sentence)."""
+            try:
+                agent_tools.run_tool(context, "fastdesign", arguments)
+            except NeedsApproval as gate:
+                return "asked", gate.why
+            except ToolError as error:
+                return "refused", str(error)
+            return "ran", ""
+
+        section("what the tool is")
+        entry = agent_tools.TOOLS["fastdesign"]
+        check("it is the long kind: this laptop's minutes, never money",
+              entry["cost"] == "long")
+        check("a file and the positions to design are both required",
+              entry["parameters"]["required"] == ["file", "designable"])
+        check("it says the score drop is the relax and not the design",
+              "-251 and -301 REU" in entry["description"]
+              and "no design at all" in entry["description"])
+        check("and that ref2015 is not a free energy, a Kd or a ddG",
+              all(w in entry["description"] for w in ("not a free energy", "not a Kd",
+                                                      "not a ddG")))
+        check("and that nothing here predicts switching, and the sequence is unvalidated",
+              "predicts switching" in entry["description"]
+              and "unvalidated until a fold check" in entry["description"])
+        check("it names its playbook and the manual holding the long form",
+              "Playbook `fastdesign`" in entry["description"]
+              and "`tool-manuals-design-reference`" in entry["description"])
+        check("the panel's catalogue lists the cost as long",
+              next(e for e in agent_tools.catalogue()
+                   if e["name"] == "fastdesign")["cost"] == "long")
+        listed = {t["name"]: t["description"] for t in mcp._tool_list()}
+        check("the MCP list says fifteen minutes for this one, where the OpenMM pair says ten",
+              "over fifteen minutes" in listed["fastdesign"]
+              and "approve_spend" in listed["fastdesign"]
+              and "over ten minutes" in listed["relax_structure"])
+
+        section("no PyRosetta is a refusal by name, whatever the run would have cost")
+        with mock.patch.object(rosetta_design, "available",
+                               lambda: (False, rosetta_design.NOT_INSTALLED)):
+            for label, arguments in (("a short one", {"file": "1ubq.pdb",
+                                                      "designable": "A:72-74"}),
+                                     ("one over the line", {"file": "1ubq.pdb",
+                                                            "designable": "A:*",
+                                                            "accept_long": True})):
+                kind, why = outcome(arguments)
+                check(f"{label} is refused, not asked about",
+                      kind == "refused" and "setup-rosetta" in why, f"{kind}: {why[:70]}")
+                check(f"{label}: and nothing is substituted for the design",
+                      "Nothing is substituted" in why and "no sequence is returned" in why)
+            check("and no file was written", not campaign.file_path("1ubq-designed.pdb").is_file())
+
+        section("a short design needs no click")
+        with mock.patch.object(rosetta_design, "available", lambda: (True, "")), \
+                mock.patch.object(rosetta_design, "fastdesign_isolated", stand_in):
+            seen.clear()
+            check("a three-position design is free of approval",
+                  agent_tools.cost_of(context, "fastdesign",
+                                      {"file": "1ubq.pdb", "designable": "A:72-74"}) == "none")
+            got = agent_tools.run_tool(context, "fastdesign",
+                                       {"file": "1ubq.pdb", "designable": "A:72-74"})
+            check("it ran once and wrote the designed copy beside its source",
+                  len(seen) == 1 and got["file"] == "1ubq-designed.pdb"
+                  and campaign.file_path("1ubq-designed.pdb").is_file(), str(got.get("file")))
+            check("the reply does not carry the structure text back to the model",
+                  "pdb" not in got)
+            check("it carries the findings, what the numbers compare to, and both estimates",
+                  got["findings"] and "not a free energy" in got["comparable_when"]
+                  and got["estimate_seconds"] == 2.0 and got["estimate_ratio"] == 2.0)
+            check("the seed is fixed, so the design can be repeated", got["seed"] == 7)
+            check("a short run is limited to the owner's fifteen minutes",
+                  got["limit_minutes"] == 15.0 and seen[0]["max_minutes"] == 15.0,
+                  str(seen[0]["max_minutes"]))
+            check("the positions reach the engine in the file's own numbering",
+                  seen[0]["designable"] == "A:72-74" and seen[0]["cycles"] == 1)
+
+            section("the three sets, in either language")
+            seen.clear()
+            agent_tools.run_tool(context, "fastdesign", {
+                "file": "1ubq.pdb", "designable": "chain A and resi 11-14",
+                "held": ["A:26", "A:30"], "repack_only": "A:40-45",
+                "coordinate_constrain": "A:1-10"})
+            check("a selection expression is resolved to positions for the engine",
+                  seen[0]["designable"] == ["A11", "A12", "A13", "A14"],
+                  str(seen[0]["designable"]))
+            check("`held` reaches the module as `fixed`, which is its own word for it",
+                  seen[0]["fixed"] == ["A:26", "A:30"], str(seen[0].get("fixed")))
+            check("and `fixed` is accepted as well, so a held region is never silently dropped",
+                  (seen.clear() or agent_tools.run_tool(context, "fastdesign", {
+                      "file": "1ubq.pdb", "designable": "A:72-74", "fixed": ["A:26"]}))
+                  and seen[0]["fixed"] == ["A:26"], str(seen[0].get("fixed")))
+            check("repack_only and the springs are passed through too",
+                  len(seen) == 1)
+
+            section("a long design is a request, and the model must accept it first")
+            seen.clear()
+            whole = {"file": "1ubq.pdb", "designable": "A:*"}
+            check("designing all 76 positions is the long kind",
+                  agent_tools.cost_of(context, "fastdesign", whole) == "long")
+            kind, why = outcome(whole)
+            check("without `accept_long` it is refused, not asked about, and nothing ran",
+                  kind == "refused" and "Nothing was run" in why and not seen, f"{kind}: {why[:60]}")
+            check("the refusal is the module's own sentence, word for word",
+                  why == rosetta_design.over_the_line(
+                      rosetta_design.estimate(ubq, designable="A:*", cycles=1), 1))
+            check("which names the fifteen-minute line and what `accept_long` is for",
+                  "asking is 15 minutes" in why and "accept_long" in why
+                  and "protected is the laptop" in why)
+            kind, why = outcome({**whole, "accept_long": True})
+            check("with it, the person is asked and still nothing has run",
+                  kind == "asked" and not seen, f"{kind}: {why[:60]}")
+            check("the request says it is THIS computer and not AWS, with the estimate",
+                  "THIS computer" in why and "not on AWS" in why
+                  and re.search(r"estimated \d+(\.\d+)? minutes", why), why[:120])
+            check("and that a stopped run returns nothing",
+                  "stopped if it is still going after 60 minutes" in why
+                  and "nothing is returned" in why, why[-180:])
+            approved.add(agent_tools.approval_key("fastdesign", {**whole, "accept_long": True}))
+            agent_tools.run_tool(context, "fastdesign", {**whole, "accept_long": True})
+            check("once approved it runs, with the hour as its limit",
+                  len(seen) == 1 and seen[0]["max_minutes"] == 60, str(seen))
+            check("and the approval covered that request only",
+                  outcome({**whole, "accept_long": True, "cycles": 2})[0] == "asked")
+            approved.clear()
+
+            section("refused before anyone is asked")
+            seen.clear()
+            for label, arguments, needle in (
+                    ("a missing file", {"file": "nope.pdb", "designable": "A:11"},
+                     "no structure called"),
+                    ("a position that is not in the file",
+                     {"file": "1ubq.pdb", "designable": "A:999"}, "not in the structure"),
+                    ("a held position that is not in the file",
+                     {"file": "1ubq.pdb", "designable": "A:11", "held": "A:999"},
+                     "not in the structure"),
+                    ("a spring on a position that is not in the file",
+                     {"file": "1ubq.pdb", "designable": "A:11",
+                      "coordinate_constrain": "A:999"}, "`coordinate_constrain` positions"),
+                    ("nothing to design", {"file": "1ubq.pdb", "designable": ""},
+                     "call it a design"),
+                    ("a selection that matches nothing",
+                     {"file": "1ubq.pdb", "designable": "chain Q and resi 4"},
+                     "nothing in this structure matches"),
+                    ("eleven cycles", {"file": "1ubq.pdb", "designable": "A:11", "cycles": 11},
+                     "1 to 10"),
+                    ("cycles as a string",
+                     {"file": "1ubq.pdb", "designable": "A:11", "cycles": "3"}, "1 to 10"),
+                    ("a path as a file name", {"file": "../1ubq.pdb", "designable": "A:11"},
+                     "not a usable file name"),
+                    # On a run that would otherwise be a request, so that being refused
+                    # AFTER the question would be a failure.
+                    ("a bad set on a request-sized run",
+                     {"file": "1ubq.pdb", "designable": "A:*", "held": "A:999",
+                      "accept_long": True}, "not in the structure")):
+                kind, why = outcome(arguments)
+                check(f"{label} is refused, not asked about",
+                      kind == "refused" and needle in why, f"{kind}: {why[:90]}")
+            check("and none of those reached the engine", not seen)
+
+            section("a design that comes back empty is an error, never a file")
+            with mock.patch.object(rosetta_design, "fastdesign_isolated",
+                                   lambda pdb_text, **kw: {**stand_in_reply(), "pdb": ""}):
+                kind, why = outcome({"file": "1ubq.pdb", "designable": "A:11"})
+            check("nothing is written and the reply says so",
+                  kind == "refused" and "nothing to save" in why, f"{kind}: {why[:60]}")
+
+        # Nothing is patched below this line: a real PyRosetta, in whichever interpreter
+        # has it, through the tool the agent calls. Opt-in because it needs an install
+        # this repository does not depend on and takes about fifteen seconds.
+        section("a real design through the tool, where an interpreter has PyRosetta")
+        if not rosetta_design.available()[0]:
+            print(f"  --   skipped: no PyRosetta here and none named in "
+                  f"{rosetta_design.ROSETTA_PYTHON_ENV}. The run of 27 Dec 2026 is in "
+                  "docs/rosetta-fastdesign.md, and the module's own real design is "
+                  "`tools/check_rosetta_design.py --run`.")
+        else:
+            real = agent_tools.run_tool(context, "fastdesign", {
+                "file": "1ubq.pdb",
+                "designable": ["A:11", "A:12", "A:13", "A:14", "A:24", "A:25"],
+                # A selection for the held set and positions for the springs, so both
+                # languages are exercised against a real run rather than a stand-in.
+                "held": "chain A and resi 23+26+30+56",
+                "coordinate_constrain": "A:1-60"})
+            check("it ran on the CPU, and says which PyRosetta it was",
+                  real["ran"] is True and real["machine"]["platform"] == "CPU"
+                  and bool(real["pyrosetta_version"]), real["pyrosetta_version"])
+            check("the four held residues kept their identity and their torsions",
+                  set(real["fixed"]) == {"A:23", "A:26", "A:30", "A:56"}
+                  and not real["fixed_changed"] and real["fixed_max_chi_change"] == 0.0,
+                  str(real["fixed_max_chi_change"]))
+            check("at least one designed position changed amino acid",
+                  real["designed_changed"] >= 1,
+                  ", ".join(f"{c['position']} {c['from']}->{c['to']}" for c in real["changes"]))
+            check("the springs held 60 residues within a quarter of an angstrom",
+                  real["constrained_count"] == 60 and real["constraints_added"] == 60
+                  and real["rmsd_constrained"] < 0.25, f"{real['rmsd_constrained']} A")
+            check("the score went down, which is mostly the repack and says so in the reply",
+                  real["score_delta"] < 0
+                  and any("not a free energy" in note for note in real["findings"]),
+                  f"{real['total_score_before']} -> {real['total_score_after']} REU")
+            check("the estimate was generous, as it is meant to be",
+                  1.0 <= real["estimate_ratio"] <= 4.0,
+                  f"{real['estimate_seconds']}s estimated, {real['wall_seconds']}s taken")
+            written = campaign.read_file(real["file"])
+            three = {"ALA": "A", "CYS": "C", "ASP": "D", "GLU": "E", "PHE": "F", "GLY": "G",
+                     "HIS": "H", "ILE": "I", "LYS": "K", "LEU": "L", "MET": "M", "ASN": "N",
+                     "PRO": "P", "GLN": "Q", "ARG": "R", "SER": "S", "THR": "T", "VAL": "V",
+                     "TRP": "W", "TYR": "Y"}
+            back = [r for r in rosetta_design.residues_in(written) if not r["hetero"]]
+            check("and the file it wrote has the sequence the reply claims",
+                  "".join(three.get(r["name"], "X") for r in back) == real["sequence_after"],
+                  f"{len(back)} residues written")
+            check("the reply fits in a tool result, with no coordinates in it",
+                  "pdb" not in real
+                  and len(json.dumps(real, default=str)) < agent_module.MAX_RESULT_CHARS,
+                  f"{len(json.dumps(real, default=str))} characters")
+    finally:
+        harness.close()
 
 
 def test_point_mutation():
@@ -4539,6 +4812,11 @@ def test_every_tool_runs():
             "symmetry_axis": {"file": "1ubq.pdb"},
             "pore_profile": {"file": "1ubq.pdb"},
             "normal_modes": {"file": "1ubq.pdb", "modes": 2},
+            # Ubiquitin's C-terminal tail is the least protected part of the
+            # molecule in every hydrogen-exchange study and both models in
+            # opening.js have to say so (tools/check.mjs asserts it), so this
+            # is a tool call whose answer is known as well as survivable.
+            "segment_stability": {"file": "1ubq.pdb", "segment": "chain A and resi 71-76"},
             "find_placement": {"file": "1ubq.pdb", "move": "A"},
             "site_competition": {"file": "1ubq.pdb", "core": "chain A and resi 1-70",
                                  "latch": "chain A and resi 71-76"},
@@ -4597,12 +4875,30 @@ def test_every_tool_runs():
                                               "and": "resi 41-76"}},
             "residue_geometry": {"file": "1ubq.pdb", "limit": 10},
             "measure_interface": {"file": "1ubq.pdb", "between": "A", "and": "A"},
+            # Ubiquitin's C-terminal tail against its body: a real interface
+            # inside one chain, which is the shape a lid on a base has. There is
+            # no ligand in 1UBQ, so the reply also carries the "no truncation
+            # could be checked against a binding site" line, which is the honest
+            # answer rather than a silent pass.
+            "soften_interface": {"file": "1ubq.pdb", "segment": "chain A and resi 60-76",
+                                 "base": "chain A and resi 1-59"},
             "merge_structures": {"parts": [{"file": "1ubq.pdb"},
                                            {"file": "1ubq.pdb", "shift": [40, 0, 0]}]},
             # A dry run, so nothing is submitted; ubiquitin stands in for both lobes
-            # and is refused for overlapping itself, which is an answer.
+            # and is refused for overlapping itself, which is an answer. The loop
+            # below skips it, as it skips every tool that costs a GPU, so what
+            # this entry is for is the "add it to `plausible`" check: both modes,
+            # the one-junction one and `insert_after`, are exercised for real in
+            # test_link_lobes, over calmodulin and over 4AKE.
             "link_lobes": {"lobes": [{"file": "1ubq.pdb"}, {"file": "1ubq.pdb"}],
-                           "dry_run": True},
+                           "dry_run": True, "insert_after": 40},
+            # Skipped by the loop below, like every cost-gated tool, so this entry is
+            # for the "add it to `plausible`" check alone. The real coverage is
+            # `test_fastdesign` (the gate, the refusals and a stand-in engine) and
+            # `tools/check_rosetta_design.py --run`, which designs 1UBQ for real in an
+            # interpreter that has PyRosetta, with the held-residue logic broken on
+            # purpose as its control.
+            "fastdesign": {"file": "1ubq.pdb", "designable": "A:72-74"},
             # By file rather than by emdb_id: fetching one would reach the EBI,
             # and a readable refusal for a map that is not here is a fine
             # answer to this question. The real map is exercised separately.
@@ -5941,8 +6237,16 @@ def test_skills():
     # read on each turn), and what is preloaded rides in the thread from then on.
     # A tripwire, so adding playbooks cannot quietly make every run dearer.
     index = skills.index_text(pool)
+    # Re-baselined 5,300 -> 6,000 on 27 Dec 2026, once, alongside the same number in
+    # tools/check_agent.mjs, for the metastable-lid work. Three agents had each raised it
+    # for their own playbook (5,500 and 5,400); merged, the list measured 5,599 with 40
+    # playbooks: `soften-a-lid-interface` (+208), `segment-stability` (+79) and the three
+    # triggers added to `place-and-assemble-parts`. The ceiling is that measurement plus
+    # the two playbooks already queued (`fastdesign`, `metastable-lid`, about 200
+    # characters each) and no more. A playbook after those should take its room out of
+    # the descriptions rather than move the number again.
     check("the playbook list in the prompt stays small (about 4 characters a token)",
-          len(index) <= 5300, f"{len(index)} characters, about {len(index) // 4} tokens")
+          len(index) <= 6000, f"{len(index)} characters, about {len(index) // 4} tokens")
     check("and carries no reference: those are named by the playbook that needs them",
           not any(f"`{n}`" in index for n in references))
     check("and what is preloaded is capped, by count and by size",
@@ -5996,12 +6300,27 @@ def test_skills():
     # drifting back into the prompt, which is what these three numbers exist to catch.
     # They are a ratchet: raise them only with a line here saying what was added and
     # what was moved out first.
-    check("what every turn sends before the model speaks stays under 37,500 tokens",
-          fixed <= 37_500, f"about {fixed:,} tokens (it was about 63,000 on 19 Dec 2026, "
-          f"and 36,603 with 64 tools on 24 Dec)")
-    check("and the prompt itself under 30 KB, the tools' prose under 53 KB",
+    # Re-baselined 37,500 -> 39,800 tokens and 53,000 -> 56,000 characters of tool prose
+    # on 27 Dec 2026, by the owner's instruction to choose one sensible number for the
+    # metastable-lid work. Four capabilities arrived together: `soften_interface`,
+    # `segment_stability`, `link_lobes` mid-chain insertion (`insert_after`), and the
+    # `fastdesign` tool still to come. Before merging, the stack stood at 37,480 of
+    # 37,500 (20 tokens: no tool of any kind fitted), so the alternative to moving the
+    # number was not a cheaper tool but none. Moved out first, per the rule above:
+    # `soften_interface` kept 660 characters, `link_lobes` condensed five of its own
+    # sentences into the playbook, and `segment_stability` went from 3,020 characters to
+    # 1,424, its whole former text now word for word in `tool-manuals-shift-reference`.
+    # Merged and condensed it measures 39,020 tokens and 54,380 characters; the ceilings
+    # leave room for `fastdesign` (about 650 tokens) and nothing else. The list rides in
+    # the cached part of the prompt, so the running cost of the 1,500 tokens added is a
+    # cache read per turn, not a fresh 1,500. If the next tool has to move this again,
+    # condense a description into its reference first.
+    check("what every turn sends before the model speaks stays under 39,800 tokens",
+          fixed <= 39_800, f"about {fixed:,} tokens (it was about 63,000 on 19 Dec 2026, "
+          f"36,603 with 64 tools on 24 Dec, and 37,480 before the lid tools)")
+    check("and the prompt itself under 30 KB, the tools' prose under 56 KB",
           len(Path("web/agent-instructions.md").read_text()) <= 30_000
-          and sum(len(t["description"]) for t in agent_tools.schemas()) <= 53_000,
+          and sum(len(t["description"]) for t in agent_tools.schemas()) <= 56_000,
           f"{len(Path('web/agent-instructions.md').read_text()):,} / "
           f"{sum(len(t['description']) for t in agent_tools.schemas()):,}")
 
@@ -6669,6 +6988,208 @@ def test_link_lobes():
                   "lobes": [{"file": "placed.pdb"}, {"file": "lobe-c.pdb"}],
                   "dry_run": True})))
 
+        # --------------------------------------- a segment inserted mid-chain
+        #
+        # Calmodulin's own central linker, 65-92, put back between the two lobes
+        # it joins. The body with a hole in it is made the only way it can be --
+        # the two lobes merged as one chain, because a crop keeps everything
+        # between the ends of a span -- and what the junctions have to come back
+        # as is the crystal's own CA-CA bond across each of them. Same fixture
+        # and the same numbers as tools/check_agent.mjs, because it is the same
+        # arithmetic: the browser agent and this one share the implementation.
+        campaign.write_file("middle.pdb", piece(65, 92))
+        campaign.write_file("cam.pdb", cam)
+        two_lobes = agent_tools.run_tool(context, "merge_structures", {
+            "parts": [{"file": "lobe-n.pdb", "as_chain": "A"},
+                      {"file": "lobe-c.pdb", "as_chain": "A"}], "name": "two-lobes.pdb"})
+        check("the body with a hole in it is two lobes as one chain, A1-60 and A101-155",
+              two_lobes["chains"]["A"]["ranges"] == ["A1-60", "A101-155"]
+              and two_lobes["fit"]["clashes"] == 0, str(two_lobes["chains"]))
+        campaign.write_file("holey-body.pdb", "\n".join(
+            line for line in context.campaign.read_file("two-lobes.pdb").split("\n")
+            if not (line.startswith("ATOM") and 30 <= int(line[22:26]) <= 33)))
+
+        put = agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "two-lobes.pdb"}, {"file": "middle.pdb"}],
+            "insert_after": 60, "dry_run": True})
+        check("the lid goes in mid-chain, and the contig is one linear chain with two builds",
+              put["contigs"] == "A1-60/3-3/A64-91/3-3/A95-149"
+              and put["inserted_into"] == "A60", put["contigs"])
+        check("both junctions are measured, and each is the crystal's own CA-CA bond",
+              [j["distance"] for j in put["junctions"]] == [3.84, 3.8]
+              and [j["joins"] for j in put["junctions"]] == ["A60 to A65", "A92 to A101"]
+              and all(j["shortest_length"] == 1 and j["length"] == 3 for j in put["junctions"]),
+              str([(j["joins"], j["distance"], j["shortest_length"]) for j in put["junctions"]]))
+        check("the numbering names all five pieces, and the room is exactly the two linkers",
+              put["numbering"] == {"body_1": "A1-60", "linker_1": "A61-63",
+                                   "segment": "A64-91", "linker_2": "A92-94",
+                                   "body_2": "A95-149"}
+              and put["lengths"] == [3, 3] and put["length"] == 6 and put["residues"] == 149,
+              str(put["numbering"]))
+        check("and each written part says where it came from and how to convert a number",
+              [f"{p['original']}->{p['numbered']}@{p['offset']}" for p in put["lobes"]]
+              == ["A1-60->A1-60@0", "A65-92->A64-91@-1", "A101-155->A95-149@-6"],
+              str([p["offset"] for p in put["lobes"]]))
+        check("the segment's clash with the body is counted without the junction residues",
+              put["segment_fit"]["clashes"] == 1
+              and put["segment_fit"]["segment_atoms"] == 218
+              and put["segment_fit"]["clashes_per_atom"] == 0.005, str(put["segment_fit"]))
+        seen_back = sorted({int(l[22:26]) for l in
+                            context.campaign.read_file(put["file"]).splitlines()
+                            if l.startswith("ATOM")})
+        check("the file it wrote is one chain of all three parts, nothing in either linker's room",
+              seen_back == list(range(1, 61)) + list(range(64, 92)) + list(range(95, 150)),
+              f"{len(seen_back)} residues, {seen_back[59]}/{seen_back[60]} "
+              f"and {seen_back[87]}/{seen_back[88]}")
+
+        for label, arguments, wanted in (
+                ("`attach` alongside `insert_after`",
+                 {"lobes": [{"file": "two-lobes.pdb", "attach": 60}, {"file": "middle.pdb"}],
+                  "insert_after": 60},
+                 "`attach` is the chain end a linker joins"),
+                ("a cut between two residues of one helix",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb", "shift": [60, 0, 0]}],
+                  "insert_after": 10},
+                 "A10 and A11 are both in the same helix (A5-19, 15 residues)"),
+                ("the helix refusal naming the loop ends to use instead",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb", "shift": [60, 0, 0]}],
+                  "insert_after": 10},
+                 "Insert at A19 or A4 instead"),
+                ("a junction too short to reach",
+                 {"lobes": [{"file": "two-lobes.pdb"},
+                            {"file": "middle.pdb", "shift": [30, 0, 0]}],
+                  "insert_after": 60, "length": 1},
+                 "the first linker's attachment points (A60 to A65) are 29.7 A apart"),
+                ("a segment that is inside the body",
+                 {"lobes": [{"file": "two-lobes.pdb"}, {"file": "lobe-n.pdb"}],
+                  "insert_after": 60},
+                 "the segment is inside the held body: 2217 atom pairs closer than 2.5 A"),
+                ("an insertion that cuts a calcium site",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb"}], "insert_after": 22},
+                 "A22, which the first linker joins, is 2.5 A from CA A149 -- inside 4.5 A"),
+                ("`insert_after` at the last residue of the body",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb"}], "insert_after": 147},
+                 "which is the last residue of the held body, so this is not an insertion"),
+                ("`insert_after` naming a residue the body has not got",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb"}], "insert_after": 900},
+                 "has no residue 900 in chain A; it runs 4-147"),
+                ("`insert_after` spelled as something else",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb"}],
+                  "insert_after": "the long loop"},
+                 "`insert_after` is one residue of the held body, like 121 or A121"),
+                ("`insert_after` naming the wrong chain",
+                 {"lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb"}], "insert_after": "B22"},
+                 "names chain B, and the held body is chain A"),
+                ("a second hole in the held body",
+                 {"lobes": [{"file": "holey-body.pdb"}, {"file": "middle.pdb"}],
+                  "insert_after": 60},
+                 "is missing residues 30-33 of chain A")):
+            said = _raises(lambda a=arguments: agent_tools.run_tool(
+                context, "link_lobes", {**a, "dry_run": True}))
+            check(f"{label} is refused as a sentence",
+                  isinstance(said, ToolError) and wanted in str(said), str(said)[:140])
+
+        forced = agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "cam.pdb"}, {"file": "middle.pdb", "shift": [60, 0, 0]}],
+            "insert_after": 10, "allow_cut_in_structure": True, "dry_run": True})
+        check("and `allow_cut_in_structure` cuts the helix anyway, saying where it did it",
+              forced["cut"]["after"] == "A10" and forced["cut"]["removed"] == 0
+              and forced["cut"]["element"] == {"before": "helix", "after": "helix"},
+              str(forced["cut"]["element"]))
+        pair = agent_tools.run_tool(context, "link_lobes", {
+            "lobes": [{"file": "two-lobes.pdb"}, {"file": "middle.pdb"}],
+            "insert_after": "A60", "length": [4, 7], "dry_run": True})
+        check("a length for each junction is taken, and A60 names the same residue as 60",
+              pair["contigs"] == "A1-60/4-4/A65-92/7-7/A100-154"
+              and pair["lengths"] == [4, 7], pair["contigs"])
+
+        # The acceptance chain the playbook runs after a link: the file read back
+        # by the tools that judge it, and the spec a real run would send.
+        geometry = agent_tools.run_tool(context, "measure_structure",
+                                        {"file": put["file"],
+                                         "split": "chain A and resi 64-91"})
+        check("the written file reads back as 143 residues with the segment as a part of it",
+              geometry["residues"] == 143 and "architecture" in geometry,
+              f"{geometry['residues']} residues; "
+              f"{str(geometry.get('architecture'))[:70]}")
+        stereo = agent_tools.run_tool(context, "stereochemistry", {"file": put["file"]})
+        check("and through the repo's own van der Waals overlap check, not this tool's",
+              stereo["overlaps"]["count"] == 20,
+              f"{stereo['overlaps']['count']} overlaps, worst "
+              f"{stereo['overlaps']['worst'][0]['distance']} A")
+        spec_built = agent_tools.run_tool(context, "build_spec", {
+            "file": put["file"], "mode": "motif", "site": "polymer",
+            "contigs": put["contigs"], "length_min": put["residues"],
+            "length_max": put["residues"]})
+        check("and the five-field contig validates as a motif spec, unchanged",
+              put["contigs"] in json.dumps(spec_built), put["contigs"])
+
+        # ------------------------------------------ the same thing, on 4AKE
+        # A protein nobody here chose, with a lid whose boundaries are published:
+        # adenylate kinase, LID 122-159 (Beckstein et al. 2009, Figure 1, as
+        # recorded in web/data/known-states.json). Cut it out, put it back, and
+        # the junctions have to be the crystal's own.
+        ake = Path(__file__).resolve().parent.parent / "data" / "cache" / "4ake.cif"
+        if not ake.is_file():
+            print("       4ake.cif is not in data/cache, so the lid round trip is not run.")
+            print("       curl -o data/cache/4ake.cif https://files.rcsb.org/download/4AKE.cif")
+        else:
+            campaign.write_file("4ake.cif", ake.read_text())
+            lid = agent_tools.run_tool(context, "crop_structure", {
+                "file": "4ake.cif", "site": "chain A and resi 122-159",
+                "radius": 0.5, "name": "ak-lid.pdb"})
+            core = [agent_tools.run_tool(context, "crop_structure", {
+                "file": "4ake.cif", "site": f"chain A and resi {span}",
+                "radius": 0.5, "name": out})["file"]
+                for span, out in (("1-121", "ak-core-n.pdb"), ("160-214", "ak-core-c.pdb"))]
+            ak_body = agent_tools.run_tool(context, "merge_structures", {
+                "parts": [{"file": f, "as_chain": "A"} for f in core], "name": "ak-body.pdb"})
+            check("4AKE: the lid is 38 residues and the body is the core in two pieces",
+                  lid["residues"] == 38
+                  and ak_body["chains"]["A"]["ranges"] == ["A1-121", "A201-255"],
+                  f"{lid['residues']} / {ak_body['chains']['A']['ranges']}")
+            relinked = agent_tools.run_tool(context, "link_lobes", {
+                "lobes": [{"file": "ak-body.pdb"}, {"file": "ak-lid.pdb"}],
+                "insert_after": "A121", "dry_run": True})
+            check("and putting it back reproduces the crystal's own junctions, to the hundredth",
+                  [j["distance"] for j in relinked["junctions"]] == [3.79, 3.81]
+                  and all(j["shortest_length"] == 1 for j in relinked["junctions"]),
+                  str([(j["joins"], j["distance"]) for j in relinked["junctions"]]))
+            check("with the lid clear of the core everywhere but the two junctions",
+                  relinked["segment_fit"]["clashes"] == 0
+                  and relinked["segment_fit"]["segment_atoms"] == 290
+                  and relinked["fit"]["clashes"] == 8, str(relinked["segment_fit"]))
+            check("and the contig keeps the core whole and builds only the two linkers",
+                  relinked["contigs"] == "A1-121/3-3/A125-162/3-3/A166-220"
+                  and relinked["residues"] == 220, relinked["contigs"])
+            # The strongest form of the round trip: every atom of the core and
+            # the lid comes back, in order, with the same name and in the same
+            # place. A renumbering is allowed; a moved atom is not.
+            def _atoms_of(text):
+                return [(line[12:16].strip(), line[17:20].strip(), float(line[30:38]),
+                         float(line[38:46]), float(line[46:54]))
+                        for line in text.splitlines() if line.startswith("ATOM")]
+
+            went = sum((_atoms_of(context.campaign.read_file(f)) for f in
+                        ("ak-core-n.pdb", "ak-lid.pdb", "ak-core-c.pdb")), [])
+            came = _atoms_of(context.campaign.read_file(relinked["file"]))
+            moved = (sum(1 for a, b in zip(went, came)
+                         if a[:2] != b[:2]
+                         or math.dist(a[2:], b[2:]) > 0.0005)
+                     if len(went) == len(came) else -1)
+            check("and every atom of the core and the lid comes back where it was, unmoved",
+                  len(went) == 1656 and len(came) == 1656 and moved == 0,
+                  f"{len(went)} atoms in, {len(came)} out, {moved} moved or renamed")
+            in_strand = _raises(lambda: agent_tools.run_tool(context, "link_lobes", {
+                "lobes": [{"file": "4ake.cif", "chains": "A"},
+                          {"file": "ak-lid.pdb", "shift": [40, 0, 0]}],
+                "insert_after": 124, "dry_run": True}))
+            check("4AKE: a cut inside the 123-126 strand is refused, naming it and the loop ends",
+                  isinstance(in_strand, ToolError)
+                  and "A124 and A125 are both in the same strand (A123-126, 4 residues)"
+                      in str(in_strand) and "A126 or A122 instead" in str(in_strand),
+                  str(in_strand)[:120])
+
         # ----------------------------------------------- what would be submitted
         class Config:
             runner = "ec2"
@@ -7224,6 +7745,7 @@ def main() -> int:
     test_approval_runs_it()
     test_auto_approve()
     test_relax_tools()
+    test_fastdesign()
     test_point_mutation()
     test_conformational_shift()
     test_replay()

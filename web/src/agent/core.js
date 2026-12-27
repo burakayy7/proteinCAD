@@ -63,6 +63,13 @@ import { chainIdsFor, writePDB } from '../io/write.js';
 import { ELEMENT_H, elementSymbol } from '../core/elements.js';
 import { DensityMap } from '../core/density.js';
 import { SasaCalculator } from '../core/sasa.js';
+import { SpatialGrid } from '../core/grid.js';
+// The local unfolding landscape: dG_open per residue, which stretch of a chain
+// comes apart first. The Motion panel has had this since it was written and
+// neither agent could reach it; `segment_stability` is the wire.
+import {
+  ContactModel, EnsembleModel, RANKING_CAVEAT, chooseDomain,
+} from '../core/opening.js';
 import {
   // Aliased: this file has its own `overlaps`, for two components of an
   // assembly, which is a different question from two atoms on top of each other.
@@ -139,6 +146,32 @@ function residueIndices(structure, mask) {
     }
   });
   return out;
+}
+
+/**
+ * The same residues written as spans: `["A118-167", "A200"]`.
+ *
+ * For anything that takes a selection covering tens of residues and has to say
+ * back what it read. Fifty labels in a reply is not something anybody reads;
+ * the span is, and it is the form a selection expression is written in anyway.
+ */
+function residueSpans(structure, residues) {
+  const out = [];
+  let run = null;
+  for (const index of [...residues].sort((a, b) => a - b)) {
+    const res = structure.residues[index];
+    const chain = structure.chains[res.chainIndex];
+    const id = chain ? chain.id : '?';
+    if (run && run.chain === id && res.index === run.lastIndex + 1) {
+      run.to = res.seq;
+      run.lastIndex = res.index;
+      continue;
+    }
+    if (run) out.push(run);
+    run = { chain: id, from: res.seq, to: res.seq, lastIndex: res.index };
+  }
+  if (run) out.push(run);
+  return out.map((span) => `${span.chain}${span.from}${span.to === span.from ? '' : `-${span.to}`}`);
 }
 
 function labelsFor(structure, residues) {
@@ -7225,8 +7258,12 @@ const LINK_TIGHT = 0.85;
  * a job that would otherwise be accepted and then fail or quietly build the
  * wrong thing on a card: a lobe of several chains has no one end to join; a gap
  * in the numbering is read by RFdiffusion as a bond across the hole.
+ *
+ * `options.gapAt` is the one residue a gap is allowed after: the insertion point
+ * of `insert_after`, where a loop has been cut out and a segment goes back in.
+ * Every other hole is still refused, for the reason above.
  */
-function readLobe(given, index) {
+function readLobe(given, index, options = {}) {
   const where = index === 0 ? 'the first lobe' : 'the second lobe';
   const structure = parse({ structure: given.structure });
   const proteinChains = structure.chains.filter((chain) => structure.residues
@@ -7267,6 +7304,9 @@ function readLobe(given, index) {
         + `chain ${chain.id}.`);
     }
     if (residues[i].seq !== residues[i - 1].seq + 1) {
+      // The one hole an insertion is allowed: the loop that was cut out, which
+      // the segment and its two linkers go back into.
+      if (options.gapAt !== undefined && residues[i - 1].seq === options.gapAt) continue;
       throw new Fault(`${where} (${structure.name}) is missing residues ${residues[i - 1].seq + 1}-`
         + `${residues[i].seq - 1} of chain ${chain.id}. RFdiffusion reads a contig across a gap `
         + 'as though the two sides were bonded, so a lobe with a hole in it would be joined '
@@ -7343,6 +7383,9 @@ function checkAttach(value, lobe, end) {
  *
  * Nothing is moved that was not asked for: each lobe is placed with the turn,
  * rise, shift and axis `merge` takes, and otherwise stays where its file has it.
+ *
+ * `insert_after` puts the second lobe INTO the first instead of after it --
+ * `insertSegment` below, a separate path so this one is untouched.
  */
 ACTIONS.link_lobes = (request) => {
   const given = Array.isArray(request.lobes) ? request.lobes : [];
@@ -7350,6 +7393,10 @@ ACTIONS.link_lobes = (request) => {
     throw new Fault('`lobes` takes exactly two: the lobe the chain starts with and the one it '
       + "ends with. The linker joins the first's last residue to the second's first; to join "
       + 'the other ends, put them the other way round.');
+  }
+  if (request.insert_after !== undefined && request.insert_after !== null
+      && String(request.insert_after).trim() !== '') {
+    return insertSegment(request, given);
   }
   const lobes = given.map((entry, index) => readLobe(entry, index));
   checkAttach(given[0].attach, lobes[0], 'last');
@@ -7456,6 +7503,368 @@ ACTIONS.link_lobes = (request) => {
       + 'between the lobes is exactly the linker, so the design comes back under these numbers.',
   };
 };
+
+/** Every heavy and light atom of one chain's residues in a span of numbering. */
+function maskOfSpan(structure, chain, from, to) {
+  const mask = new Uint8Array(structure.atomCount);
+  for (const res of structure.residues) {
+    if (res.chainIndex !== chain.index || res.kind === Kind.WATER) continue;
+    if (res.seq < from || res.seq > to) continue;
+    for (let i = res.start; i <= res.end; i++) mask[i] = 1;
+  }
+  return mask;
+}
+
+/** The stretch of one secondary-structure element a residue is part of. */
+function elementRun(residues, at) {
+  const index = residues.findIndex((res) => res.seq === at);
+  let start = index;
+  let end = index;
+  const kind = residues[index].ss;
+  while (start > 0 && residues[start - 1].ss === kind
+         && residues[start - 1].seq === residues[start].seq - 1) start--;
+  while (end + 1 < residues.length && residues[end + 1].ss === kind
+         && residues[end + 1].seq === residues[end].seq + 1) end++;
+  return { first: residues[start].seq, last: residues[end].seq, length: end - start + 1 };
+}
+
+/** How close a ligand or an ion has to be to count as touching a residue. */
+const LIGAND_CONTACT = 4.5;
+
+/** The nearest heavy atom of any ligand or ion in a file to one residue, in angstroms. */
+function nearestLigand(structure, res) {
+  let best = null;
+  for (const other of structure.residues) {
+    if (other.kind !== Kind.LIGAND && other.kind !== Kind.ION) continue;
+    for (let i = other.start; i <= other.end; i++) {
+      if (structure.element[i] === ELEMENT_H) continue;
+      for (let j = res.start; j <= res.end; j++) {
+        if (structure.element[j] === ELEMENT_H) continue;
+        const d = Math.hypot(structure.x[i] - structure.x[j], structure.y[i] - structure.y[j],
+                             structure.z[i] - structure.z[j]);
+        if (!best || d < best.distance) {
+          best = {
+            distance: d,
+            ligand: `${other.name} ${structure.chains[other.chainIndex].id}${other.seq}`,
+          };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * A segment put INTO a chain rather than after it: the body is cut at
+ * `insert_after`, the segment goes in, and a linker is built at each end.
+ *
+ * Chang & Polizzi (bioRxiv 10.64898/2026.08.03.742366) join a de novo lid to a
+ * rigid binder with a flexible (GGS)n linker, n = 4-7; a lid that has to sit
+ * over a pocket in the middle of the binder cannot be hung off a terminus, and
+ * before this the tool refused anything that was not a chain end because the
+ * contig it writes is linear. A three-segment contig is just as linear --
+ * `A1-40/8-8/A50-79/9-9/A88-167` -- so what is new here is arithmetic, not a
+ * new kind of job: the same `(n + 1) * 3.8 A` reach at BOTH junctions, the same
+ * numbering discipline, the same clash measure, and four refusals that the
+ * one-junction path has no use for:
+ *
+ *   the element.  A cut between two residues of one helix or one strand breaks
+ *                 that element in two and nothing holds the halves in register.
+ *                 Refused unless `allow_cut_in_structure` says to do it anyway.
+ *   the reach.    At each junction separately, because the two gaps differ.
+ *   the clash.    The segment against the held body, over `merge`'s own 2.5 A
+ *                 pair count and its own 0.1-per-atom threshold, with the four
+ *                 residues the linkers join left out -- those are meant to be
+ *                 close.
+ *   the site.     A junction residue that touches a ligand or an ion is a
+ *                 residue whose neighbours are about to be built by a model
+ *                 that holds no ligand, so the site is not preserved.
+ *
+ * The held body may have exactly one hole, and it has to be the insertion point:
+ * that is a loop cut out to make room, which is what `crop_structure` leaves.
+ */
+function insertSegment(request, given) {
+  const spelled = String(request.insert_after).trim();
+  const match = spelled.match(/^([A-Za-z]?)(\d+)$/);
+  if (!match) {
+    throw new Fault('`insert_after` is one residue of the held body, like 121 or A121: the last '
+      + 'residue before the segment goes in. The segment is joined at both its own ends, so it '
+      + 'is the body that is cut, not the segment.');
+  }
+  const at = Number(match[2]);
+  const body = readLobe(given[0], 0, { gapAt: at });
+  const lid = readLobe(given[1], 1);
+  if (match[1] && match[1] !== body.chain.id) {
+    throw new Fault(`\`insert_after\` names chain ${match[1]}, and the held body is chain `
+      + `${body.chain.id}.`);
+  }
+  for (const side of [0, 1]) {
+    const value = given[side].attach;
+    if (value !== undefined && value !== null && String(value).trim() !== '') {
+      throw new Fault(`${side === 0 ? 'the first lobe' : 'the second lobe'}: \`attach\` is the `
+        + 'chain end a linker joins, and with `insert_after` the segment goes into the middle of '
+        + 'the held body instead. Say where with `insert_after` alone: the body is cut after that '
+        + 'residue and the segment is joined at both of its own ends.');
+    }
+  }
+
+  const index = body.residues.findIndex((res) => res.seq === at);
+  if (index < 0) {
+    throw new Fault(`the held body (${body.structure.name}) has no residue ${at} in chain `
+      + `${body.chain.id}; it runs ${body.first.seq}-${body.last.seq}.`);
+  }
+  if (index === body.residues.length - 1) {
+    throw new Fault(`\`insert_after\` is ${body.chain.id}${at}, which is the last residue of the `
+      + 'held body, so this is not an insertion. Leave `insert_after` out and the linker joins '
+      + 'the chain end, which is what this tool does without it.');
+  }
+  const before = body.residues[index];
+  const after = body.residues[index + 1];
+
+  // A cut between two residues of one element breaks the element. The deposited
+  // HELIX and SHEET records are used where a file has them and a compact DSSP
+  // where it does not; either way `parse` has already assigned it.
+  if (before.ss === after.ss && (before.ss === SS.HELIX || before.ss === SS.SHEET)
+      && after.seq === before.seq + 1 && !request.allow_cut_in_structure) {
+    const run = elementRun(body.residues, at);
+    const what = before.ss === SS.HELIX ? 'helix' : 'strand';
+    throw new Fault(`${body.chain.id}${at} and ${body.chain.id}${after.seq} are both in the same `
+      + `${what} (${body.chain.id}${run.first}-${run.last}, ${run.length} residues), so inserting `
+      + `between them cuts that ${what} in two and nothing holds the halves in register. Insert at `
+      + `${body.chain.id}${run.last} or ${body.chain.id}${run.first - 1} instead -- a loop end -- `
+      + 'or pass `allow_cut_in_structure: true` to do it anyway.');
+  }
+
+  // A junction residue that touches a ligand is a junction whose neighbours a
+  // model that holds no ligand is about to build.
+  for (const res of [before, after]) {
+    const near = nearestLigand(body.structure, res);
+    if (near && near.distance <= LIGAND_CONTACT) {
+      throw new Fault(`${body.chain.id}${res.seq}, which the ${res === before ? 'first' : 'second'}`
+        + ` linker joins, is ${round(near.distance, 2)} A from ${near.ligand} -- inside `
+        + `${LIGAND_CONTACT} A, so it is part of that site. A linker built there is built by a `
+        + 'model that holds no ligand, so the site is not preserved. Insert at a residue further '
+        + 'from it, or take the ligand out first with `strip_ligand` if it is not what the site '
+        + 'is for.');
+    }
+  }
+
+  // Each junction on its own: the two gaps are different distances.
+  const moved = given.map((entry, k) => {
+    const { turn, rise, vector, axis } = placementOf(entry, k === 0 ? 'the held body' : 'the segment');
+    let matrix = turnAbout(axis.direction, axis.point, turn, rise);
+    if (vector) matrix = mul(translateBy(vector), matrix);
+    return matrix;
+  });
+  const askedFor = request.length;
+  if (Array.isArray(askedFor) && askedFor.length !== 2) {
+    throw new Fault('`length` for an insertion is one number for both linkers or two, one each: '
+      + `\`[n, n]\`. ${askedFor.length} ${askedFor.length === 1 ? 'was' : 'were'} given.`);
+  }
+  const wanted = Array.isArray(askedFor) ? askedFor : [askedFor, askedFor];
+  const ends = [
+    { from: before, to: lid.first, fromSide: 0, label: 'the first linker' },
+    { from: lid.last, to: after, fromSide: 1, label: 'the second linker' },
+  ];
+  const junctions = ends.map((end, k) => {
+    const fromStructure = end.fromSide === 0 ? body : lid;
+    const toStructure = end.fromSide === 0 ? lid : body;
+    const a = applyTo(moved[end.fromSide], alphaCarbon(fromStructure.structure, end.from));
+    const b = applyTo(moved[1 - end.fromSide], alphaCarbon(toStructure.structure, end.to));
+    const distance = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    const shortest = Math.max(1, Math.ceil(distance / CA_CA) - 1);
+    const comfortable = Math.max(shortest, 3, Math.ceil(distance / (CA_CA * LINK_COMFORT)) - 1);
+    const want = wanted[k];
+    const chosen = want === undefined || want === null || want === '';
+    const length = chosen ? comfortable : Math.round(number(want, NaN));
+    if (!(length >= 1)) {
+      throw new Fault(`\`length\` is the number of linker residues, 1 or more, and ${end.label} `
+        + 'was given something else. For an insertion it is one number for both or two, one each.');
+    }
+    const join = `${fromStructure.chain.id}${end.from.seq} to ${toStructure.chain.id}${end.to.seq}`;
+    if (length < shortest) {
+      throw new Fault(`${end.label}'s attachment points (${join}) are ${round(distance, 1)} A `
+        + `apart, alpha carbon to alpha carbon, and consecutive alpha carbons are at most ${CA_CA} `
+        + `A apart, so a linker of ${length} residue${length === 1 ? '' : 's'} reaches `
+        + `${round((length + 1) * CA_CA, 1)} A at the very most. The shortest that can span them `
+        + `is ${shortest}; about ${comfortable} leaves it room to bend. Or bring the segment `
+        + 'closer: `shift`, `turn` and `rise` on it move it, as they do in merge_structures.');
+    }
+    const reach = (length + 1) * CA_CA;
+    const used = distance / reach;
+    return {
+      junction: k + 1,
+      joins: join,
+      length,
+      length_was: chosen ? 'chosen from the gap' : 'as asked',
+      distance: round(distance, 2),
+      reach_per_residue: CA_CA,
+      reach: round(reach, 1),
+      shortest_length: shortest,
+      comfortable_length: comfortable,
+      share_of_reach: round(used, 2),
+      ...(used > LINK_TIGHT ? {
+        tight: `the linker would have to span ${Math.round(used * 100)}% of its longest possible `
+          + 'reach, which takes a chain that is all but straight. Give it more residues.',
+      } : {}),
+    };
+  });
+
+  // The body as its two halves, written and read back through the viewer's own
+  // writer and parser rather than by cutting text: the halves keep their own
+  // numbering, and `merge` then does the renumbering, the clash count and the
+  // one-chain file exactly as it does for two lobes.
+  const halves = [
+    { mask: maskOfSpan(body.structure, body.chain, -Infinity, at),
+      name: `${body.structure.name}:${body.chain.id}${body.first.seq}-${at}` },
+    { mask: maskOfSpan(body.structure, body.chain, after.seq, Infinity),
+      name: `${body.structure.name}:${body.chain.id}${after.seq}-${body.last.seq}` },
+  ].map((half) => ({
+    ...half,
+    text: writePDB([{ structure: body.structure, mask: half.mask }], { title: half.name }),
+  }));
+  const counts = [
+    body.residues.slice(0, index + 1).length,
+    lid.residues.length,
+    body.residues.slice(index + 1).length,
+  ];
+  const starts = [
+    1,
+    counts[0] + junctions[0].length + 1,
+    counts[0] + junctions[0].length + counts[1] + junctions[1].length + 1,
+  ];
+  const place = (k) => ({
+    turn: given[k].turn, rise: given[k].rise, shift: given[k].shift, axis: given[k].axis,
+  });
+
+  // The segment against the body on its own, before anything is written: a small
+  // segment buried in a big body is a fraction of the whole assembly's atoms and
+  // can pass the count merge keeps while being inside it. The four residues the
+  // two linkers join are left out, because a linker's ends are meant to be close
+  // to what they join. Same 2.5 A pair count, same 0.1-per-atom threshold.
+  const bodyAtoms = [
+    ...movedAtoms(body.structure, maskOfSpan(body.structure, body.chain, -Infinity, at - 1),
+                  moved[0]),
+    ...movedAtoms(body.structure, maskOfSpan(body.structure, body.chain, after.seq + 1, Infinity),
+                  moved[0]),
+  ];
+  const lidAtoms = movedAtoms(lid.structure,
+                              maskOfSpan(lid.structure, lid.chain,
+                                         lid.first.seq + 1, lid.last.seq - 1), moved[1]);
+  const segmentAtoms = lidAtoms.length / 3;
+  const segmentClashes = overlaps(lidAtoms, bodyAtoms);
+  const perAtom = segmentAtoms ? segmentClashes / segmentAtoms : 0;
+  if (perAtom > 0.1) {
+    throw new Fault(`the segment is inside the held body: ${segmentClashes} atom pairs closer `
+      + `than 2.5 A across its ${segmentAtoms} heavy atoms (${round(perAtom, 3)} pairs an atom, and `
+      + 'more than 0.1 is an overlap, the same count merge_structures refuses on). The four residues '
+      + 'the linkers join are not counted. Move the segment out: `shift`, `turn` and `rise` on it '
+      + 'move it, as they do in merge_structures.');
+  }
+
+  const merged = ACTIONS.merge({
+    parts: [
+      { structure: { text: halves[0].text, name: halves[0].name },
+        chains: [body.chain.id], as_chain: 'A', ...place(0) },
+      { structure: given[1].structure, chains: [lid.chain.id], as_chain: 'A',
+        start_at: starts[1], ...place(1) },
+      { structure: { text: halves[1].text, name: halves[1].name },
+        chains: [body.chain.id], as_chain: 'A', start_at: starts[2], ...place(0) },
+    ],
+  });
+  if (!merged.fit.fits) {
+    throw new Fault(`the segment and the held body overlap (${merged.fit.verdict}) A linker `
+      + 'cannot be built between parts that are inside each other.');
+  }
+
+  const spans = [
+    `A${starts[0]}-${starts[0] + counts[0] - 1}`,
+    `A${starts[1]}-${starts[1] + counts[1] - 1}`,
+    `A${starts[2]}-${starts[2] + counts[2] - 1}`,
+  ];
+  const numbered = merged.parts.map((part) => (part.numbered || []).join(','));
+  if (numbered.join('|') !== spans.join('|')) {
+    // Not a refusal about the question: the numbers it wrote are not the ones it
+    // was asked to, which is a fault in this and not in anything sent.
+    throw new Error(`link_lobes numbered the segments ${numbered.join(' and ')} and meant `
+      + spans.join(' and '));
+  }
+  const linkers = [
+    `A${starts[0] + counts[0]}-${starts[1] - 1}`,
+    `A${starts[1] + counts[1]}-${starts[2] - 1}`,
+  ];
+  const contigs = `${spans[0]}/${junctions[0].length}-${junctions[0].length}/${spans[1]}`
+    + `/${junctions[1].length}-${junctions[1].length}/${spans[2]}`;
+  const problems = contigChainProblems(contigs);
+  if (problems.length) throw new Error(`link_lobes wrote a contig it should not have: ${problems[0]}`);
+
+  const notCarried = [...body.others.map((n) => `${n} (the held body)`),
+                      ...lid.others.map((n) => `${n} (the segment)`)];
+  const roles = ['the held body, before the segment', 'the segment', 'the held body, after it'];
+  const originals = [`${body.chain.id}${body.first.seq}-${at}`,
+                     `${lid.chain.id}${lid.first.seq}-${lid.last.seq}`,
+                     `${body.chain.id}${after.seq}-${body.last.seq}`];
+  const firsts = [body.first.seq, lid.first.seq, after.seq];
+  const files = [body.structure.name, lid.structure.name, body.structure.name];
+  return {
+    pdb: merged.pdb,
+    contigs,
+    inserted_into: `${body.chain.id}${at}`,
+    length: junctions[0].length + junctions[1].length,
+    lengths: junctions.map((j) => j.length),
+    length_was: junctions.every((j) => j.length_was === 'chosen from the gap')
+      ? 'chosen from the gaps' : 'as asked',
+    residues: counts[0] + junctions[0].length + counts[1] + junctions[1].length + counts[2],
+    numbering: {
+      body_1: spans[0], linker_1: linkers[0], segment: spans[1], linker_2: linkers[1],
+      body_2: spans[2],
+    },
+    lobes: spans.map((span, k) => ({
+      file: files[k],
+      role: roles[k],
+      chain: k === 1 ? lid.chain.id : body.chain.id,
+      residues: counts[k],
+      original: originals[k],
+      numbered: span,
+      // What to add to a number in the part's own file to get the one it has here.
+      offset: starts[k] - firsts[k],
+    })),
+    junctions,
+    cut: {
+      after: `${body.chain.id}${at}`,
+      before: `${body.chain.id}${after.seq}`,
+      ...(after.seq === before.seq + 1
+        ? { removed: 0, note: 'the body keeps every residue it had: the segment goes between two '
+            + 'that were next to each other.' }
+        : { removed: after.seq - before.seq - 1,
+            note: `${body.chain.id}${before.seq + 1}-${after.seq - 1} was already missing from the `
+              + 'body, and the segment goes into that hole.' }),
+      element: { before: KIND_SS[before.ss] || 'loop', after: KIND_SS[after.ss] || 'loop' },
+    },
+    segment_fit: {
+      clashes: segmentClashes,
+      segment_atoms: segmentAtoms,
+      clashes_per_atom: round(perAtom, 3),
+      counted: 'the segment against the held body, 2.5 A heavy-atom pairs, without the four '
+        + 'residues the two linkers join',
+    },
+    fit: merged.fit,
+    atoms: merged.atoms,
+    ...(notCarried.length ? {
+      not_carried: notCarried,
+      not_carried_note: 'RFdiffusion holds protein and nothing else, so these are not in what '
+        + 'comes back. They are in the file that was written, and `place_ion` or merge_structures '
+        + 'puts one back once there is a design.',
+    } : {}),
+    note: `the held body is ${spans[0]} and ${spans[2]}, the segment ${spans[1]}, and the two `
+      + `linkers ${linkers[0]} and ${linkers[1]}: the room between the parts is exactly the `
+      + 'linker, so the design comes back under these numbers. Nothing here says the segment '
+      + 'folds where it was put, or that either linker closes.',
+  };
+}
+
+/** What `cut.element` calls each side of the cut. */
+const KIND_SS = { [SS.HELIX]: 'helix', [SS.SHEET]: 'strand', [SS.COIL]: 'loop', [SS.TURN]: 'turn' };
 
 /**
  * An orthonormal frame about an axis, with a zero to measure angles from.
@@ -8521,4 +8930,891 @@ ACTIONS.ensemble_summary = (request) => {
     }
     throw error;
   }
+};
+
+/* ------------------------------------------------- softening a lid interface
+
+   A dial for how hard a mobile segment is stuck to the part it sits on, read
+   off ONE structure, as a series rather than as a single number.
+
+   Where it comes from. Chang & Polizzi (bioRxiv preprint, 2026,
+   10.64898/2026.08.03.742366) built de novo binders for exatecan in which a
+   marginally stable "lid" orders only when it bridges the bound drug, and they
+   weakened the lid-base interface two ways. A hydrophobic-to-polar
+   substitution: "a single polar mutation in the interface can sufficiently
+   shift the lid's conformational equilibrium and quicken the on-rate"
+   (Met93->Glu). And truncation: "A series of truncations, which remove 0, 8, 11
+   or 14 residues from the C-terminus of circularly-permuted d6.4,
+   systematically tunes interface strength", the permutation chosen so the
+   truncated end sits far from the ligand.
+
+   WHAT THIS IS NOT. Their evidence is bench kinetics -- on-rates, Kd. Nothing
+   here predicts a rate, a Kd, a ddG, or whether anything switches. What is
+   measured is geometry on the file as it stands: how much surface the two parts
+   bury against each other, how many atoms touch, and where the buried grease
+   is. It is a PROXY for interface strength, and the only claim it can carry is
+   an ordering between variants of one design measured the same way.
+
+   Two choices worth stating, because they change the number:
+
+     - The ligand, the ions and the waters are left out of the surface
+       altogether, so the area reported is the APO lid-base interface. That is
+       the interaction the paper weakened; with the drug in, a lid that touches
+       the base only through the ligand would read as stuck to it.
+     - A truncation is modelled by DELETING atoms, not by rebuilding anything.
+       Nothing relaxes, no side chain is re-placed, and the residues that remain
+       keep the coordinates the file gave them. That is exactly what sasa.js is
+       built for -- coordinates fixed, membership varying -- and it is why the
+       series costs two surface evaluations per rung instead of a prediction.   */
+
+/** Side chains this dial will offer to make polar. Glycine has none; proline is backbone. */
+const APOLAR_SIDE_CHAINS = new Set(['ALA', 'VAL', 'LEU', 'ILE', 'MET', 'PHE', 'TRP', 'TYR', 'CYS']);
+
+/** The paper's own rungs. A default, not a law: pass `truncate` to choose others. */
+const TRUNCATION_SERIES = [0, 8, 11, 14];
+
+/**
+ * The atoms of two parts, renumbered into one surface, with the chain's own
+ * continuation left out.
+ *
+ * `skip_adjacent` matters more here than it does for a contact count. Two parts
+ * cut out of one chain are joined by a peptide bond, and the residue on the far
+ * side of that bond buries a large part of the first residue of the segment --
+ * which is the chain continuing, not the lid resting on the base. Those
+ * residues are dropped from the surface entirely rather than merely uncounted:
+ * absent, they occlude nothing in either term and cancel out of the difference
+ * exactly. Present but uncounted, they would not.
+ */
+function softeningParts(structure, segment, base, skip) {
+  const segSet = new Set(segment);
+  const dropped = [];
+  const keptBase = [];
+  for (const b of base) {
+    const close = segment.some((s) => structure.residues[b].chainIndex
+      === structure.residues[s].chainIndex && Math.abs(b - s) <= skip);
+    if (close) dropped.push(b);
+    else keptBase.push(b);
+  }
+  if (!keptBase.length) {
+    throw new Fault(`every residue of \`base\` is within ${skip} of \`segment\` in the same `
+      + 'chain, so there is nothing left of the base that is not just the chain continuing. '
+      + 'Name a base further from the cut, or lower `skip_adjacent`.');
+  }
+
+  const index = [];
+  const owner = [];
+  for (const residue of [...segment, ...keptBase]) {
+    const res = structure.residues[residue];
+    for (let i = res.start; i <= res.end; i++) {
+      if (structure.element[i] === ELEMENT_H) continue;
+      index.push(i);
+      owner.push(residue);
+    }
+  }
+  const n = index.length;
+  if (!n) throw new Fault('those two parts have no heavy atoms between them');
+  const part = {
+    count: n,
+    x: new Float64Array(n),
+    y: new Float64Array(n),
+    z: new Float64Array(n),
+    element: new Uint8Array(n),
+    residue: new Int32Array(n),
+    sideChain: new Uint8Array(n),
+    inSegment: new Uint8Array(n),
+    dropped,
+  };
+  for (let k = 0; k < n; k++) {
+    const i = index[k];
+    part.x[k] = structure.x[i];
+    part.y[k] = structure.y[i];
+    part.z[k] = structure.z[i];
+    part.element[k] = structure.element[i];
+    part.residue[k] = owner[k];
+    part.sideChain[k] = MAIN_CHAIN_ATOMS.has(structure.atomName[i]) ? 0 : 1;
+    part.inSegment[k] = segSet.has(owner[k]) ? 1 : 0;
+  }
+  return part;
+}
+
+/** Heavy atoms of whatever the ligand is, so a truncation can be kept away from it. */
+function softeningLigand(structure, given) {
+  const points = [];
+  const names = new Set();
+  let how = 'named';
+  let residues = [];
+  if (given === undefined || given === null || given === '') {
+    how = 'found in the file';
+    structure.residues.forEach((res, i) => {
+      if (res.kind === Kind.LIGAND || res.kind === Kind.ION) residues.push(i);
+    });
+  } else {
+    residues = siteResidues(structure, given);
+  }
+  for (const i of residues) {
+    const res = structure.residues[i];
+    names.add(res.name);
+    for (let a = res.start; a <= res.end; a++) {
+      if (structure.element[a] === ELEMENT_H) continue;
+      points.push([structure.x[a], structure.y[a], structure.z[a]]);
+    }
+  }
+  return { how, points, residues, names: [...names].sort() };
+}
+
+/**
+ * One rung of the dial: what the base buries of this segment, and what touches.
+ *
+ * The surface is evaluated twice -- the segment alone and the two together --
+ * against a base term computed once, because the base never changes along the
+ * series. Buried area is the usual difference convention, A(segment) +
+ * A(base) - A(both), which counts the area lost on BOTH sides; the per-side
+ * figure is half of it and both are reported, because papers quote either.
+ */
+function softeningRung(part, sasa, baseMask, baseArea, keep) {
+  const { count } = part;
+  const segMask = new Uint8Array(count);
+  const bothMask = new Uint8Array(count);
+  for (let k = 0; k < count; k++) {
+    if (part.inSegment[k] && keep.has(part.residue[k])) segMask[k] = 1;
+    bothMask[k] = segMask[k] || baseMask[k];
+  }
+  let segAtoms = 0;
+  for (let k = 0; k < count; k++) segAtoms += segMask[k];
+  if (!segAtoms) return null;
+
+  const alone = new Float64Array(count);
+  const together = new Float64Array(count);
+  const segArea = sasa.area(segMask, alone);
+  const bothArea = sasa.area(bothMask, together);
+
+  // Clamped at zero: the two terms are each a sum of a few thousand sampled
+  // spheres, so two parts that genuinely do not touch come out at -1e-13 rather
+  // than 0, and a negative buried area is not a thing anybody should be shown.
+  const buried = {
+    total: Math.max(0, segArea.total + baseArea.total - bothArea.total),
+    apolar: Math.max(0, segArea.apolar + baseArea.apolar - bothArea.apolar),
+    polar: Math.max(0, segArea.polar + baseArea.polar - bothArea.polar),
+  };
+
+  // Per residue of the segment, how much of its SIDE CHAIN the base buries.
+  // This is what names the softening positions: it is where the interface's
+  // grease actually is, residue by residue.
+  const perResidue = new Map();
+  for (let k = 0; k < count; k++) {
+    if (!segMask[k] || !part.sideChain[k]) continue;
+    const residue = part.residue[k];
+    let row = perResidue.get(residue);
+    if (!row) { row = { alone: 0, complex: 0 }; perResidue.set(residue, row); }
+    row.alone += alone[k];
+    row.complex += together[k];
+  }
+  return { buried, perResidue, segment_area_alone: segArea.total, together: bothArea.total };
+}
+
+/**
+ * How hard a mobile segment is stuck to its base, and what would loosen it.
+ *
+ * `segment` is the lid, `base` is what it sits on; either may be chains, a
+ * selection expression or residue labels, as every other two-part measure here
+ * takes them.
+ */
+ACTIONS.soften_interface = (request) => {
+  const structure = parse(request);
+  for (const key of ['segment', 'base']) {
+    if (request[key] === undefined || request[key] === null || request[key] === '') {
+      throw new Fault('name both parts: `segment` is the mobile lid and `base` is what it '
+        + 'rests on. Either may be chains, a selection expression or residue labels.');
+    }
+  }
+  const segmentPart = partOf(structure, request.segment, 'segment');
+  const basePart = partOf(structure, request.base, 'base');
+  const shared = segmentPart.residues.filter((i) => basePart.residues.includes(i));
+  if (shared.length) {
+    throw new Fault(`${shared.length} residue${shared.length > 1 ? 's are' : ' is'} in both `
+      + `\`segment\` and \`base\` (${labelsFor(structure, shared.slice(0, 4)).join(', ')}`
+      + `${shared.length > 4 ? ', \u2026' : ''}). The lid and the base it rests on have to be `
+      + 'two different pieces of the structure.');
+  }
+  const segment = [...segmentPart.residues].sort((a, b) => a - b);
+  if (segment.length < 2) {
+    throw new Fault('`segment` is one residue. A lid that can be truncated is a stretch of '
+      + 'chain, not a position.');
+  }
+
+  const cutoff = number(request.cutoff, 4.5);
+  if (!(cutoff > 0 && cutoff <= 20)) throw new Fault('`cutoff` is in angstroms, up to 20');
+  const skip = number(request.skip_adjacent, 1);
+  if (!(skip >= 0 && skip <= 10)) {
+    throw new Fault('`skip_adjacent` is how many residues either side of the cut to leave out '
+      + 'of the base, 0 to 10');
+  }
+  const shell = number(request.ligand_shell, 4.5);
+  if (!(shell > 0 && shell <= 20)) throw new Fault('`ligand_shell` is in angstroms, up to 20');
+  const minBuried = number(request.min_buried_side_chain, 20);
+  if (!(minBuried >= 0 && minBuried <= 200)) {
+    throw new Fault('`min_buried_side_chain` is square angstroms of side chain the base has to '
+      + 'bury before a position counts as being at the interface, 0 to 200');
+  }
+  const limit = Math.max(1, Math.min(200, Math.round(number(request.limit, 20))));
+
+  const given = request.truncate === undefined || request.truncate === null
+    ? TRUNCATION_SERIES
+    : (Array.isArray(request.truncate) ? request.truncate : [request.truncate]);
+  const rungs = [...new Set(given.map((value) => {
+    const k = Number(value);
+    if (!Number.isInteger(k) || k < 0 || k > 200) {
+      throw new Fault(`\`truncate\` is how many residues to take off the end of the segment -- `
+        + `whole numbers from 0 -- and ${JSON.stringify(value)} is not one of those.`);
+    }
+    return k;
+  })).add(0)].sort((a, b) => a - b);
+  const end = String(request.truncate_from || 'C').toUpperCase();
+  if (end !== 'C' && end !== 'N') {
+    throw new Fault('`truncate_from` is "C" or "N": which end of the segment the residues come '
+      + 'off. The paper truncated the C-terminus of a circular permutant chosen so that end '
+      + 'sat far from the ligand.');
+  }
+  const chains = [...new Set(segment.map((i) => structure.residues[i].chainIndex))];
+  if (chains.length > 1 && rungs.some((k) => k > 0)) {
+    throw new Fault(`\`segment\` spans ${chains.length} chains, so it has no one end to `
+      + 'truncate from. Name a segment inside one chain, or pass `truncate: [0]` to measure '
+      + 'the interface as it stands.');
+  }
+
+  const part = softeningParts(structure, segment, basePart.residues, skip);
+  const ligand = softeningLigand(structure, request.ligand);
+
+  // Which residues of the segment are in the ligand's own shell. A truncation
+  // that eats into these is not a softer interface -- it is a different binding
+  // site -- which is why the paper permuted the chain to move the cut away.
+  const inShell = new Set();
+  if (ligand.points.length) {
+    for (const i of segment) {
+      const res = structure.residues[i];
+      let near = false;
+      for (let a = res.start; a <= res.end && !near; a++) {
+        if (structure.element[a] === ELEMENT_H) continue;
+        for (const [lx, ly, lz] of ligand.points) {
+          const dx = structure.x[a] - lx;
+          const dy = structure.y[a] - ly;
+          const dz = structure.z[a] - lz;
+          if (dx * dx + dy * dy + dz * dz <= shell * shell) { near = true; break; }
+        }
+      }
+      if (near) inShell.add(i);
+    }
+  }
+
+  const sasa = new SasaCalculator(part.x, part.y, part.z, part.element);
+  const baseMask = new Uint8Array(part.count);
+  for (let k = 0; k < part.count; k++) baseMask[k] = part.inSegment[k] ? 0 : 1;
+  const baseArea = sasa.area(baseMask);
+
+  // Contacts: one grid over the base, queried per rung. Heavy atoms only, and
+  // the chain's own continuation is already out of the base.
+  const baseIndices = [];
+  for (let k = 0; k < part.count; k++) if (baseMask[k]) baseIndices.push(k);
+  const grid = new SpatialGrid(part.x, part.y, part.z, Int32Array.from(baseIndices),
+                               Math.max(cutoff, 4));
+
+  const apolarIn = (keep) => {
+    const found = [];
+    for (const i of keep) {
+      if (APOLAR_SIDE_CHAINS.has(structure.residues[i].name)) found.push(i);
+    }
+    return found;
+  };
+
+  // The untruncated rung is measured once and kept: `softening_positions` is
+  // read off the same evaluation the k=0 row is, so the two cannot disagree.
+  let baseline = null;
+  const rowFor = (k) => {
+    const removed = k === 0 ? []
+      : (end === 'C' ? segment.slice(segment.length - k) : segment.slice(0, k));
+    const kept = k === 0 ? segment
+      : (end === 'C' ? segment.slice(0, segment.length - k) : segment.slice(k));
+    const row = {
+      removed: k,
+      from: k === 0 ? null : `${end}-terminus`,
+      residues_left: kept.length,
+      residues_removed: labelsFor(structure, removed),
+    };
+    if (k >= segment.length) {
+      row.refused = `taking ${k} residues off the ${end}-terminus would remove the whole `
+        + `segment, which is ${segment.length} residues long.`;
+      return row;
+    }
+    const hit = removed.filter((i) => inShell.has(i));
+    if (hit.length) {
+      row.cuts_into_the_ligand_shell = labelsFor(structure, hit);
+      if (!request.allow_cut_into_ligand_shell) {
+        row.refused = `taking ${k} residues off the ${end}-terminus cuts into `
+          + `${labelsFor(structure, hit).join(', ')}, which `
+          + `${hit.length > 1 ? 'are' : 'is'} within ${shell} angstroms of `
+          + `${ligand.names.join(', ') || 'the ligand'}. Truncating there changes the binding `
+          + 'site rather than the interface: the paper this dial comes from circularly '
+          + 'permuted the chain so that the truncated end sat far from the ligand. Pass '
+          + '`allow_cut_into_ligand_shell: true` to measure it anyway.';
+        return row;
+      }
+    }
+    const measured = softeningRung(part, sasa, baseMask, baseArea, new Set(kept));
+    if (!measured) {
+      row.refused = `nothing of the segment is left to measure after taking ${k} residues off `
+        + `the ${end}-terminus.`;
+      return row;
+    }
+    if (k === 0) baseline = measured;
+    let contacts = 0;
+    const touching = new Set();
+    const keptSet = new Set(kept);
+    for (let a = 0; a < part.count; a++) {
+      if (!part.inSegment[a] || !keptSet.has(part.residue[a])) continue;
+      grid.near(part.x[a], part.y[a], part.z[a], cutoff, (b) => {
+        const dx = part.x[a] - part.x[b];
+        const dy = part.y[a] - part.y[b];
+        const dz = part.z[a] - part.z[b];
+        if (dx * dx + dy * dy + dz * dz > cutoff * cutoff) return;
+        contacts++;
+        touching.add(part.residue[a]);
+        touching.add(part.residue[b]);
+      });
+    }
+    const greasy = apolarIn(kept).filter((i) => {
+      const found = measured.perResidue.get(i);
+      return found && found.alone - found.complex >= minBuried;
+    });
+    row.buried_area = round(measured.buried.total, 1);
+    row.buried_area_per_side = round(measured.buried.total / 2, 1);
+    row.buried_area_apolar = round(measured.buried.apolar, 1);
+    row.buried_area_polar = round(measured.buried.polar, 1);
+    row.contacts_within_cutoff = contacts;
+    row.contacting_residues = touching.size;
+    row.buried_hydrophobics = greasy.length;
+    row.buried_hydrophobic_residues = labelsFor(structure, greasy);
+    return row;
+  };
+
+  const series = rungs.map(rowFor);
+  const reference = series.find((row) => row.removed === 0);
+  if (!reference || reference.refused) {
+    throw new Fault(`the interface could not be measured as it stands: ${reference
+      ? reference.refused : 'no rung for 0 residues removed'}`);
+  }
+  for (const row of series) {
+    if (row.refused || row.removed === 0) continue;
+    row.fraction_of_untruncated = reference.buried_area > 0
+      ? round(row.buried_area / reference.buried_area, 3) : null;
+  }
+
+  // Every position the base buries side chain at, off the untruncated rung, and
+  // then the subset a hydrophobic-to-polar substitution could be made at.
+  // Ranked by how much of each the base buries, which is where the grease is --
+  // NOT by any estimate of what a substitution would cost.
+  const positions = [];
+  for (const i of segment) {
+    const res = structure.residues[i];
+    if (res.kind !== Kind.PROTEIN) continue;
+    const found = baseline.perResidue.get(i);
+    if (!found) continue;
+    const buriedHere = found.alone - found.complex;
+    if (buriedHere < minBuried) continue;
+    positions.push({
+      residue: labelsFor(structure, [i])[0],
+      name: res.name,
+      hydrophobic: APOLAR_SIDE_CHAINS.has(res.name),
+      side_chain_buried_by_the_base: round(buriedHere, 1),
+      side_chain_still_exposed: round(found.complex, 1),
+      // The paper's substitution went into a "buried or semi-buried" position.
+      // The line between the two is the area still showing to water, and 10
+      // square angstroms is a convention of this tool, not a measurement.
+      burial: found.complex < 10 ? 'buried' : 'semi-buried',
+      in_the_ligand_shell: inShell.has(i),
+    });
+  }
+  positions.sort((a, b) => b.side_chain_buried_by_the_base - a.side_chain_buried_by_the_base);
+  const greasy = positions.filter((row) => row.hydrophobic && !row.in_the_ligand_shell);
+
+  const measuredRungs = series.filter((row) => !row.refused && row.removed > 0);
+  const useful = measuredRungs.filter((row) => row.buried_area < reference.buried_area);
+  return {
+    file: structure.name,
+    segment: {
+      label: segmentPart.label,
+      read_as: segmentPart.how,
+      residues: segment.length,
+      first: labelsFor(structure, [segment[0]])[0],
+      last: labelsFor(structure, [segment[segment.length - 1]])[0],
+    },
+    base: {
+      label: basePart.label,
+      read_as: basePart.how,
+      residues: basePart.residues.length,
+      left_out_as_the_chain_continuing: labelsFor(structure, part.dropped),
+    },
+    ligand: ligand.points.length
+      ? { how: ligand.how, residues: ligand.names, atoms: ligand.points.length,
+          segment_residues_in_its_shell: labelsFor(structure, [...inShell].sort((a, b) => a - b)) }
+      : { how: 'none', residues: [], atoms: 0, segment_residues_in_its_shell: [],
+          unchecked: 'this file has no ligand, ion or other heteroatom, so no truncation could '
+            + 'be checked for cutting into a binding site. If the lid closes on something, '
+            + 'measure the structure that holds it.' },
+    convention: {
+      cutoff,
+      skip_adjacent: skip,
+      ligand_shell: shell,
+      min_buried_side_chain: minBuried,
+      truncate_from: end,
+      buried_area_is: 'A(segment alone) + A(base alone) - A(both), Shrake-Rupley with a 1.4 '
+        + 'angstrom probe and 92 points per atom, heavy atoms only. It counts the area lost '
+        + 'on both sides; `buried_area_per_side` is half of it.',
+      ligand_left_out: 'the ligand, the ions and the waters take no part in the surface, so '
+        + 'this is the APO segment-base interface -- the one a bound ligand would bridge.',
+      truncation_is: 'atoms deleted, nothing rebuilt: the residues that remain keep the '
+        + 'coordinates this file gave them, no side chain is re-placed and nothing relaxes.',
+    },
+    series,
+    interface_positions: positions.slice(0, limit),
+    interface_positions_found: positions.length,
+    // The one-per-position shortlist the paper's substitution came out of: an
+    // apolar side chain the base buries, away from the ligand. The target is
+    // not chosen here -- `mutate_residue` with `scan` ranks the alternatives.
+    softening_candidates: greasy.slice(0, limit).map((row) => ({
+      residue: row.residue,
+      name: row.name,
+      burial: row.burial,
+      side_chain_buried_by_the_base: row.side_chain_buried_by_the_base,
+      scan_it_with: `mutate_residue, scan: "${row.residue.slice(0, 1)}-${row.residue.slice(1)}"`,
+    })),
+    softening_candidates_found: greasy.length,
+    proxy: 'A PROXY FOR INTERFACE STRENGTH, ranked, and nothing else. Buried area, contacts and '
+      + 'buried hydrophobics are geometry on one file. They are not a kinetics prediction, not '
+      + 'a Kd, not a ddG, and not evidence that anything opens, closes or switches. The only '
+      + 'claim they carry is an ORDER between variants of one design measured the same way.',
+    limits: [
+      'One structure, one conformation. A lid that is mobile has other conformations this '
+        + 'says nothing about, and the open state is not measured here at all.',
+      'A truncation is modelled by deleting atoms. The real one would let the rest of the '
+        + 'segment relax, and a short helix may simply unfold instead.',
+      'A substitution is NOT modelled. `softening_candidates` ranks positions by how much '
+        + 'apolar side-chain area the base buries at each, which is where the grease is; it '
+        + 'does not place a new side chain and cannot say what one would cost.',
+      'Hydrogens are ignored, as everywhere else in this surface code. A design that has not '
+        + 'been sequenced is all glycine and will read far looser than the threaded structure.',
+    ],
+    verdict: softeningVerdict(reference, useful, measuredRungs, greasy, ligand),
+    next: greasy.length
+      ? `\`mutate_residue\` with \`scan\` at ${greasy[0].residue} ranks the 19 alternatives `
+        + 'there by rigid-model fit, free, before any prediction is paid for. That is a fit '
+        + 'check, not a stability one.'
+      : 'no apolar side chain outside the ligand shell is buried enough to be worth '
+        + 'substituting at this threshold; lower `min_buried_side_chain` to see the rest.',
+  };
+};
+
+/**
+ * What the series says, in a sentence that does not overclaim.
+ *
+ * The negative answers are the ones worth spelling out: a segment that buries
+ * nothing is not a lid resting on a base, and a truncation series in which
+ * nothing changes has found the end of the interface rather than a dial.
+ */
+function softeningVerdict(reference, useful, measured, greasy, ligand) {
+  if (reference.buried_area <= 0) {
+    return 'the segment and the base bury nothing of each other, so there is no interface here '
+      + 'to soften. Either the two parts do not touch in this conformation, or everything '
+      + 'between them was left out as the chain continuing.';
+  }
+  const head = `the segment buries ${reference.buried_area} square angstroms against the base `
+    + `(${reference.buried_area_apolar} of it apolar) across `
+    + `${reference.contacts_within_cutoff} atom pairs, with `
+    + `${reference.buried_hydrophobics} apolar side chain`
+    + `${reference.buried_hydrophobics === 1 ? '' : 's'} buried by it`;
+  // A plateau is worth saying out loud: it means the cut has run past the end of
+  // the interface, so the next rung down is not a softer variant, it is the same
+  // one with more chain missing.
+  const areas = new Set(useful.map((row) => row.buried_area));
+  const plateau = useful.length > 1 && areas.size < useful.length;
+  const dial = !measured.length
+    ? 'no truncation was measured, so there is no series to read'
+    : (useful.length
+      ? `truncation dials it down to ${Math.min(...useful.map((r) => r.fraction_of_untruncated))
+        .toFixed(2)} of that at the deepest rung measured`
+        + (plateau ? ', and some rungs bury exactly the same area as each other -- the cut has '
+          + 'gone past the end of the interface, so those are not different variants of it' : '')
+      : 'every truncation asked for left the buried area unchanged, which means the end being '
+        + 'cut is not part of the interface: cut from the other end, or further in');
+  const pick = greasy.length
+    ? `the most buried apolar side chain outside the ligand shell is ${greasy[0].name} `
+      + `${greasy[0].residue} at ${greasy[0].side_chain_buried_by_the_base} square angstroms`
+    : 'no apolar side chain is buried past the threshold';
+  const unchecked = ligand.points.length ? ''
+    : ' No ligand was found, so no truncation was checked against a binding site.';
+  return `${head}; ${dial}; ${pick}. These are geometry, not kinetics: an ordering between `
+    + `variants, never a rate, a Kd or a ddG.${unchecked}`;
+}
+
+/* ------------------------------------------- local unfolding: which bit gives way
+
+   `web/src/core/opening.js` holds a COREX-style partial-unfolding ensemble and
+   a contact model, both producing dG_open in kcal/mol per residue, both
+   calibrated by `tools/calibrate_opening.mjs`, both running here with no
+   dependencies -- and until this action neither agent could reach either of
+   them. The Motion panel was the only caller.
+
+   What this action adds to the models is the reading, and most of the reading
+   is refusals. Three things were measured on a probe over ubiquitin, 4AKE and
+   1AKE before it was written, and each is a rule here:
+
+     * `soft_segments` over a whole chain finds adenylate kinase's LID with
+       nothing told to it, and the LID's folding units are the cheapest in the
+       molecule to open on their own (12.2 and 16.1 kcal/mol against 30-49 for
+       the core helices). The ranking is the answer.
+     * running the same ensemble over the LID's residues ALONE -- which is the
+       obvious way to ask "how stable is the lid by itself" -- comes back with a
+       negative global_dG and native_fraction 0.000: the model does not hold the
+       piece folded at all, and in some of those runs the residual came back
+       near 1 as well. Either way it is the model failing its own check. So this
+       action never runs that, and `not_computed` says so instead of reporting
+       a number from a model that failed it.
+     * it misses the NMP domain of adenylate kinase, which is also mobile. One
+       known lid of two, so a segment that does NOT come out soft here has not
+       been shown to be rigid.                                                */
+
+/** Above this many residues in one run the ensemble stops being seconds. */
+const STABILITY_MAX_RESIDUES = 1500;
+/** How much of the ensemble may sit in the outermost shell enumerated. */
+const STABILITY_RESIDUAL_LIMIT = 0.05;
+/**
+ * How little of the ensemble may sit in the fully folded state before the run
+ * is refused rather than reported. The model is calibrated against ubiquitin
+ * being 95% native at room temperature, so a half is already far outside what
+ * it was fitted on; what it catches in practice is a segment analysed alone or
+ * a backbone with no side chains, both of which come back at 0.000.
+ */
+const NATIVE_FRACTION_FLOOR = 0.5;
+
+/**
+ * dG_open for a chain, and for a segment of it named as a lid.
+ *
+ * The segment is reported ATTACHED -- averaged over its residues with the rest
+ * of the chain present -- and through the folding units it covers. There is
+ * deliberately no isolated run: see the note above.
+ */
+ACTIONS.segment_stability = (request) => {
+  const structure = parse(request);
+
+  const present = structure.chains.map((chain) => chain.id);
+  const askedChains = asked(request.chain);
+  if (askedChains && askedChains.length) {
+    const missing = askedChains.filter((id) => !present.includes(id));
+    if (missing.length) {
+      throw new Fault(`this structure has no chain ${missing.join(', ')}; it has `
+        + `${present.join(', ')}. Name one of those, or leave \`chain\` out and the largest `
+        + 'protein chain is analysed.');
+    }
+  }
+  const domain = chooseDomain(structure, askedChains && askedChains.length ? askedChains : null);
+  if (!domain.residues.length) {
+    throw new Fault(askedChains && askedChains.length
+      ? `chain ${askedChains.join(', ')} holds no protein residues, and this model is a `
+        + 'protein one: it counts buried apolar and polar surface, which a nucleic acid or a '
+        + 'ligand does not have in the same sense'
+      : 'this structure holds no protein chain, and dG_open is a protein measurement');
+  }
+  if (domain.residues.length < 4) {
+    throw new Fault('a domain needs at least four residues to have an unfolding landscape, '
+      + `and this one has ${domain.residues.length}`);
+  }
+  if (domain.residues.length > STABILITY_MAX_RESIDUES) {
+    throw new Fault(`${domain.residues.length} residues is more than this runs on at once `
+      + `(${STABILITY_MAX_RESIDUES}): every state in the ensemble gets its own surface-area `
+      + 'calculation, and it is seconds for a 200-residue chain and tens of seconds for a '
+      + 'thousand. Name one chain with `chain`, or crop to the part you are asking about '
+      + 'with `crop_structure` first.');
+  }
+
+  const setting = (key, fallback, low, high) => {
+    const given = request[key];
+    if (given === undefined || given === null || given === '') return fallback;
+    const value = Number(given);
+    if (!Number.isFinite(value) || value < low || value > high) {
+      throw new Fault(`\`${key}\` is ${JSON.stringify(given)}; it runs from ${low} to ${high}, `
+        + `and leaving it out gives ${fallback}. Every one of these settings is echoed back in `
+        + '`settings`, so a reply says what it was run with.');
+    }
+    return value;
+  };
+  const maxOpen = Math.round(setting('max_open', 3, 1, 5));
+  const maxUnits = Math.round(setting('max_units', 14, 6, 16));
+  const partitions = Math.round(setting('partitions', 1, 1, 7));
+  const residualLimit = setting('residual_limit', STABILITY_RESIDUAL_LIMIT, 0, 1);
+
+  // The segment, if one was named. Resolved before the ensemble runs, so a
+  // selection that matches nothing costs nobody ten seconds first.
+  const inDomain = new Set(domain.residues);
+  let segmentResidues = null;
+  if (request.segment !== undefined && request.segment !== null && request.segment !== '') {
+    const all = siteResidues(structure, request.segment);
+    segmentResidues = all.filter((index) => inDomain.has(index));
+    if (!segmentResidues.length) {
+      throw new Fault('`segment` matches no residue of the chain being analysed '
+        + `(${domain.chains.join(', ')}): it selected ${all.length} residue`
+        + `${all.length === 1 ? '' : 's'}, none of them there. Pass \`chain\` to analyse the `
+        + 'chain the segment is on.');
+    }
+    if (segmentResidues.length < 3) {
+      throw new Fault(`\`segment\` covers ${segmentResidues.length} residue`
+        + `${segmentResidues.length === 1 ? '' : 's'} of that chain. A dG_open of one or two `
+        + 'residues is noise: this model reports runs, because a run of eight is a structural '
+        + 'element and a single low residue is not. Name at least three.');
+    }
+  }
+
+  const ensemble = new EnsembleModel({ maxOpen, maxUnits, partitions })
+    .run(structure, domain.residues);
+
+  // The model's own two self-checks, and the two refusals that stop the reply.
+  // Both agents raise these from here, so each is one sentence rather than two.
+  if (ensemble.residual > residualLimit) {
+    // Spelled in full when it is small, because a limit of 0 against a residual
+    // that rounds to 0 is a sentence nobody can act on.
+    const shown = ensemble.residual >= 1e-4
+      ? round(ensemble.residual, 4) : ensemble.residual.toExponential(1);
+    throw new Fault(`this run did not converge: residual is ${shown}, `
+      + `and that is the fraction of the ensemble's weight sitting in the outermost shell of `
+      + `states that was enumerated, against a limit of ${residualLimit}. The truncation IS `
+      + 'the result, so no number from this run is reported -- not the segment, not the units, '
+      + 'not the soft segments. Raise `max_open` (at most 5, and each step costs about three '
+      + 'times the time), or lower `max_units` so that fewer, larger units carry the weight. '
+      + 'If it stays high, this is a shape the model cannot describe: a segment pulled out of '
+      + 'its molecule reads this way, which is why `segment` is reported attached to the chain '
+      + 'and never on its own.');
+  }
+  // And the check that catches the isolated segment, which the residual does
+  // not: run over a lid's residues alone this model returns a NEGATIVE
+  // global_dG with native_fraction 0.000 -- it does not hold the thing folded,
+  // and every dG_open in the reply is a difference from a state that is not its
+  // own minimum. Measured on 4AKE's LID 118-167 cropped out: global_dG -14.7,
+  // native_fraction 0.000, native_is_minimum false, residual 0. Refusing here
+  // is what keeps that -14.7 out of a reply.
+  if (ensemble.native_is_minimum === false
+      || (ensemble.native_fraction !== null && ensemble.native_fraction < NATIVE_FRACTION_FLOOR)) {
+    throw new Fault('this model does not hold this structure folded, so nothing from the run '
+      + `is reported: ${ensemble.native_is_minimum === false
+        ? 'some partly open state is lower in energy than the native one'
+        : `only ${round(ensemble.native_fraction, 3)} of the ensemble's weight is in the `
+          + `fully folded state, against a floor of ${NATIVE_FRACTION_FLOOR}`}`
+      + ', and every dG_open is a difference from the native state. Three things read this '
+      + 'way, and all three are real answers rather than failures: a segment cropped out of '
+      + 'its molecule (a lid is not a protein -- analyse it inside its chain with `segment` '
+      + 'instead), a bare backbone with no side chains to bury (every design engine here '
+      + 'returns poly-glycine; predict or design a sequence first), and a chain short or '
+      + 'loose enough that this surface-area model gives it no stability. No global_dG, no '
+      + 'lid stability and no unit order from such a run can be read, which is why none is '
+      + 'given.');
+  }
+
+  // The contact model, as a second opinion from somebody else's coefficients.
+  // It is O(N) and costs milliseconds beside the ensemble, and it differs in a
+  // way worth having: it counts contacts from every heavy atom in the FILE, so
+  // it sees the chains packed against this one, which the ensemble does not.
+  const contact = new ContactModel().run(structure, domain.residues);
+
+  const pointLabel = (point) => `${point.name}${point.seq}`;
+  const measured = (points) => points
+    .filter((point) => point.score !== null && Number.isFinite(point.score));
+  const mean = (values) => (values.length
+    ? values.reduce((a, b) => a + b, 0) / values.length : null);
+  const meanOver = (points, keep) => {
+    const values = measured(points).filter((point) => keep.has(point.residue))
+      .map((point) => point.score);
+    return values.length ? round(mean(values), 2) : null;
+  };
+
+  const units = ensemble.units.map((unit, index) => ({
+    rank: index + 1,
+    label: unit.label,
+    chain: unit.chain,
+    from: unit.from,
+    to: unit.to,
+    residues: unit.residues,
+    open_alone: round(unit.open_alone, 2),
+    kappa: round(unit.kappa, 2),
+  }));
+  const soft = (ensemble.soft_segments || []).map((run) => ({
+    chain: run.chain,
+    from: run.from,
+    to: run.to,
+    residues: run.residues,
+    mean: round(run.mean, 2),
+  }));
+
+  const plateau = ensemble.global_dG;
+  let segment = null;
+  if (segmentResidues) {
+    const keep = new Set(segmentResidues);
+    const seqs = segmentResidues.map((index) => structure.residues[index].seq);
+    const covered = units.filter((unit) => segmentResidues.some((index) => {
+      const res = structure.residues[index];
+      const chain = structure.chains[res.chainIndex];
+      return (chain ? chain.id : '?') === unit.chain && res.seq >= unit.from && res.seq <= unit.to;
+    }));
+    const attached = meanOver(ensemble.points, keep);
+    const below = attached === null || plateau === null ? null : round(plateau - attached, 2);
+    const softest = covered.length
+      ? covered.reduce((best, unit) => (unit.open_alone < best.open_alone ? unit : best))
+      : null;
+    const inSoft = soft.filter((run) => seqs.some((seq) => seq >= run.from && seq <= run.to));
+    segment = {
+      asked: typeof request.segment === 'string'
+        ? request.segment : labelsFor(structure, segmentResidues),
+      residues: segmentResidues.length,
+      // The residues it came out as, as spans rather than a list of labels:
+      // a lid is fifty residues and fifty labels is not something to read.
+      spans: residueSpans(structure, segmentResidues),
+      attached,
+      attached_contact_model: meanOver(contact.points, keep),
+      plateau: plateau === null ? null : round(plateau, 2),
+      below_plateau_by: below,
+      covers_units: covered,
+      softest_unit: softest,
+      softest_unit_rank: softest ? softest.rank : null,
+      in_soft_segments: inSoft,
+      // The one sentence somebody will quote, so it says what was measured
+      // rather than what it would be nice to have measured.
+      reads_as: attached === null
+        ? 'no residue of this segment got a number: every one of them is a proline or has no '
+          + 'backbone amide, and dG_open is a measurement at the amide.'
+        : (below !== null && below < 0.5
+          ? 'this segment sits ON the global-unfolding plateau: the model has it opening only '
+            + 'when the whole chain does, which is what a core element looks like, not a lid. '
+            + 'A lid you want to open is one that comes apart more cheaply than the molecule '
+            + 'unfolds.'
+          : `this segment opens ${below} kcal/mol below the plateau the rest of the chain sits `
+            + 'on, which is the model saying it opens locally rather than through global '
+            + 'unfolding -- what a marginally stable lid looks like. It is a ranking against '
+            + 'this one molecule and not a lid stability; there is no number here for "folded '
+            + 'but swung open".')
+        + (softest
+          ? ` Its cheapest folding unit to open on its own is ${softest.label} at `
+            + `${softest.open_alone} kcal/mol, ranked ${softest.rank} of ${units.length} in `
+            + 'the chain (1 is the cheapest).'
+          : ''),
+    };
+  }
+
+  // Warnings, not refusals: the two conditions that stop the reply are above.
+  const flags = [];
+  if (ensemble.native_fraction !== null && ensemble.native_fraction < 0.9) {
+    flags.push(`native_fraction is ${round(ensemble.native_fraction, 3)}: the model was `
+      + 'calibrated against a protein that is 95% native at room temperature, and this is '
+      + 'below that, so read the ranking and not the values.');
+  }
+  if (ensemble.residual > residualLimit / 2) {
+    flags.push(`residual is ${round(ensemble.residual, 4)}, under the ${residualLimit} limit `
+      + 'but not far under: raise `max_open` and see whether the unit order moves.');
+  }
+
+  return {
+    model: ensemble.model,
+    model_label: ensemble.model_label,
+    label: ensemble.label,
+    unit: ensemble.unit,
+    read_as: 'dG_open is the free energy cost of the local structure around a residue opening '
+      + 'up while the rest of the molecule stays folded -- what hydrogen-deuterium exchange '
+      + 'reports as RT ln(protection factor). Higher is more protected.',
+    chains: domain.chains,
+    chain_choice: askedChains && askedChains.length ? 'as asked'
+      : `the largest protein chain, because \`chain\` was not given (${present.join(', ')} are here)`,
+    residues: domain.residues.length,
+    temperature: ensemble.temperature,
+    settings: {
+      max_open: maxOpen,
+      max_units: maxUnits,
+      partitions,
+      residual_limit: residualLimit,
+      states: ensemble.states,
+    },
+    // Soft first, because it is the answer: which runs of residues are both
+    // below the lower quartile and a kcal/mol below the most protected part.
+    soft_segments: soft,
+    units,
+    units_read_as: '`open_alone` is what it costs to open that unit and nothing else, which is '
+      + 'the number to rank by and the quantity an HDX experiment reports for a segment. '
+      + '`rank` 1 is the cheapest in the chain. `kappa` is the ensemble ratio RT ln(folded / '
+      + 'open) and is a diagnostic rather than a headline: it is dominated by the globally '
+      + "unfolded state for anything well protected, so it flattens onto this model's weakest "
+      + 'number. Read `open_alone`.',
+    opens_first: units.length ? units[0] : null,
+    segment,
+    whole_chain: {
+      median: round(ensemble.median, 2),
+      lowest: ensemble.lowest === null ? null : round(ensemble.lowest, 2),
+      highest: ensemble.highest === null ? null : round(ensemble.highest, 2),
+      spread: round(ensemble.spread, 2),
+      cooperativity: round(ensemble.cooperativity, 3),
+      quartiles: ensemble.quartiles.map((value) => round(value, 2)),
+      prolines: ensemble.prolines,
+      global_dG: plateau === null ? null : round(plateau, 2),
+      global_dG_is: 'the energy of the state with every unit open, and the plateau dG_open '
+        + "saturates at. It is this model's weakest number -- the file that computes it puts "
+        + 'it at about 9.5 kcal/mol RMS against proteins it was not fitted to -- so it is here '
+        + 'to say where the plateau is, not as a stability of this protein.',
+    },
+    contact_model: {
+      model: contact.model,
+      model_label: contact.model_label,
+      least_protected: measured(contact.points).sort((a, b) => a.score - b.score)
+        .slice(0, 8).map(pointLabel),
+      median: round(contact.median, 2),
+      lowest: contact.lowest === null ? null : round(contact.lowest, 2),
+      highest: contact.highest === null ? null : round(contact.highest, 2),
+      is: 'a second model with somebody else\'s two coefficients, scoring each amide on its '
+        + 'own packing with no cooperativity in it. It counts contacts from every heavy atom '
+        + 'in the file, so unlike the ensemble it sees the chains packed against this one. '
+        + 'Agreement between the two is worth more than either alone -- but the two are NOT on '
+        + 'one scale: this one ranks amides by their own packing and the ensemble ranks '
+        + 'segments by what it costs to open them, so compare the orders and never the '
+        + 'values.',
+    },
+    self_checks: {
+      residual: round(ensemble.residual, 4),
+      residual_limit: residualLimit,
+      residual_is: 'the fraction of the ensemble in the outermost shell of states enumerated. '
+        + 'Small means the states left out cannot matter.',
+      native_fraction: ensemble.native_fraction === null ? null
+        : round(ensemble.native_fraction, 3),
+      native_fraction_is: 'the share of THIS ensemble sitting in the fully folded state. Not a '
+        + 'measured population, not an open/closed population, not a folded fraction anybody '
+        + 'observed.',
+      native_is_minimum: ensemble.native_is_minimum,
+      flags,
+    },
+    caveat: RANKING_CAVEAT,
+    not_computed: [
+      'No lid stability. There is no free energy here for the segment folded on its own: '
+        + 'running this ensemble over a segment\'s residues alone returns a negative global_dG '
+        + 'with native_fraction 0.000 -- the model does not hold the piece folded, which is its '
+        + 'own check failing -- so no such number is reported, and the run is refused rather '
+        + 'than reported. `segment.attached` is the segment inside its chain, which is a '
+        + 'different quantity.',
+      'No open/closed population and no equilibrium constant. That needs a free energy with '
+        + 'the ligand coupling in it, and nothing in this build computes one. The honest '
+        + 'surrogates are `normal_modes` `open_cost` and `open_overlap` (gamma*A^2 with gamma '
+        + 'unset, so ratios within one structure only) and `native_fraction` above, which is '
+        + 'this ensemble\'s folded share and not a population.',
+      'No kinetics: no barrier, no opening or closing rate, no residence time, no on or off '
+        + 'rate. The ensemble has states and no path between them.',
+      'No ligand term. Protein heavy atoms only, so a lid closing onto a ligand gets no credit '
+        + 'for burying it, and two states of one protein with different ligands are not '
+        + 'comparable on these numbers.',
+      'No comparison with measurement. dG_open is what HDX reports and nothing here has been '
+        + 'compared with an HDX experiment on this structure.',
+      'The open microstate is "this unit has come apart and is solvated as a peptide", not '
+        + '"this lid has swung away while staying folded". For a rigid lid on a hinge that is '
+        + 'the wrong microstate, and no amount of this number fixes that.',
+    ],
+  };
 };

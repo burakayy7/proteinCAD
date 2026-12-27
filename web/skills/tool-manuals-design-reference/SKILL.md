@@ -1,9 +1,9 @@
 ---
 name: tool-manuals-design-reference
-description: The long form of the tool descriptions for fold_design, predict_structure, score_site, dock_structures and site_competition, word for word as they stood on 19 Dec 2026.
+description: The long form of the tool descriptions for fold_design, predict_structure, score_site, dock_structures and site_competition, word for word as they stood on 19 Dec 2026, plus the fastdesign manual, which was written here and has never been in the prompt.
 listed: false
-uses_tools: [dock_structures, fold_design, predict_structure, score_site, site_competition]
-evidence: ["proteincad/agent_tools.py as it stood on 19 Dec 2026 (moved here, not rewritten)"]
+uses_tools: [dock_structures, fastdesign, fold_design, predict_structure, score_site, site_competition]
+evidence: ["proteincad/agent_tools.py as it stood on 19 Dec 2026 (moved here, not rewritten)", "docs/rosetta-fastdesign.md: the 18 timed FastDesign runs of 26 Dec 2026 that every number in the fastdesign manual comes from"]
 ---
 TOOL: dock_structures
 
@@ -319,3 +319,54 @@ latch the model cannot move is not a latch however good the interface is.
 Run it on bare backbones with `cutoff: 8`. Two helices pack with their axes
 about 10 angstroms apart, so with no side chains on them the closest Cα pair is
 5 to 6 angstroms and the default 4.5 sees nothing at all.
+
+TOOL: fastdesign
+
+PyRosetta's FastDesign: FastRelax with a design-enabled packer, so each cycle is
+four rounds of rotamer packing and gradient minimisation over ref2015 in which
+the packer may change which amino acid sits at a position. CPU only -- there is
+no GPU path and none is wanted, because ref2015 is a pairwise energy and the
+packer is simulated annealing over rotamers. It is the one energy function in
+this build, and it is only here: PyRosetta is a 1.5 GB compiled extension, so a
+browser cannot reach it and nothing hosted runs it. `docs/rosetta-fastdesign.md`
+is the measured record behind every number below.
+
+THE THREE SETS, and they are not interchangeable.
+`designable` may change identity. `repack_only` keeps identity and re-places the
+side chain; everything you do not name is already this, which is deliberate --
+the alternative, designing whatever was unnamed, is how a protocol quietly
+rewrites a binding site somebody meant to keep. `held` is prevented from
+repacking and its backbone and chi are frozen in the movemap: measured,
+`fixed_max_chi_change` is 0.0 degrees in every run with a held set. That is NOT
+a promise about coordinates. Rosetta builds coordinates along the fold tree, so
+a held residue downstream of a backbone the minimiser moved ends up somewhere
+else in space with its torsions untouched.
+
+`coordinate_constrain` is the one that holds POSITION: a harmonic spring from
+each CA to where it started, through Rosetta's own CoordinateConstraintGenerator.
+Measured on ubiquitin, 16 designable positions, backbone free, CA RMSD of
+residues 1-60: 2.494 A unconstrained, 0.135 A constrained. Constrained runs were
+also faster (60 s against 87 s) because the minimiser wanders less. Rosetta's own
+FastDesign script ramps the constraint weight 1.0, 0.5, 0.0, 0.0 across each
+cycle, so the final full-fa_rep repack -- the one that decides the coordinates
+you get back -- would run unconstrained; this tool uses a copy with every
+coord_cst_weight at 1.0 instead, and `relax_script` in the reply says which ran.
+The scores are measured with a second, clean score function, so the constraint
+penalty is not hiding inside them.
+
+WHAT THE TIME DEPENDS ON. Where the positions are, more than how many: six
+surface positions on ubiquitin cost 28 s and the same six plus four buried core
+positions cost 190, 198 and 200 s, because -ex1 -ex2 build their extra rotamers
+only above Rosetta's extrachi_cutoff of 18 neighbours. The size of the protein
+barely matters at a fixed designable count (1CLL at 144 residues took 33 s for 8
+positions where ubiquitin's 76 took 42). Cycles cost 2n-1, not n. Backbone
+minimisation is about half the cost. The same run twice differed by 1.23x, so no
+digit after the first means anything.
+
+HONEST LIMITS. Three deposited crystal structures on one laptop, one day: no
+designed structure, no predicted structure and no complex has been through it.
+Cysteine is allowed, because Rosetta's default is the canonical 20 and a silently
+different default is worse than a documented one. Waters always go. The licence
+is non-commercial (`docs/noncommercial.md`). Nothing from it has been through
+Boltz, MolProbity or an experiment, and `score_delta` is the only number it
+produces.

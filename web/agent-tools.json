@@ -2419,6 +2419,92 @@
       "cost": "long"
     },
     {
+      "name": "fastdesign",
+      "description": "Redesign chosen side chains with Rosetta FastDesign: PyRosetta over ref2015, on THIS computer's CPU. Writes the result as `<file>-designed.pdb`. `held` holds identity and torsions, `coordinate_constrain` holds position -- a pre-organised base kept still while a marginally stable lid is designed against it. Anything unnamed is repacked, not designed. Minutes.\n\nWHAT ITS NUMBERS DO NOT PROVE. The score drop is the relax, not the design: ubiquitin lands between -251 and -301 REU whether 3 positions are designed or all 76, repacking 76 side chains and minimising does that with no design at all. ref2015 is Rosetta Energy Units -- not a free energy, not a Kd, not a ddG -- comparable only as a difference between runs whose settings agree (`comparable_when`). Nothing here predicts switching: only the closed state is designed. A designed sequence is unvalidated until a fold check (`predict_structure`). `findings` says what was dropped (waters always).\n\nRefused by name, with the install command, where PyRosetta is absent. Over 15 estimated minutes it stops for the person and needs `accept_long`. Playbook `fastdesign`, manual `tool-manuals-design-reference`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "A PDB file in the workspace"
+          },
+          "designable": {
+            "description": "Positions that may change amino acid, in the FILE's numbering: `A:44`, `A:40-48`, `A:*`, a list of those, or a selection (`chain A and resi 40-48`).",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "held": {
+            "description": "Positions left alone: not designed, not repacked, backbone and chi not minimised. Holds identity and torsions, NOT coordinates (that is `coordinate_constrain`).",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "repack_only": {
+            "description": "Side chain re-placed, identity kept. Anything unnamed is already this.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "coordinate_constrain": {
+            "description": "CA atoms sprung to where they started, so a pre-organised region stays put. `rmsd_constrained` says how far it went.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "chain": {
+            "type": "string",
+            "description": "Which chain a bare residue number means."
+          },
+          "cycles": {
+            "type": "integer",
+            "description": "FastDesign cycles, 1 to 10. Default 1. Three cost 5.4x one, not 3x."
+          },
+          "accept_long": {
+            "type": "boolean",
+            "description": "Required over 15 estimated minutes, and only after the person has seen the estimate; they are then asked as well."
+          }
+        },
+        "required": [
+          "file",
+          "designable"
+        ]
+      },
+      "cost": "long"
+    },
+    {
       "name": "coupling_plan",
       "description": "The experiment that would show a two-state ion design's binding and motion are ONE event, written down before there is anything to measure. Run it when about to report a two-state ion design, with the same `states` and `predictions` you gave `switch_evidence`, plus `ion`, `across`, `hold_still`. Free.\n\nRequired, with no default (each moves every result that depends on it): `r0` (your dye pair's Forster distance in A: a pair NAMED instead of measured is refused), `reach` (how far the dye sits from its residue), `kd_tolerance_fold` (set before the titration, not after).\nCOMPUTED: which residue pairs across the hinge would report the motion as a distance a dye pair could see; per condition a RANGE of distance and efficiency; `separable` (true only when the two ranges, each widened by `reach`, do not touch); a control pair inside `hold_still` that must NOT separate; the donor-disrupting mutant's sequence. NOT COMPUTED: `controls`, seven bench measurements all `required_not_run`; `decision_rule` says coupling may be claimed only when all hold.\nNo populations: `separable` means a few widened ranges do not touch and nothing more. It does not say the mutant loses the site (a prediction for the bench).\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
@@ -2849,6 +2935,67 @@
       "cost": "cpu"
     },
     {
+      "name": "segment_stability",
+      "description": "Which stretch of a chain gives way first: dG_open per residue in kcal/mol, from a COREX-style partial-unfolding ensemble and a contact model (`web/src/core/opening.js`; dG_open is what hydrogen-deuterium exchange reports). Free, no GPU, seconds (3 s for 214 residues, 12 s for 1000). THE LID TOOL: on adenylate kinase `soft_segments` over the whole chain found the mobile LID unaided, open and closed.\n\nTRUST THE RANKING, NOT THE VALUE -- the reply's `caveat` is the model's own sentence about this and belongs in any report that quotes a number from here. `segment` (a selection -- the lid) adds `attached`: dG_open with the REST OF THE CHAIN PRESENT, and whether it sits below the global plateau (opens locally) or on it (a core element). The segment is never run alone: that gives a meaningless negative number, and a structure whose folded state fails the model's own check is refused.\n\nNOT computed (`not_computed` says it again): no lid stability free energy, open/closed population, Kd, rate, barrier or ligand term, and never evidence that something switches (that is `switch_evidence`). Name every chain packed against the lid in `chain`. A segment that does not come out soft has not been shown rigid: the NMP domain of adenylate kinase is missed. Not for a bare design backbone or for ranking two designs by absolute kcal/mol.\n\nPlaybook `segment-stability`; the former full manual: `tool-manuals-shift-reference`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The workspace file to measure"
+          },
+          "chain": {
+            "description": "Which chain or chains to analyse. Default: the largest protein chain. The ensemble's folded state is built only from the residues analysed, so name the partners too (`[\"A\", \"B\"]`) when the lid packs against another chain.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "segment": {
+            "description": "The lid: a selection (`chain A and resi 118-167`) or a list of residue labels (`[\"A118\", \"A119\"]`). At least three residues of the chain being analysed. Reported attached to that chain, never on its own.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "max_open": {
+            "type": "integer",
+            "description": "How many folding units may be open at once in the states enumerated, 1 to 5. Default 3; 4 lets a lid of several units come apart together and costs about three times the time. `self_checks.residual` says whether it was enough."
+          },
+          "max_units": {
+            "type": "integer",
+            "description": "How many folding units the chain is cut into at secondary-structure boundaries, 6 to 16. Default 14. Fewer units is a coarser answer and fewer states; `open_alone` is reported per unit, so this sets the resolution of the ranking."
+          },
+          "partitions": {
+            "type": "integer",
+            "description": "How many shifted sets of unit boundaries to average over, 1 to 7. Default 1. Above 1 a residue gets a stability of its own rather than its unit's, at that many times the time."
+          },
+          "residual_limit": {
+            "type": "number",
+            "description": "How much of the ensemble may sit in the outermost shell of states enumerated before the run is refused as unconverged. Default 0.05, a convention, and echoed back."
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "cost": "cpu"
+    },
+    {
       "name": "residue_geometry",
       "description": "Where every residue sits in the frame a motor is described in: distance\nfrom the axis, angle round it, height along it, and the coordinates themselves.\n\n`measure_structure` gives one centre of mass for the whole thing and\n`inspect_site` gives you labels. Neither answers \"which residues line the pore\"\nor \"how far out does this helix sit\", which for a part that turns about an axis\nis most of what there is to know. Sort by `radius` and the smallest are the\npore lining -- those are the residues a shaft would rub against, and the ones\nwhose chemistry decides whether it turns or sticks.\n\nThe axis is measured from the WHOLE structure by default, so narrowing `chains`\npicks which residues come back without changing what they are measured\nagainst. Angles are counted from the first chain's centre of mass.",
       "parameters": {
@@ -2969,6 +3116,113 @@
       "cost": "none"
     },
     {
+      "name": "soften_interface",
+      "description": "How hard a mobile lid is stuck to the part it rests on, as a SERIES of variants rather than one number. Free, instant. `segment` is the lid, `base` what it sits on (chains, a selection, or residue labels). Per rung -- the segment with 0, 8, 11 or 14 residues off its C-terminus (`truncate`) -- the buried area, contacts and buried hydrophobics left; plus `softening_candidates`, the apolar side chains the base buries, biggest first.\nA PROXY FOR INTERFACE STRENGTH AND NOTHING ELSE: an ORDER between variants of one design, never an on-rate, a Kd, a ddG or evidence that anything switches. It reads ONE conformation. Long form: `tool-manuals-motion-reference`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "A structure in the workspace"
+          },
+          "segment": {
+            "description": "The mobile lid: chain ids, a selection like `chain A and resi 88-120`, or residue labels",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "base": {
+            "description": "What it rests on, written the same way",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "ligand": {
+            "description": "What the lid closes on, so a truncation stays clear of it. Default: every ligand and ion in the file.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "truncate": {
+            "description": "Residues to take off the segment's end, one rung each. Default [0, 8, 11, 14]; 0 is always measured.",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            ]
+          },
+          "truncate_from": {
+            "type": "string",
+            "enum": [
+              "C",
+              "N"
+            ],
+            "description": "Which end they come off (default C)."
+          },
+          "cutoff": {
+            "type": "number",
+            "description": "Contact distance, angstroms (default 4.5). Use 8 on a bare backbone."
+          },
+          "skip_adjacent": {
+            "type": "integer",
+            "description": "Residues either side of the cut left out of the base (default 1): the peptide bond joining a lid to its base is not an interface contact."
+          },
+          "ligand_shell": {
+            "type": "number",
+            "description": "How close to the ligand a cut is refused (default 4.5 A)."
+          },
+          "allow_cut_into_ligand_shell": {
+            "type": "boolean",
+            "description": "Measure such a truncation anyway; it changes the binding site, not just the interface."
+          },
+          "min_buried_side_chain": {
+            "type": "number",
+            "description": "Side-chain area the base must bury for a position to count (default 20 square angstroms)."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Rows per list. Default 20."
+          }
+        },
+        "required": [
+          "file",
+          "segment",
+          "base"
+        ]
+      },
+      "cost": "none"
+    },
+    {
       "name": "merge_structures",
       "description": "Put several workspace files into ONE file, each placed where you say: how a machine is assembled from parts designed separately (an axle from one run, a ring from another). `parts`: each `{file, chains, turn, rise, shift, copies, axis, as_chain}`: `turn` degrees about the axis, `rise` and `shift` translations, `copies` written several times round the axis. The reply gives the chain ids each part ended up with (every later call names them) and the clash count.\n`as_chain: \"A\"` writes parts as ONE chain (two lobes for `link_lobes` or a linker diffusion): renumbered from 1, the next part at the next hundred; `linker_contig_example` gives the contig. Arrangement only: nothing docked, no interface designed until `fold_design`, nothing known about the site until `score_site`.\n\nPlaybook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.",
       "parameters": {
@@ -3048,7 +3302,7 @@
     },
     {
       "name": "link_lobes",
-      "description": "Join two lobes with a linker diffused between them and get ONE chain back (RFdiffusion builds an output chain from one input chain, so two placed chains cannot be diffused between). Both lobes come back exactly as they went in, every atom, nothing moved. A GPU job needing approval, unless `dry_run: true` (free: writes the lobes file, returns `gap`, the contig and the numbering).\n\n`lobes`: two entries in the order the chain runs (the first's LAST residue joins the second's FIRST), each `{file, chains, attach, turn, rise, shift, axis}`; `attach` is checked, not chosen, and must be a chain end. `length` (the linker): a value under the shortest that can span the gap (n residues reach at most (n+1) x 3.8 A) is refused with the numbers; left out it is the shortest spanning at most 80% of its reach: a number from geometry, not a measured optimum. `num_designs`, `seed`, `options`, `runner`, `name`.\nNumbering is kept (lobe one, linker, lobe two); `numbering` and each lobe's `offset` convert a number from its own file. A ligand or ion in a lobe is not carried (`not_carried`). Then `fold_design` designs only the linker (lobes held): a linker that came back is a backbone, not shown to fold or to hold the lobes in place.\n\nPlaybook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.",
+      "description": "Join two lobes with a linker diffused between them and get ONE chain back (one output chain comes from one input chain). Both lobes come back as they went in, every atom, nothing moved. A GPU job needing approval, unless `dry_run: true` (free: the file, `gap`, the contig, the numbering).\n\n`lobes`: two entries in the order the chain runs (the first's LAST residue joins the second's FIRST), each `{file, chains, attach, turn, rise, shift, axis}`; `attach` is checked, not chosen. `length` (the linker): under the shortest that can span the gap (n residues reach at most (n+1) x 3.8 A) is refused with the numbers; left out it is the shortest spanning at most 80% of its reach: a number from geometry, not a measured optimum.\nNumbering is kept; each lobe's `offset` converts a number from its own file. A ligand or ion in a lobe is not carried (`not_carried`). Then `fold_design` designs only the linker (lobes held); what came back is a backbone, not shown to fold or to hold the lobes in place.\n\n`insert_after` (a residue of the FIRST lobe) puts the second INSIDE it rather than after it -- a lid on a surface loop. Two junctions, a linker at each; four more refusals. See the playbook.\n\nPlaybook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3113,8 +3367,33 @@
             }
           },
           "length": {
-            "type": "integer",
-            "description": "Linker residues, one number. Default: chosen from the gap. Refused below the shortest that can reach."
+            "description": "Linker residues; with `insert_after`, `[n1, n2]`. Default: from the gap. Refused below the shortest that reaches.",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            ]
+          },
+          "insert_after": {
+            "description": "A residue of the FIRST lobe; the second goes in after it.",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "allow_cut_in_structure": {
+            "type": "boolean",
+            "description": "Insert where the cut is inside a helix or strand"
           },
           "num_designs": {
             "type": "integer",

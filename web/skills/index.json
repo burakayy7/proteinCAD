@@ -317,6 +317,53 @@
       "listed": false
     },
     {
+      "name": "fastdesign",
+      "description": "Rosetta FastDesign on a CPU: which positions to design, what to hold in place, and what the REU number is not evidence of.",
+      "triggers": [
+        "fastdesign",
+        "fast design",
+        "rosetta",
+        "pyrosetta",
+        "ref2015",
+        "reu",
+        "rosetta energy units",
+        "repack",
+        "repacking",
+        "redesign the side chains",
+        "redesign these residues",
+        "design the interface residues",
+        "energy function",
+        "score the design",
+        "rosetta score",
+        "pack the core",
+        "rotamer",
+        "rotamers",
+        "hold the base still",
+        "coordinate constraint",
+        "coordinate constraints",
+        "keep the backbone where it is"
+      ],
+      "tools": [
+        "fastdesign",
+        "segment_stability",
+        "soften_interface",
+        "predict_structure",
+        "stereochemistry",
+        "submit_design",
+        "fold_design",
+        "record_note"
+      ],
+      "evidence": [
+        "docs/rosetta-fastdesign.md: 18 timed runs on 1UBQ, 1CRN and 1CLL, 26 Dec 2026, one MacBook Air CPU -- the estimate, the burial finding and the constraint measurements all come from there",
+        "tools/check_rosetta_design.py: 112 checks without PyRosetta; with --run a real FastDesign on 1UBQ, including the control where the held-residue logic is broken on purpose and the check fails",
+        "measured on ubiquitin, 26 Dec 2026: 16 designable positions with residues 1-60 constrained moved 0.135 A, the same run unconstrained moved 2.494 A",
+        "measured, same day: the total score lands between -251 and -301 REU whether 3 positions or all 76 are designed"
+      ],
+      "min_hits": 1,
+      "chars": 3584,
+      "listed": true
+    },
+    {
       "name": "goal-to-protocol-brief",
       "description": "Turn a loose goal into a pre-registered protocol in your first turns: words defined by tests, banned inputs, positive control, hit-rate arithmetic, budget in units, a numeric route-change trigger.",
       "triggers": [
@@ -629,8 +676,132 @@
       "listed": false
     },
     {
+      "name": "metastable-lid",
+      "description": "Make a static binder close on its ligand: hang a lid on it (chain end or mid-chain), design the CLOSED state, then dial the interface so the open state stays reachable.",
+      "triggers": [
+        "lid",
+        "lidded",
+        "add a lid",
+        "lid domain",
+        "mobile lid",
+        "metastable lid",
+        "capping domain",
+        "flap",
+        "closes over the ligand",
+        "closes behind the ligand",
+        "closes on binding",
+        "closes when it binds",
+        "ligand gated lid",
+        "ligand induced",
+        "drug induced",
+        "induced fit",
+        "shape changer",
+        "one sided design",
+        "closed state only",
+        "pre-organized binder",
+        "preorganized binder",
+        "ligand responsive",
+        "small molecule sensor",
+        "drug biosensor"
+      ],
+      "tools": [
+        "gpu_status",
+        "build_spec",
+        "design_catalogue",
+        "rfd3_guide",
+        "submit_design",
+        "score_site",
+        "other_states",
+        "conformational_shift",
+        "strip_ligand",
+        "crop_structure",
+        "merge_structures",
+        "link_lobes",
+        "measure_interface",
+        "soften_interface",
+        "segment_stability",
+        "normal_modes",
+        "compare_states",
+        "fold_design",
+        "fastdesign",
+        "predict_structure",
+        "switch_evidence",
+        "ensemble_check",
+        "stereochemistry",
+        "mutate_residue",
+        "record_note",
+        "load_skill"
+      ],
+      "evidence": [
+        "Chang & Polizzi, bioRxiv 10.64898/2026.08.03.742366, 4 Aug 2026, PREPRINT, read IN PARTS 26-27 Dec 2026: the first ~40k and last ~90k characters of the full text verbatim, the middle only as a summary; the PDF and the supplementary notes were not read",
+        "RCSB 27 Dec 2026: their designs' crystal structures 37RV, 37RU, 37RS, 37RT are deposited HPUB (embargoed, 404 at files.rcsb.org), so nothing here has been validated against them",
+        "owner brief 2026-12-26 -- 'rigid binder', 'marginally stable lid', 'design only the closed state': UNVERIFIED, and the last of the three is not what the paper did",
+        "docs/lid-softening-dial.md and tools/check_agent.mjs, soften_interface: 1AKE/4AKE, 1UBQ, 1CLL, 9NZE, and four refusals word for word",
+        "docs/rosetta-fastdesign.md and tools/check_rosetta_design.py, fastdesign: 18 timed runs on 1UBQ, 1CRN, 1CLL",
+        "tools/check_segment_stability.mjs and tools/check.mjs, segment_stability: adenylate kinase's LID found, its NMP domain missed",
+        "web/skills/place-and-assemble-parts, link_lobes insert_after: 4AKE's LID cut out and put back, junctions 3.79/3.81 A against the crystal's 3.794/3.812",
+        "UNTESTED as a route: no design agent has run this loop end to end on a real design"
+      ],
+      "min_hits": 1,
+      "chars": 6968,
+      "listed": true
+    },
+    {
+      "name": "metastable-lid-reference",
+      "description": "The long form of metastable-lid: what the Chang & Polizzi preprint does and does not say, verifying a preorganised binder, attaching a lid at a terminus or mid-chain, designing and settling the closed state, measuring whether the lid is soft, dialling the interface, every gate with what it proves, and the gaps that remain.",
+      "triggers": [],
+      "tools": [
+        "build_spec",
+        "design_catalogue",
+        "rfd3_guide",
+        "submit_design",
+        "inspect_site",
+        "score_site",
+        "other_states",
+        "conformational_shift",
+        "strip_ligand",
+        "crop_structure",
+        "merge_structures",
+        "link_lobes",
+        "measure_structure",
+        "measure_interface",
+        "soften_interface",
+        "segment_stability",
+        "normal_modes",
+        "compare_states",
+        "residue_geometry",
+        "fold_design",
+        "fastdesign",
+        "predict_structure",
+        "switch_evidence",
+        "ensemble_check",
+        "stereochemistry",
+        "mutate_residue",
+        "landscape_backends",
+        "relax_structure",
+        "structure_energy",
+        "record_note",
+        "read_record",
+        "load_skill"
+      ],
+      "evidence": [
+        "Chang, J. and Polizzi, N. F., 'De novo design of small-molecule-induced conformational change', bioRxiv 10.64898/2026.08.03.742366, posted 4 Aug 2026, PREPRINT. Read IN PARTS: the first ~40,000 and last ~90,000 characters of the full text were read verbatim on 27 Dec 2026; the middle ~100,000 only as a model summary; the PDF, figures and supplementary notes were NOT read",
+        "RCSB, checked 26-27 Dec 2026: 37RV (d6.4 + exatecan), 37RU (d6.9 + exatecan), 37RS/37RT (d5.11) are deposited HPUB, embargoed, 404 at files.rcsb.org -- nothing in this repository has been validated against the paper's own structures",
+        "owner brief 2026-12-26, attributed to Polizzi's group: the 'rigid binder', 'marginally stable lid' and 'design only the closed state' sentences, all UNVERIFIED",
+        "docs/lid-softening-dial.md: what soften_interface measures, on 1UBQ, 1CLL, 1AKE/4AKE and 9NZE, and what is unvalidated",
+        "docs/rosetta-fastdesign.md and tools/check_rosetta_design.py: 18 timed FastDesign runs on 1UBQ, 1CRN, 1CLL, one laptop CPU, 26 Dec 2026",
+        "tools/check_segment_stability.mjs, tools/check.mjs, web/src/core/opening.js: the COREX-style ensemble, its ubiquitin calibration, the adenylate kinase probe",
+        "web/skills/place-and-assemble-parts-reference: link_lobes insert_after, its four refusals, the 4AKE round trip",
+        "docs/status.md: ensemble_check NOT RUN; relax_structure and structure_energy server-only",
+        "web/skills/ion-gated-hinge-two-state, two-state-sequence-design, reading-switch-evidence, real-design-contract"
+      ],
+      "min_hits": 1,
+      "chars": 21958,
+      "listed": false
+    },
+    {
       "name": "place-and-assemble-parts",
-      "description": "Parts exist and the design is where they sit: `place`, a sweep against YOUR criterion (`find_placement` require), `merge_structures`, and joining two lobes into one chain (`link_lobes`).",
+      "description": "Parts exist and the design is where they sit: `place`, a sweep against YOUR criterion (`find_placement` require), `merge_structures`, and `link_lobes` (two lobes as one chain, or a lid mid-chain).",
       "triggers": [
         "find placement",
         "merge structures",
@@ -643,7 +814,10 @@
         "assemble the parts",
         "assembly from parts",
         "place the",
-        "rotor and stator"
+        "rotor and stator",
+        "attach a lid",
+        "insert a domain",
+        "mid-chain"
       ],
       "tools": [
         "place",
@@ -665,10 +839,11 @@
         "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
         "docs/status.md link_lobes",
         "owner chat 2026-12-02",
-        "owner chat 2026-11-30"
+        "owner chat 2026-11-30",
+        "4AKE chain A LID 122-159 re-inserted, 26 Dec 2026: junctions 3.79/3.81 A against the crystal's 3.794/3.812"
       ],
       "min_hits": 1,
-      "chars": 6254,
+      "chars": 6992,
       "listed": true
     },
     {
@@ -696,7 +871,7 @@
         "owner chat 2026-12-02"
       ],
       "min_hits": 1,
-      "chars": 11008,
+      "chars": 15698,
       "listed": false
     },
     {
@@ -1122,6 +1297,60 @@
       "listed": false
     },
     {
+      "name": "segment-stability",
+      "description": "Which part of a chain gives way first: `segment_stability`, and what it is not.",
+      "triggers": [
+        "lid",
+        "metastable",
+        "marginally stable",
+        "which part is floppy",
+        "floppiest",
+        "soft segment",
+        "soft_segments",
+        "local unfolding",
+        "partial unfolding",
+        "breathing",
+        "dg_open",
+        "dG_open",
+        "hdx",
+        "hydrogen exchange",
+        "hydrogen-deuterium exchange",
+        "protection factor",
+        "segment_stability",
+        "how stable is the lid",
+        "lid stability",
+        "is the lid marginally stable",
+        "which loop opens first",
+        "where will it fray",
+        "cooperativity",
+        "folding unit",
+        "opens first",
+        "stability of a domain",
+        "flexible loop"
+      ],
+      "tools": [
+        "segment_stability",
+        "normal_modes",
+        "crop_structure",
+        "predict_structure",
+        "switch_evidence",
+        "ensemble_check",
+        "conformational_shift",
+        "record_note"
+      ],
+      "evidence": [
+        "web/src/core/opening.js: a COREX-style partial-unfolding ensemble (Hilser & Freire, JMB 1996) plus a contact model; its two entropy coefficients are calibrated by tools/calibrate_opening.mjs against ubiquitin's measured unfolding free energy and against ubiquitin being 95% native at room temperature, and its three surface and entropy constants are taken from the literature and not fitted here",
+        "tools/check.mjs: both models put ubiquitin's C-terminal tail as the least protected part of the molecule, which is what every hydrogen-exchange study of ubiquitin reports and nobody here chose",
+        "probe over 4AKE and 1AKE, 26 Dec 2026: soft_segments over the whole chain found adenylate kinase's mobile LID unaided in both states (14.1 and 16.1 kcal/mol) and the LID's folding units were the cheapest in the molecule to open on their own, 12.2 and 16.1 against 30-49 for the core helices",
+        "re-measured through this tool, 26 Dec 2026: 4AKE's LID 118-167 cropped into its own file returns global_dG -14.7 with native_fraction 0.000 and native_is_minimum false, so the run is refused and no lid stability is reported",
+        "the same probe: it finds the LID and MISSES the NMP domain, which is also mobile; one known lid of two",
+        "tools/check_segment_stability.mjs: the published or measured mobile region of every cached curated pair, run through the tool, with the misses printed"
+      ],
+      "min_hits": 1,
+      "chars": 5241,
+      "listed": true
+    },
+    {
       "name": "sequence-and-site-checks",
       "description": "A backbone exists: sequence it (`fold_design`, sequencer, tie), judge a pocket (`score_site`) or an interface (`predict_structure`), dock existing parts (`dock_structures`); what each number is not.",
       "triggers": [
@@ -1187,6 +1416,71 @@
       "listed": false
     },
     {
+      "name": "soften-a-lid-interface",
+      "description": "A mobile lid stuck shut on a rigid binder, or one that never closes: loosen the lid-base interface one dial at a time, by a polar substitution or by truncating the lid's far end.",
+      "triggers": [
+        "lid",
+        "mobile lid",
+        "metastable lid",
+        "lid closes",
+        "lid opens",
+        "lid stuck",
+        "stuck shut",
+        "always closed",
+        "never closes",
+        "locked shut",
+        "too tight",
+        "too loose",
+        "hinge too tight",
+        "soften",
+        "loosen",
+        "weaken the interface",
+        "interface strength",
+        "tune the interface",
+        "truncate",
+        "truncation series",
+        "shorten the helix",
+        "trim the lid",
+        "hydrophobic to polar",
+        "polar mutation",
+        "buried hydrophobic",
+        "unstick",
+        "on-rate",
+        "faster binding",
+        "slow switching",
+        "conformational equilibrium",
+        "induced fit",
+        "ligand bridges",
+        "marginally stable domain",
+        "one sided design",
+        "attach a lid"
+      ],
+      "tools": [
+        "soften_interface",
+        "measure_interface",
+        "mutate_residue",
+        "crop_structure",
+        "strip_ligand",
+        "measure_structure",
+        "normal_modes",
+        "compare_states",
+        "stereochemistry",
+        "ensemble_check",
+        "predict_structure",
+        "record_note",
+        "load_skill"
+      ],
+      "evidence": [
+        "Chang & Polizzi, bioRxiv preprint 10.64898/2026.08.03.742366 (read 26 Dec 2026): the Met93->Glu substitution and the 0/8/11/14-residue C-terminal truncation series of circularly-permuted d6.4",
+        "docs/lid-softening-dial.md: what soften_interface measures, on which structures, and what is unvalidated",
+        "tools/check_agent.mjs section 'soften_interface': calmodulin 1CLL's two lobes bury 0 A^2, ubiquitin's tail dials 1961 -> 443 A^2 over the paper's four rungs",
+        "RCSB 9NZE (exatecan-bound EPIC, released): a C-terminal truncation of its last helix hits the ligand shell at 11 residues, which is the problem the preprint solved by circular permutation"
+      ],
+      "min_hits": 1,
+      "chars": 4954,
+      "listed": true
+    },
+    {
       "name": "stall-recovery-and-unattended",
       "description": "A campaign about to stop or stopped: a refused preflight, a prose-only turn with budget left, a long job, a call with no answer, a resume, a person who has left. Try the sibling route, resume from the record.",
       "triggers": [
@@ -1235,25 +1529,27 @@
     },
     {
       "name": "tool-manuals-design-reference",
-      "description": "The long form of the tool descriptions for fold_design, predict_structure, score_site, dock_structures and site_competition, word for word as they stood on 19 Dec 2026.",
+      "description": "The long form of the tool descriptions for fold_design, predict_structure, score_site, dock_structures and site_competition, word for word as they stood on 19 Dec 2026, plus the fastdesign manual, which was written here and has never been in the prompt.",
       "triggers": [],
       "tools": [
         "dock_structures",
+        "fastdesign",
         "fold_design",
         "predict_structure",
         "score_site",
         "site_competition"
       ],
       "evidence": [
-        "proteincad/agent_tools.py as it stood on 19 Dec 2026 (moved here, not rewritten)"
+        "proteincad/agent_tools.py as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/rosetta-fastdesign.md: the 18 timed FastDesign runs of 26 Dec 2026 that every number in the fastdesign manual comes from"
       ],
       "min_hits": 1,
-      "chars": 18484,
+      "chars": 21717,
       "listed": false
     },
     {
       "name": "tool-manuals-motion-reference",
-      "description": "The long form of the tool descriptions for find_placement, link_lobes, merge_structures, normal_modes and scan_status as they stood on 19 Dec 2026, and for scan_landscape as it stood on 24 Dec 2026. Word for word, moved here and not rewritten.",
+      "description": "The long form of the tool descriptions for find_placement, link_lobes, merge_structures, normal_modes and scan_status as they stood on 19 Dec 2026, for scan_landscape as it stood on 24 Dec 2026, and for soften_interface, written here on 27 Dec 2026 and never in the prompt. Word for word, moved here and not rewritten.",
       "triggers": [],
       "tools": [
         "find_placement",
@@ -1261,22 +1557,26 @@
         "merge_structures",
         "normal_modes",
         "scan_landscape",
-        "scan_status"
+        "scan_status",
+        "soften_interface",
+        "mutate_residue"
       ],
       "evidence": [
-        "proteincad/agent_tools.py as it stood on 19 and 24 Dec 2026 (moved here, not rewritten)"
+        "proteincad/agent_tools.py as it stood on 19 and 24 Dec 2026 (moved here, not rewritten)",
+        "docs/lid-softening-dial.md, for soften_interface: what it measures, on which structures, and what is unvalidated"
       ],
       "min_hits": 1,
-      "chars": 18232,
+      "chars": 21067,
       "listed": false
     },
     {
       "name": "tool-manuals-shift-reference",
-      "description": "The long form of the tool descriptions for other_states, conformational_shift and shift_frame, word for word as they stood on 24 Dec 2026, the day they were written.",
+      "description": "The long form of the tool descriptions for other_states, conformational_shift and shift_frame, word for word as they stood on 24 Dec 2026, the day they were written, and for segment_stability as it stood on 27 Dec 2026.",
       "triggers": [],
       "tools": [
         "conformational_shift",
         "other_states",
+        "segment_stability",
         "shift_frame"
       ],
       "evidence": [
@@ -1284,7 +1584,7 @@
         "docs/conformational-shift.md -- what the feature is and the four things it is not"
       ],
       "min_hits": 1,
-      "chars": 4924,
+      "chars": 7971,
       "listed": false
     },
     {
@@ -1335,6 +1635,7 @@
         "bistable",
         "metamorphic",
         "dynamicmpnn",
+        "multi-state inverse folding",
         "changes shape",
         "change shape",
         "shape depends",

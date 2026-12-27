@@ -1,9 +1,9 @@
 ---
 name: tool-manuals-motion-reference
-description: The long form of the tool descriptions for find_placement, link_lobes, merge_structures, normal_modes and scan_status as they stood on 19 Dec 2026, and for scan_landscape as it stood on 24 Dec 2026. Word for word, moved here and not rewritten.
+description: The long form of the tool descriptions for find_placement, link_lobes, merge_structures, normal_modes and scan_status as they stood on 19 Dec 2026, for scan_landscape as it stood on 24 Dec 2026, and for soften_interface, written here on 27 Dec 2026 and never in the prompt. Word for word, moved here and not rewritten.
 listed: false
-uses_tools: [find_placement, link_lobes, merge_structures, normal_modes, scan_landscape, scan_status]
-evidence: ["proteincad/agent_tools.py as it stood on 19 and 24 Dec 2026 (moved here, not rewritten)"]
+uses_tools: [find_placement, link_lobes, merge_structures, normal_modes, scan_landscape, scan_status, soften_interface, mutate_residue]
+evidence: ["proteincad/agent_tools.py as it stood on 19 and 24 Dec 2026 (moved here, not rewritten)", "docs/lid-softening-dial.md, for soften_interface: what it measures, on which structures, and what is unvalidated"]
 ---
 TOOL: find_placement
 
@@ -311,3 +311,52 @@ point; that is what makes the result an energy comparable with a published
 ddG rather than another reading of the steric wall, and it is why it costs
 10-60 s per point instead of under one. A geometric scan cannot establish
 rotational dynamics on its own, and should not be described as if it had.
+
+TOOL: soften_interface
+
+How hard a mobile lid is stuck to the part it rests on, as a series of
+variants rather than one number.
+
+A PROXY FOR INTERFACE STRENGTH AND NOTHING ELSE. It does NOT predict an
+on-rate, a Kd, a ddG, or that anything opens, closes or switches; no method
+here predicts kinetics. The only claim these numbers carry is an ORDER between
+variants of one design measured the same way. The work this dial comes from
+measured on-rates on a bench; this measures surface area on a file.
+
+It reads ONE conformation: the open state is not measured and `segment` is not
+shown to be mobile. If you need the open state, strip the ligand, predict the
+apo sequence and compare -- that is a different question and a GPU one.
+
+WHAT IT MEASURES. Buried surface area between the two parts, by Shrake and
+Rupley with a 1.4 A probe, heavy atoms only, as A(segment) + A(base) - A(both)
+-- the area lost on both sides, with `buried_area_per_side` as half of it.
+Then the atom pairs within `cutoff`, and how many apolar side chains the base
+buries past `min_buried_side_chain`. The ligand, the ions and the waters take
+no part in the surface, so the area is the APO lid-base interface: the one a
+bound ligand would bridge. Residues within `skip_adjacent` of the cut in the
+same chain are left out of the base entirely, because the peptide bond joining
+a lid to its base buries area that is the chain continuing, not the lid
+resting on anything.
+
+HOW TO READ THE SERIES. Rung 0 is the structure as it stands and everything
+else is read against it (`fraction_of_untruncated`). Buried area near zero
+means the two parts do not touch in this conformation -- stop, there is no
+interface here to soften. Two rungs with identical buried area mean the cut
+has run past the end of the interface: they are not different variants of it,
+and cutting deeper buys nothing.
+
+THE TWO DIALS. A truncation is modelled by DELETING atoms: the residues that
+remain keep the coordinates the file gave them, nothing relaxes and no side
+chain is re-placed, and a short helix that would really just unfold reads as a
+smaller interface instead. A substitution is not modelled at all, only
+located: `softening_candidates` ranks apolar positions by how much side chain
+the base buries at each, which is where the grease is, and says nothing about
+what a polar residue there would cost. Run `mutate_residue` with `scan` at the
+top one next -- free, and it says whether a polar side chain even places on
+that backbone.
+
+A rung that would cut into residues within `ligand_shell` of the ligand is
+refused by row and names them. The fix is not `allow_cut_into_ligand_shell`:
+it is to move the terminus, by circular permutation or by cutting the other
+end, and to re-run the dial on that model. A truncation into the binding site
+is a different binder, not a looser lid.

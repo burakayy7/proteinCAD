@@ -201,6 +201,26 @@ def modes(text: str, *, name: str = "structure.pdb", chains=None, count: int = 6
                 iterations=iterations, parts=parts, hinge=hinge)
 
 
+def segment_stability(text: str, *, name: str = "structure.pdb", chain=None, segment=None,
+                      max_open=None, max_units=None, partitions=None,
+                      residual_limit=None) -> dict:
+    """dG_open along one chain, and for a segment of it named as a lid.
+
+    Nothing is defaulted, coerced or range-checked here. The core owns every
+    refusal -- the residual that says the truncation failed, the segment that
+    is too short, the chain that is not there -- because a limit applied on
+    this side would be a refusal the Python agent makes and the browser agent
+    does not, over the same request.
+    """
+    request: dict = {}
+    for key, value in (("chain", chain), ("segment", segment), ("max_open", max_open),
+                       ("max_units", max_units), ("partitions", partitions),
+                       ("residual_limit", residual_limit)):
+        if value not in (None, ""):
+            request[key] = value
+    return call("segment_stability", structure={"text": text, "name": name}, **request)
+
+
 def architecture(text: str, *, split, against=None, name: str = "structure.pdb") -> dict:
     """Are two parts of one structure separate lobes, or one interdigitated body?"""
     return call("measure", structure={"text": text, "name": name}, split=split,
@@ -332,14 +352,47 @@ def interface(text: str, *, between, and_, name: str = "structure.pdb",
     return call("interface", **request)
 
 
+def soften_interface(text: str, *, segment, base, name: str = "structure.pdb",
+                     ligand=None, truncate=None, truncate_from=None, cutoff=None,
+                     skip_adjacent=None, ligand_shell=None,
+                     allow_cut_into_ligand_shell=None, min_buried_side_chain=None,
+                     limit=None) -> dict:
+    """A ranked series for how hard a mobile segment is stuck to its base.
+
+    Nothing is defaulted or validated here. Every default and every refusal
+    belongs to the core, because the browser agent calls the same action
+    directly: a check made on this side would give the Python agent a refusal
+    the page does not make, over the same request. `coupling_plan` above is
+    arranged the same way and for the same reason.
+    """
+    request: dict = {"structure": {"text": text, "name": name},
+                     "segment": segment, "base": base}
+    for key, value in (("ligand", ligand), ("truncate", truncate),
+                       ("truncate_from", truncate_from), ("cutoff", cutoff),
+                       ("skip_adjacent", skip_adjacent), ("ligand_shell", ligand_shell),
+                       ("allow_cut_into_ligand_shell", allow_cut_into_ligand_shell),
+                       ("min_buried_side_chain", min_buried_side_chain), ("limit", limit)):
+        # `False` is a value here -- it is what `allow_cut_into_ligand_shell`
+        # usually is -- so only absence is dropped.
+        if value is not None and value != "":
+            request[key] = value
+    return call("soften_interface", **request)
+
+
 def merge(parts: list) -> dict:
     """Several structures into one frame, each placed where it is told."""
     return call("merge", parts=parts)
 
 
-def link_lobes(lobes: list, *, length=None) -> dict:
-    """Two lobes as one chain with room for a linker, and whether the linker can reach."""
-    return call("link_lobes", lobes=lobes, length=length)
+def link_lobes(lobes: list, *, length=None, insert_after=None,
+               allow_cut_in_structure=None) -> dict:
+    """Two lobes as one chain with room for a linker, and whether the linker can reach.
+
+    `insert_after` puts the second lobe INTO the first after that residue, with a
+    linker at each end, instead of after its C terminus. Absent, nothing changes.
+    """
+    return call("link_lobes", lobes=lobes, length=length, insert_after=insert_after,
+                allow_cut_in_structure=allow_cut_in_structure)
 
 
 # --------------------------------------------- known conformational shifts

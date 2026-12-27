@@ -1,9 +1,9 @@
 ---
 name: place-and-assemble-parts
-description: Parts exist and the design is where they sit: `place`, a sweep against YOUR criterion (`find_placement` require), `merge_structures`, and joining two lobes into one chain (`link_lobes`).
-triggers: ["find placement", "merge structures", "link lobes", "two lobes", "one chain", "linker between", "stator", "arrange the parts", "assemble the parts", "assembly from parts", "place the", "rotor and stator"]
+description: Parts exist and the design is where they sit: `place`, a sweep against YOUR criterion (`find_placement` require), `merge_structures`, and `link_lobes` (two lobes as one chain, or a lid mid-chain).
+triggers: ["find placement", "merge structures", "link lobes", "two lobes", "one chain", "linker between", "stator", "arrange the parts", "assemble the parts", "assembly from parts", "place the", "rotor and stator", "attach a lid", "insert a domain", "mid-chain"]
 uses_tools: [place, find_placement, merge_structures, link_lobes, measure_interface, measure_structure, assembly_axis, crop_structure, strip_ligand, assemble_complex, fold_design, score_site, submit_design, load_skill]
-evidence: ["web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)", "docs/status.md link_lobes", "owner chat 2026-12-02", "owner chat 2026-11-30"]
+evidence: ["web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)", "docs/status.md link_lobes", "owner chat 2026-12-02", "owner chat 2026-11-30", "4AKE chain A LID 122-159 re-inserted, 26 Dec 2026: junctions 3.79/3.81 A against the crystal's 3.794/3.812"]
 min_hits: 1
 ---
 WHEN: parts exist (designed apart, or from an earlier campaign) and the design is where they sit, or two lobes have to become one chain. No design run can put a part somewhere: `submit_design` builds a chain against something and `symmetry` samples a symmetric set; neither answers "the stator 28 A out from the axle, at 40 degrees, 8 A up".
@@ -25,5 +25,9 @@ LINK: `link_lobes` is the tool; do not build the contig by hand
 - `dry_run: true` first: free; writes the lobes file, returns `gap` (alpha-carbon distance between the attachments; n residues span at most (n+1) x 3.8 A), `shortest_length`, `comfortable_length`, the contig and the numbering: measure the lobes then (`measure_structure` `split`/`against`) and choose the length. A `length` under the shortest is refused with those numbers. Left out, `length` is the shortest spanning at most 80% of its reach: a number from the geometry, not a measured optimum; say so. `gap.tight` = a nearly straight chain.
 - It keeps the numbers: the room is exactly the linker, so the design comes back as sent (lobe one A1-74, linker A75-86, lobe two A87-152); `numbering` and each lobe's `offset` turn a number from its own file into the current one. ONE chain with both lobes as the atoms they went in with, nothing moved (`assemble_complex` writes it; each design's `metrics` has `held` and `built`). One linker length per job. A ligand or ion in a lobe is not carried (`not_carried`); a lobe with a gap in its own numbering, and lobes that overlap, are refused. The real run is a GPU job and needs approval.
 - Then `fold_design` on the job: the lobes are held at their sequences and only the linker is designed. A linker that came back is a backbone: not shown to fold, to hold the lobes where you placed them, or to leave them free to move. Say that. Several different proteins in one assembly: `tie_groups`, not `tie`.
+
+INSERT A LID MID-CHAIN: `link_lobes` with `insert_after`
+- A lid over a pocket cannot hang off a terminus. `insert_after: "A121"` (a residue of the FIRST lobe) cuts the body there and puts the second lobe in with a linker at EACH end. `attach` is not used. `length` is one number or `[n1, n2]`; left out, each junction takes its own gap's. Two `junctions` replace `gap`; `numbering` is `body_1`, `linker_1`, `segment`, `linker_2`, `body_2`.
+- Also refused: a cut inside ONE helix or strand (`allow_cut_in_structure: true` overrides), a junction out of reach, the segment overlapping the body (`segment_fit`), a junction residue within 4.5 A of a ligand. The body may have ONE hole, at the insertion point. The 4AKE check: the reference.
 
 LONG FORM: `load_skill` place-and-assemble-parts-reference is the full text this was cut from.

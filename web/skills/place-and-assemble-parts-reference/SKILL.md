@@ -106,6 +106,79 @@ not `tie`. A C8 axle inside a C4 rotor is two proteins; `tie` would demand one
 sequence across all twelve chains and no tie at all returns twelve different
 ones. One group per component gives two, each a proper homo-oligomer.
 
+INSERTING A SEGMENT INTO THE MIDDLE OF A CHAIN: `link_lobes` with `insert_after`
+
+Everything above joins the end of one lobe to the start of another, which is
+what a chain is. A lid that has to sit over a pocket in the middle of a binder
+cannot be hung off a terminus, and until this was added the tool refused any
+attachment that was not a chain end. `insert_after` is the other arrangement:
+
+    link_lobes lobes: [{file: "binder.pdb"}, {file: "lid.pdb"}]
+               insert_after: "A121"
+
+The FIRST lobe is the held body and `insert_after` is one of its residues: the
+body is cut after that residue, the second lobe goes in, and a linker is built
+at EACH end. The contig that comes out is still one linear chain on one input
+chain -- `A1-121/3-3/A125-162/3-3/A166-220` -- so nothing about the job itself
+is new. Chang & Polizzi (bioRxiv 10.64898/2026.08.03.742366) joined a de novo
+lid to a rigid binder with a flexible (GGS)n linker, n = 4-7; the sequence is
+`fold_design`'s to choose and not this tool's, which builds a backbone.
+
+`attach` is not used with it and is refused if given: the segment is joined at
+both of its own ends, and `insert_after` is the one place the body is cut.
+`length` is one number for both linkers or `[n1, n2]`, one each; left out, each
+junction takes its own length from its own gap, and the two gaps are usually
+different. The reach arithmetic ((n + 1) x 3.8 A) runs at BOTH junctions, and
+the reply carries two `junctions` in place of `gap`, each with `joins`,
+`distance`, `shortest_length`, `comfortable_length` and `share_of_reach`.
+
+FOUR REFUSALS the end-to-end mode has no use for:
+
+  - THE ELEMENT. A cut between two residues of ONE helix or ONE strand breaks
+    that element in two, and nothing holds the halves in register. The refusal
+    names the element and its extent and offers the two loop ends either side of
+    it. The deposited HELIX and SHEET records are used where a file has them and
+    a compact DSSP where it does not. `allow_cut_in_structure: true` does it
+    anyway, which is a thing to say out loud if you use it.
+  - THE REACH, at each junction separately, with that junction's numbers.
+  - THE CLASH. The segment against the held body: heavy-atom pairs closer than
+    2.5 A, refused over 0.1 a pair per atom of the segment -- `merge_structures`'
+    own count and its own threshold, measured over the segment alone because a
+    small segment buried in a big body is a small fraction of the whole
+    assembly's atoms and can pass the assembly's count while being inside it.
+    The four residues the two linkers join are not counted: a linker's ends are
+    meant to be close to what they join. `segment_fit` carries the number even
+    when it passes.
+  - THE SITE. A junction residue within 4.5 A of a ligand or an ion is part of
+    that site, and the residues next to it are about to be built by a model that
+    holds no ligand. Insert further away, or `strip_ligand` first if the ligand
+    is not what the site is for.
+
+THE HOLE. The held body may have exactly ONE gap in its numbering and it has to
+be at the insertion point -- a loop already cut out to make room. Every other
+gap is refused as before, because RFdiffusion reads a contig across a gap as
+though the two sides were bonded. `crop_structure` cannot make that hole: a crop
+keeps everything between the ends of a span, so a body in two pieces is two
+crops put back together with `merge_structures` and `as_chain`.
+
+WHAT COMES BACK. `numbering` is `body_1`, `linker_1`, `segment`, `linker_2`,
+`body_2`. `lobes` is the three written parts in chain order, each with `role`,
+`original`, `numbered` and `offset` (add it to a number in that part's own file
+to get the number it has now). `cut` says which residue was cut after, which one
+follows, and how many were already missing. `inserted_into` is the residue. None
+of it says that the segment folds where it was put, that either linker closes,
+or that the lid will open: it is geometry, and a GPU job still has to build it.
+
+CHECKED AGAINST A PROTEIN NOBODY HERE CHOSE. Adenylate kinase 4AKE chain A, whose
+LID is residues 122-159 (Beckstein et al. 2009, Figure 1, as recorded in
+web/data/known-states.json). Cut the lid out, put it back with `insert_after`
+A121, and the two junctions come back 3.79 and 3.81 A, which are the crystal's
+own CA-CA bonds across them (3.794 and 3.812 measured in the deposited file);
+`shortest_length` is 1 at both, the floor this tool can express, against a true
+0 residues between the attachment points; and the segment clashes with the body
+at 0 pairs. Putting a lid back into the protein it came from has to reproduce
+that protein's geometry, or the tool is wrong.
+
 PLACING A PART
 
 No design run can put a part somewhere. `submit_design` builds a chain against

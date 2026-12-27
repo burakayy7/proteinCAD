@@ -754,8 +754,15 @@ section('the playbooks, in the page, the same as on the server');
     async (path) => JSON.parse(readFileSync(join(root, 'web', path), 'utf8')),
     async (path) => readFileSync(join(root, 'web', path), 'utf8'));
   check('and the playbooks are back once the switch is gone', skills.names().length >= 8);
+  // The ceiling is a budget, not a measurement: every playbook's description is
+  // a line every turn pays for. Re-baselined 5,300 -> 6,000 characters on 27 Dec
+  // 2026, once, with the same number in tools/check_agent.py (see the note there):
+  // three agents had each raised it for their own playbook, and merged the list
+  // measured 5,599 with 40 playbooks. The ceiling is that plus the two playbooks
+  // already queued (`fastdesign`, `metastable-lid`) and no more; a playbook after
+  // those should take its room out of the descriptions rather than move it again.
   check('the list in the prompt stays small (about 4 characters a token)',
-        skills.indexText().length <= 5300, `${skills.indexText().length} characters`);
+        skills.indexText().length <= 6000, `${skills.indexText().length} characters`);
   check('and lists no reference: a playbook names the long form it came from',
         !/-reference`/.test(skills.indexText().replace(/A playbook that is not enough[^\n]*/, ''))
           && skills.names().some((n) => n.endsWith('-reference')));
@@ -1658,8 +1665,10 @@ section('relax and energy cannot be run out here, and the page says so');
   const campaign = await freshCampaign();
   const context = contextFor(campaign);
   const long = [...tools.TOOLS.values()].filter((t) => t.cost === 'long').map((t) => t.name);
-  check('the two tools are in the table as the long kind',
-        long.join(',') === 'relax_structure,structure_energy', long.join(', '));
+  // `fastdesign` joined them on 27 Dec 2026: the same kind of cost (minutes of somebody's
+  // own computer, never money) with a different engine. Its own section is below.
+  check('the three tools are in the table as the long kind',
+        long.join(',') === 'relax_structure,structure_energy,fastdesign', long.join(', '));
   check('and the long kind is not the money kind: the gate that asks about spending is not theirs',
         !long.some((name) => [...tools.TOOLS.values()].find((t) => t.name === name).cost === 'gpu'));
   for (const [name, args] of [
@@ -1684,6 +1693,81 @@ section('relax and energy cannot be run out here, and the page says so');
   }
   check('the page does not ask for approval of a long run it cannot make',
         tools.costOf(context, 'relax_structure', { file: 'ring.pdb', max_minutes: 30 }) === 'long');
+}
+
+/* ------------------------------------------- Rosetta FastDesign is the server's
+
+   `fastdesign` is PyRosetta on a CPU: a 1.5 GB compiled extension, so a tab cannot
+   reach it however it is installed. It is in this agent's table because the tool list
+   is ONE list exported from the Python, and out here it refuses by name.
+
+   The install command in that refusal is lifted out of proteincad/rosetta_design.py
+   and compared, because the two agents must not tell somebody two different ways to
+   install the same thing -- and because a refusal that names no way out is a tool the
+   model retries. There is no browser stand-in for a design, which is the other half
+   of what the refusal has to say: a sequence invented out here would read exactly
+   like one Rosetta chose.                                                           */
+
+section('fastdesign runs on the server, and the page says so');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign);
+  const entry = TABLE.tools.find((t) => t.name === 'fastdesign');
+  check('fastdesign is exported, as the long kind, and the page has a body',
+        Boolean(entry) && entry.cost === 'long' && tools.TOOLS.has('fastdesign'),
+        entry && entry.cost);
+  check('a file and the positions to design are both required',
+        entry.parameters.required.join(',') === 'file,designable');
+  check('the four position sets and the three settings are what it takes, and no others',
+        Object.keys(entry.parameters.properties).join(',')
+          === 'file,designable,held,repack_only,coordinate_constrain,chain,cycles,accept_long',
+        Object.keys(entry.parameters.properties).join(','));
+  const manual = MANUAL(entry);
+  check('the description says the score drop is the relax, with the numbers that show it',
+        /-251 and -301 REU/.test(entry.description)
+        && /no design at all/.test(entry.description));
+  check('and that ref2015 is not a free energy, a Kd or a ddG',
+        /not a free energy, not a Kd, not a ddG/.test(entry.description));
+  check('and that nothing in it predicts switching, and the sequence is unvalidated',
+        /predicts switching/.test(entry.description)
+        && /unvalidated until a fold check/.test(entry.description));
+  check('the long form is in the design manual, with the constraint measurement in it',
+        /2\.494 A unconstrained, 0\.135 A constrained/.test(manual)
+        && /fixed_max_chi_change` is 0\.0 degrees/.test(manual));
+  check('and the manual says what holding POSITION needs, which `held` does not do',
+        /builds coordinates along the fold tree/.test(manual));
+
+  // The refusal, with the approval already given: still not a thing a browser can run.
+  const args = { file: 'ring.pdb', designable: 'A:11' };
+  context.approved = new Set([tools.approvalKey('fastdesign', args)]);
+  let refused = null;
+  try { await tools.runTool(context, 'fastdesign', args); } catch (error) { refused = error; }
+  check('it is refused as unreachable from a browser, not asked about',
+        refused instanceof tools.ToolError && !(refused instanceof tools.NeedsApproval)
+        && refused.message.includes('web browser'), refused && refused.message.slice(0, 50));
+  check('and as unreachable rather than uninstalled, which is a different problem',
+        refused.message.includes('not a matter of it being uninstalled'));
+  check('it names where this runs instead',
+        refused.message.includes('python3 -m proteincad'));
+  // Word for word: the command comes out of the Python module, not out of this file.
+  // Adjacent string literals joined first: Python wraps a long sentence across lines,
+  // so a phrase can be split between two quoted pieces of the same sentence.
+  const designPy = readFileSync(join(root, 'proteincad/rosetta_design.py'), 'utf8')
+    .replace(/"\s*\n\s*"/g, '');
+  const command = (designPy.match(/is one command: (`[^`]+`)/) || [])[1];
+  check('and the install command is word for word the one the Python module gives',
+        Boolean(command) && refused.message.includes(command), command);
+  check('both agents say no sequence comes back while it is absent',
+        designPy.includes('no sequence is returned')
+        && refused.message.includes('no sequence is returned'));
+  check('and nothing is put in its place, geometric or otherwise',
+        refused.message.includes('Nothing was designed')
+        && refused.message.includes('do not put a geometric'));
+  check('it says what this browser CAN do towards the same end',
+        ['soften_interface', 'segment_stability', 'fold_design']
+          .every((name) => refused.message.includes(name) && tools.TOOLS.has(name)));
+  check('the page does not ask for approval of a long run it cannot make',
+        tools.costOf(context, 'fastdesign', args) === 'long');
 }
 
 section('the GPU cannot be driven by hand out here');
@@ -3975,6 +4059,216 @@ section('scoring a site goes through the browser agent too');
   catch (error) { refused = error.message; }
   check('and a real run over it is refused, not queued', /placeholder/.test(refused)
         && api.sent.filter(([step]) => step === 'submit').length === queuedBefore, refused.slice(0, 80));
+
+  /* ------------------------------- a segment inserted into the MIDDLE of a chain
+   *
+   * Calmodulin's own central linker, 65-92, put back between the two lobes it
+   * joins. The body with a hole in it is made the only way it can be -- the two
+   * lobes merged as one chain, because a crop keeps everything between the ends
+   * of a span -- and what the junctions have to come back as is the crystal's own
+   * CA-CA bond across each of them. Same numbers as the Python agent's
+   * test_link_lobes, because it is the same arithmetic over the same fixture.
+   */
+  await campaign.writeFile('middle.pdb', piece(65, 92));
+  const twoLobes = await tools.runTool(context, 'merge_structures', {
+    parts: [{ file: 'lobe-n.pdb', as_chain: 'A' }, { file: 'lobe-c.pdb', as_chain: 'A' }],
+    name: 'two-lobes.pdb',
+  });
+  check('the body with a hole in it is two lobes as one chain, A1-60 and A101-155',
+        twoLobes.chains.A.ranges.join(',') === 'A1-60,A101-155' && twoLobes.fit.clashes === 0,
+        JSON.stringify(twoLobes.chains));
+  // The whole fixture, calciums and all, for the site refusal; and a body with a
+  // second hole in it, which is still refused.
+  await campaign.writeFile('cam.pdb', cam);
+  await campaign.writeFile('holey-body.pdb', (await campaign.readFile('two-lobes.pdb'))
+    .split('\n').filter((line) => !(line.startsWith('ATOM')
+      && Number(line.slice(22, 26)) >= 30 && Number(line.slice(22, 26)) <= 33)).join('\n'));
+  const put = await tools.runTool(context, 'link_lobes', {
+    lobes: [{ file: 'two-lobes.pdb' }, { file: 'middle.pdb' }],
+    insert_after: 60, dry_run: true,
+  });
+  check('the lid goes in mid-chain, and the contig is one linear chain with two builds',
+        put.contigs === 'A1-60/3-3/A64-91/3-3/A95-149' && put.inserted_into === 'A60',
+        put.contigs);
+  check('both junctions are measured, and each is the crystal\'s own CA-CA bond',
+        put.junctions.length === 2
+        && put.junctions.map((j) => j.distance).join(',') === '3.84,3.8'
+        && put.junctions.map((j) => j.joins).join(' | ') === 'A60 to A65 | A92 to A101'
+        && put.junctions.every((j) => j.shortest_length === 1 && j.length === 3),
+        JSON.stringify(put.junctions.map((j) => [j.joins, j.distance, j.shortest_length])));
+  check('the numbering names all five pieces, and the room is exactly the two linkers',
+        JSON.stringify(put.numbering) === JSON.stringify({
+          body_1: 'A1-60', linker_1: 'A61-63', segment: 'A64-91',
+          linker_2: 'A92-94', body_2: 'A95-149' })
+        && put.lengths.join(',') === '3,3' && put.length === 6 && put.residues === 149,
+        JSON.stringify(put.numbering));
+  check('and each written part says where it came from and how to convert a number',
+        put.lobes.map((l) => `${l.original}->${l.numbered}@${l.offset}`).join(' ')
+        === 'A1-60->A1-60@0 A65-92->A64-91@-1 A101-155->A95-149@-6',
+        put.lobes.map((l) => l.offset).join(','));
+  check('the segment\'s clash with the body is counted without the junction residues',
+        put.segment_fit.clashes === 1 && put.segment_fit.segment_atoms === 218
+        && put.segment_fit.clashes_per_atom === 0.005, JSON.stringify(put.segment_fit));
+  const back = residuesOf(await campaign.readFile(put.file));
+  check('the file it wrote is one chain of all three parts, nothing in either linker\'s room',
+        back.length === 143 && back[59] === 60 && back[60] === 64 && back[87] === 91
+        && back[88] === 95 && back[back.length - 1] === 149,
+        `${back.length} residues, ${back[59]}/${back[60]} and ${back[87]}/${back[88]}`);
+
+  for (const [label, given, expected] of [
+    ['`attach` alongside `insert_after`',
+     { lobes: [{ file: 'two-lobes.pdb', attach: 60 }, { file: 'middle.pdb' }], insert_after: 60 },
+     /`attach` is the chain end a linker joins[\s\S]*`insert_after` alone/],
+    ['a cut between two residues of one helix',
+     { lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb', shift: [60, 0, 0] }], insert_after: 10 },
+     /A10 and A11 are both in the same helix \(A5-19, 15 residues\)[\s\S]*A19 or A4 instead[\s\S]*allow_cut_in_structure/],
+    ['a junction too short to reach',
+     { lobes: [{ file: 'two-lobes.pdb' }, { file: 'middle.pdb', shift: [30, 0, 0] }],
+       insert_after: 60, length: 1 },
+     /the first linker's attachment points \(A60 to A65\) are 29\.7 A apart[\s\S]*shortest that can span them is 7/],
+    ['a segment that is inside the body',
+     { lobes: [{ file: 'two-lobes.pdb' }, { file: 'lobe-n.pdb' }], insert_after: 60 },
+     /the segment is inside the held body: \d+ atom pairs closer than 2\.5 A[\s\S]*more than 0\.1 is an overlap/],
+    ['an insertion that cuts a calcium site',
+     { lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb' }], insert_after: 22 },
+     /A22, which the first linker joins, is 2\.5 A from CA A149 -- inside 4\.5 A[\s\S]*strip_ligand/],
+    ['`insert_after` at the last residue of the body',
+     { lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb' }], insert_after: 147 },
+     /which is the last residue of the held body, so this is not an insertion/],
+    ['`insert_after` naming a residue the body has not got',
+     { lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb' }], insert_after: 900 },
+     /has no residue 900 in chain A; it runs 4-147/],
+    ['`insert_after` spelled as something else',
+     { lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb' }], insert_after: 'the long loop' },
+     /`insert_after` is one residue of the held body, like 121 or A121/],
+    ['`insert_after` naming the wrong chain',
+     { lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb' }], insert_after: 'B22' },
+     /names chain B, and the held body is chain A/],
+    ['a second hole in the held body',
+     { lobes: [{ file: 'holey-body.pdb' }, { file: 'middle.pdb' }], insert_after: 60 },
+     /is missing residues 30-33 of chain A[\s\S]*bonded/],
+  ]) {
+    let said = '';
+    try { await tools.runTool(context, 'link_lobes', { ...given, dry_run: true }); }
+    catch (error) { said = error instanceof tools.ToolError ? error.message : `threw ${error.message}`; }
+    check(`${label} is refused as a sentence`, expected.test(said), said.slice(0, 140));
+  }
+
+  const forced = await tools.runTool(context, 'link_lobes', {
+    lobes: [{ file: 'cam.pdb' }, { file: 'middle.pdb', shift: [60, 0, 0] }],
+    insert_after: 10, allow_cut_in_structure: true, dry_run: true,
+  });
+  check('and `allow_cut_in_structure` cuts the helix anyway, saying where it did it',
+        forced.cut.after === 'A10' && forced.cut.element.before === 'helix'
+        && forced.cut.element.after === 'helix' && forced.cut.removed === 0,
+        JSON.stringify(forced.cut));
+  const pair = await tools.runTool(context, 'link_lobes', {
+    lobes: [{ file: 'two-lobes.pdb' }, { file: 'middle.pdb' }],
+    insert_after: 'A60', length: [4, 7], dry_run: true,
+  });
+  check('a length for each junction is taken, and A60 names the same residue as 60',
+        pair.contigs === 'A1-60/4-4/A65-92/7-7/A100-154' && pair.lengths.join(',') === '4,7',
+        pair.contigs);
+
+  // The acceptance chain the playbook runs after a link: the written file read
+  // back by the tools that judge it, and the spec a real run would send.
+  const geometry = await tools.runTool(context, 'measure_structure',
+                                       { file: put.file, split: 'chain A and resi 64-91' });
+  check('the written file reads back as one chain, and the segment reads as a lobe of it',
+        geometry.residues === 143 && geometry.architecture
+        && /lobe|body/.test(JSON.stringify(geometry.architecture)),
+        `${geometry.residues} residues; ${JSON.stringify(geometry.architecture).slice(0, 90)}`);
+  const stereo = await tools.runTool(context, 'stereochemistry', { file: put.file });
+  check('and through the repo\'s own van der Waals overlap check, not this tool\'s',
+        typeof stereo.overlaps.count === 'number' && stereo.overlaps.count === 20,
+        `${stereo.overlaps.count} overlaps, worst ${stereo.overlaps.worst[0].distance} A `
+        + `at ${stereo.overlaps.worst[0].atoms.join('/')}`);
+  const built = await tools.runTool(context, 'build_spec', {
+    file: put.file, mode: 'motif', site: 'polymer', contigs: put.contigs,
+    length_min: put.residues, length_max: put.residues,
+  });
+  check('and the five-field contig validates as a motif spec, unchanged',
+        JSON.stringify(built).includes(put.contigs), put.contigs);
+
+  // --------------------------------------------- the same thing, on 4AKE
+  // A protein nobody here chose, with a lid whose boundaries are published:
+  // adenylate kinase, LID 122-159 (Beckstein et al. 2009, web/data/known-states.json).
+  // Cut it out, put it back, and the junctions have to be the crystal's own.
+  const ake = join(root, 'data/cache/4ake.cif');
+  if (!existsSync(ake)) {
+    console.log('       4ake.cif is not in data/cache, so the lid round trip is not run.');
+    console.log('       curl -o data/cache/4ake.cif https://files.rcsb.org/download/4AKE.cif');
+  } else {
+    await campaign.writeFile('4ake.cif', readFileSync(ake, 'utf8'));
+    const lid = await tools.runTool(context, 'crop_structure', {
+      file: '4ake.cif', site: 'chain A and resi 122-159', radius: 0.5, name: 'ak-lid.pdb' });
+    const core = [];
+    for (const [span, out] of [['1-121', 'ak-core-n.pdb'], ['160-214', 'ak-core-c.pdb']]) {
+      core.push((await tools.runTool(context, 'crop_structure', {
+        file: '4ake.cif', site: `chain A and resi ${span}`, radius: 0.5, name: out })).file);
+    }
+    const akBody = await tools.runTool(context, 'merge_structures', {
+      parts: core.map((file) => ({ file, as_chain: 'A' })), name: 'ak-body.pdb' });
+    check('4AKE: the lid is 38 residues and the body is the core in two pieces',
+          lid.residues === 38 && akBody.chains.A.ranges.join(',') === 'A1-121,A201-255',
+          `${lid.residues} / ${JSON.stringify(akBody.chains.A.ranges)}`);
+    const relinked = await tools.runTool(context, 'link_lobes', {
+      lobes: [{ file: 'ak-body.pdb' }, { file: 'ak-lid.pdb' }],
+      insert_after: 'A121', dry_run: true });
+    check('and putting it back reproduces the crystal\'s own junctions, to the hundredth',
+          relinked.junctions.map((j) => j.distance).join(',') === '3.79,3.81'
+          && relinked.junctions.every((j) => j.shortest_length === 1),
+          JSON.stringify(relinked.junctions.map((j) => [j.joins, j.distance])));
+    check('with the lid clear of the core everywhere but the two junctions',
+          relinked.segment_fit.clashes === 0 && relinked.segment_fit.segment_atoms === 290
+          && relinked.fit.clashes === 8, JSON.stringify(relinked.segment_fit));
+    check('and the contig keeps the core whole and builds only the two linkers',
+          relinked.contigs === 'A1-121/3-3/A125-162/3-3/A166-220'
+          && relinked.residues === 220, relinked.contigs);
+    // The strongest form of the round trip: every atom of the core and the lid
+    // comes back, in order, with the same name and in the same place. A
+    // renumbering is allowed; a moved atom is not.
+    const atomsOf = (text) => text.split('\n').filter((line) => line.startsWith('ATOM'))
+      .map((line) => [line.slice(12, 16).trim(), line.slice(17, 20).trim(),
+                      Number(line.slice(30, 38)), Number(line.slice(38, 46)),
+                      Number(line.slice(46, 54))]);
+    const went = [...atomsOf(await campaign.readFile('ak-core-n.pdb')),
+                  ...atomsOf(await campaign.readFile('ak-lid.pdb')),
+                  ...atomsOf(await campaign.readFile('ak-core-c.pdb'))];
+    const came = atomsOf(await campaign.readFile(relinked.file));
+    const moved = went.length === came.length
+      ? went.filter(([name, resn, x, y, z], k) => came[k][0] !== name || came[k][1] !== resn
+          || Math.hypot(x - came[k][2], y - came[k][3], z - came[k][4]) > 0.0005).length
+      : -1;
+    check('and every atom of the core and the lid comes back where it was, unmoved',
+          went.length === 1656 && came.length === 1656 && moved === 0,
+          `${went.length} atoms in, ${came.length} out, ${moved} moved or renamed`);
+    let cutInStrand = '';
+    try {
+      await tools.runTool(context, 'link_lobes', {
+        lobes: [{ file: '4ake.cif', chains: 'A' }, { file: 'ak-lid.pdb', shift: [40, 0, 0] }],
+        insert_after: 124, dry_run: true });
+    } catch (error) { cutInStrand = error.message; }
+    check('4AKE: a cut inside the 123-126 strand is refused, naming it and the loop ends',
+          /A124 and A125 are both in the same strand \(A123-126, 4 residues\)/.test(cutInStrand)
+          && /A126 or A122 instead/.test(cutInStrand), cutInStrand.slice(0, 120));
+  }
+
+  // One implementation, two agents, so both suites have to be held to the SAME
+  // numbers off the same fixture. The browser half is the block above; this
+  // reads the Python half and looks for each of them in it. A re-baseline on one
+  // side alone is what this notices -- the kind of drift the two-agent contract
+  // exists to stop.
+  const pythonChecks = readFileSync(join(root, 'tools/check_agent.py'), 'utf8');
+  const shared = ['A1-60/3-3/A64-91/3-3/A95-149', 'A1-60/4-4/A65-92/7-7/A100-154',
+                  'A1-121/3-3/A125-162/3-3/A166-220', '[3.84, 3.8]', '[3.79, 3.81]',
+                  'A5-19, 15 residues', 'A123-126, 4 residues', '2.5 A from CA A149',
+                  '(A60 to A65) are 29.7 A apart', '2217 atom pairs closer than 2.5 A',
+                  '"segment_atoms"] == 218', '"segment_atoms"] == 290',
+                  'atoms in, {len(came)} out'];
+  const missing = shared.filter((s) => !pythonChecks.includes(s));
+  check('the Python agent is held to the same insertion numbers, off the same fixture',
+        missing.length === 0, missing.join(' | '));
 }
 
 /**
@@ -5618,6 +5912,376 @@ section('stereochemistry: the same request through both agents');
   check('both verdicts end on no canonical backend having answered',
         /No canonical backend answered/.test(pageVerdict)
         && /No canonical backend answered/.test(serverVerdict));
+}
+
+
+/* ------------------------------------ segment stability, through the tool surface
+
+   `segment_stability` is a wire onto `web/src/core/opening.js`, whose two models
+   tools/check.mjs already holds to an answer nobody here chose -- ubiquitin's
+   C-terminal tail is the least protected part of the molecule in every
+   hydrogen-exchange study. What is checked here is the agents' half: the schema
+   the model is handed, the keys the page hand-writes, the two refusals that stop
+   a reply, and whether one request comes back identical from both agents.
+
+   The lid validation -- the published or measured mobile region of every curated
+   pair, and whether `soft_segments` lands on it -- is a script of its own,
+   tools/check_segment_stability.mjs, because it needs data/cache and minutes. */
+
+section('segment_stability: the tool both agents are handed');
+{
+  const entry = TABLE.tools.find((t) => t.name === 'segment_stability');
+  check('segment_stability is exported, costs cpu rather than a card, and the page has a body',
+        entry && entry.cost === 'cpu' && tools.TOOLS.has('segment_stability'),
+        entry && entry.cost);
+  check('only the file is required: every setting has a default and is echoed back',
+        entry.parameters.required.join(',') === 'file');
+  check('the settings are the ones the action range-checks, and no others',
+        Object.keys(entry.parameters.properties).join(',')
+          === 'file,chain,segment,max_open,max_units,partitions,residual_limit',
+        Object.keys(entry.parameters.properties).join(','));
+  const manual = MANUAL(entry);
+  check('the description tells the model that running it on the segment ALONE is the wrong '
+        + 'move, with the numbers that say so',
+        /never runs it and never reports one/.test(manual)
+        && /native_fraction 0\.000/.test(manual), manual.slice(0, 0));
+  check('and that there is no population, no Kd and no rate in it',
+        /No open\/closed population, no Kd, no rate, no barrier/.test(manual));
+  check('and that a bare backbone from an engine is not something to run it on',
+        /bare backbone/.test(manual) && /poly-glycine/.test(manual));
+  check('and that a segment which does not come out soft has not been shown to be rigid',
+        /misses the NMP domain/.test(manual));
+  check('and that the ensemble only sees the residues it is given',
+        /sees ONLY the residues it is given/.test(manual));
+  check('the playbook tells the model the tool exists and when to reach for it',
+        /`segment_stability`/.test(SKILL_TEXT['segment-stability'] || ''));
+
+  // The caveat the tool reports is opening.js's own paragraph, exported from
+  // there rather than retyped at this end. This is the drift check: edit the
+  // comment without editing the constant and it fails.
+  const opening = await import('../web/src/core/opening.js');
+  const source = readFileSync(join(root, 'web/src/core/opening.js'), 'utf8');
+  const prose = source.split('\n').filter((line) => line.startsWith('// '))
+    .map((line) => line.slice(3)).join(' ').replace(/\s+/g, ' ');
+  check('the caveat both agents report is still the comment it was copied from, word for word',
+        prose.includes(opening.RANKING_CAVEAT),
+        opening.RANKING_CAVEAT.slice(0, 48));
+  check('and it is the sentence about trusting the ranking before the value',
+        /trust "this helix is the floppiest thing in the domain" well before/
+          .test(opening.RANKING_CAVEAT));
+}
+
+section('segment_stability: the same request through both agents');
+{
+  const campaign = await freshCampaign('find the floppiest part of a protein');
+  const context = contextFor(campaign, fakeApi());
+  const ubq = readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8');
+  // A piece of the same protein, cropped out: the shape this model must refuse.
+  const piece = core.ACTIONS.crop({ structure: { text: ubq, name: '1ubq.pdb' },
+    site: 'chain A and resi 1-40', radius: 0 }).pdb;
+  const files = { '1ubq.pdb': ubq, 'piece.pdb': piece };
+  for (const [name, text] of Object.entries(files)) await campaign.writeFile(name, text);
+
+  const args = { file: '1ubq.pdb', segment: 'chain A and resi 71-76' };
+  const browser = await tools.runTool(context, 'segment_stability', args);
+  // The known answer, and nothing in the request told it where to look.
+  check('the softest run in ubiquitin is its C-terminal tail, found unaided',
+        browser.soft_segments[0].from === 73 && browser.soft_segments[0].to === 76,
+        browser.soft_segments.map((run) => `${run.chain}${run.from}-${run.to}@${run.mean}`)
+          .join(', '));
+  check('and the tail named as a segment comes back inside it, below the plateau',
+        browser.segment.in_soft_segments.length === 1
+        && browser.segment.attached < browser.segment.plateau,
+        `${browser.segment.attached} of ${browser.segment.plateau}`);
+  check('the segment block carries no stability of its own: that number does not exist',
+        browser.segment.global_dG === undefined
+        && /No lid stability/.test(browser.not_computed[0]),
+        Object.keys(browser.segment).join(','));
+  check('the reply carries the model\u2019s own caveat and what it did not compute',
+        /trust "this helix is the floppiest/.test(browser.caveat)
+        && browser.not_computed.length >= 5);
+
+  const { execFileSync } = await import('node:child_process');
+  const driver = 'import json, sys\n'
+    + 'sys.path.insert(0, ".")\n'
+    + 'from proteincad import agent_tools\n'
+    + 'class Named:\n'
+    + '    def __init__(self, there): self.there = there\n'
+    + '    def is_file(self): return self.there\n'
+    + 'class Bag:\n'
+    + '    def __init__(self, files): self.files = files\n'
+    + '    def file_path(self, n): return Named(n in self.files)\n'
+    + '    def read_file(self, n): return self.files[n]\n'
+    + '    def write_file(self, n, t): self.files[n] = t; return n\n'
+    + 'sent = json.load(sys.stdin)\n'
+    + 'context = agent_tools.ToolContext(config=None, jobs=None, scans=None,\n'
+    + '                                  campaign=Bag(sent["files"]))\n'
+    + 'try:\n'
+    + '    print(json.dumps(agent_tools.run_tool(context, "segment_stability", sent["args"])))\n'
+    + 'except agent_tools.ToolError as error:\n'
+    + '    print(json.dumps({"refused": str(error)}))\n';
+  const throughPython = (sent) => JSON.parse(execFileSync(
+    'python3', ['-c', driver], { cwd: root, encoding: 'utf8',
+      input: JSON.stringify({ files, args: sent }), maxBuffer: 64 * 1024 * 1024 }));
+
+  const python = throughPython(args);
+  const drift = [];
+  const compare = (a, b, path) => {
+    const left = a === undefined ? 'absent' : (a === null ? 'null' : typeof a);
+    const right = b === undefined ? 'absent' : (b === null ? 'null' : typeof b);
+    if (left !== right) { drift.push(`${path}: ${left} / ${right}`); return; }
+    if (Array.isArray(a) !== Array.isArray(b)) { drift.push(`${path}: array / not`); return; }
+    if (a && typeof a === 'object') {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        compare(a[key], b[key], `${path}.${key}`);
+      }
+      return;
+    }
+    if (a !== b) drift.push(`${path}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`);
+  };
+  compare(browser, python, 'reply');
+  check('TWO AGENTS, ONE CONTRACT: every number comes back identical from both',
+        drift.length === 0, drift.slice(0, 4).join(' | '));
+
+  // And every refusal, because a refusal that differs between the two agents is
+  // a tool that behaves differently. Both sides raise all of these from the
+  // same action, which is the point: there is one copy of each sentence.
+  const refusals = [
+    ['the truncation did not hold', { file: '1ubq.pdb', residual_limit: 0 },
+      /did not converge: residual is/],
+    ['the model does not hold the structure folded', { file: 'piece.pdb' },
+      /does not hold this structure folded/],
+    ['the segment is two residues', { file: '1ubq.pdb', segment: 'chain A and resi 75-76' },
+      /A dG_open of one or two residues is noise/],
+    ['there is no such chain', { file: '1ubq.pdb', chain: 'Z' }, /has no chain Z/],
+    ['max_open is out of range', { file: '1ubq.pdb', max_open: 9 }, /it runs from 1 to 5/],
+  ];
+  for (const [what, sent, expected] of refusals) {
+    let browserSaid = '';
+    try { await tools.runTool(context, 'segment_stability', sent); }
+    catch (error) { browserSaid = error.message; }
+    const pythonSaid = throughPython(sent).refused || '';
+    check(`and the refusal is word for word the same when ${what}`,
+          browserSaid.length > 40 && browserSaid === pythonSaid && expected.test(browserSaid),
+          `${browserSaid.slice(0, 50)} / ${pythonSaid.slice(0, 50)}`);
+  }
+}
+
+
+/* -------------------------------------------------------- the lid-softening dial
+
+   `soften_interface`: buried area, contacts and buried hydrophobics between a mobile
+   segment and the base it rests on, as a series over truncations of the segment. Both
+   agents call ONE action, so the two cannot answer differently -- which is what the
+   second section here holds them to, numbers and refusal text alike.
+
+   Two of the numbers below are ground truth rather than regression values. Calmodulin
+   1CLL is the extended dumbbell: its two lobes genuinely do not touch, and a dial that
+   reported an interface between them would be measuring its own input. Ubiquitin's
+   C-terminal tail genuinely is packed against the body, and shortening it genuinely
+   takes area away.                                                                   */
+
+section('soften_interface: the tool both agents are handed');
+{
+  const entry = TABLE.tools.find((t) => t.name === 'soften_interface');
+  check('soften_interface is exported, and costs nothing',
+        entry && entry.cost === 'none', entry && entry.cost);
+  check('and the page has a body for it', tools.TOOLS.has('soften_interface'));
+  check('the file and the two parts are required; everything else has a default',
+        entry.parameters.required.join(',') === 'file,segment,base');
+  check('both dials the paper used are settable, and so is the keep-away distance',
+        ['truncate', 'truncate_from', 'ligand', 'ligand_shell', 'allow_cut_into_ligand_shell',
+          'min_buried_side_chain', 'cutoff', 'skip_adjacent', 'limit']
+          .every((key) => key in entry.parameters.properties));
+  check('the description says it is a proxy before it says anything it measures',
+        /PROXY FOR INTERFACE STRENGTH AND NOTHING ELSE/.test(MANUAL(entry)));
+  // These four are in the long manual rather than the prompt -- the description
+  // was condensed into `tool-manuals-motion-reference` to pay for the tool's
+  // place in the prompt at all -- so `MANUAL` is what is searched, and the
+  // spaces are `\s+` because the manual is wrapped text.
+  check('and refuses kinetics, Kd and ddG by name',
+        /does NOT predict an\s+on-rate, a Kd, a ddG/.test(MANUAL(entry))
+        && /no method\s+here predicts kinetics/.test(MANUAL(entry)));
+  check('and says the segment is not shown to be mobile and the open state is not read',
+        /the open state is not measured and `segment` is not\s+shown to be mobile/
+          .test(MANUAL(entry)));
+  check('and says a truncation deletes atoms rather than rebuilding anything',
+        /modelled by DELETING atoms/.test(MANUAL(entry))
+        && /nothing relaxes and no side\s+chain is re-placed/.test(MANUAL(entry)));
+  check('and says a substitution is located, not modelled, and names what to run next',
+        /substitution is not modelled at all, only\s+located/.test(MANUAL(entry))
+        && /mutate_residue` with `scan`/.test(MANUAL(entry)));
+  check('and the prompt itself keeps the proxy sentence, not only the manual',
+        /PROXY FOR INTERFACE STRENGTH AND NOTHING ELSE/.test(entry.description)
+        && /never an on-rate, a Kd, a ddG/.test(entry.description)
+        && /tool-manuals-motion-reference/.test(entry.description),
+        `${entry.description.length} characters in the prompt`);
+  check('the playbook tells the model the tool exists and what it may not conclude',
+        /soften_interface/.test(SKILL_TEXT['soften-a-lid-interface'])
+        && /NEVER/.test(SKILL_TEXT['soften-a-lid-interface']));
+}
+
+section('soften_interface: the same request through both agents, and two known answers');
+{
+  const campaign = await freshCampaign('soften a lid interface');
+  const context = contextFor(campaign, fakeApi());
+  const ubq = readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8');
+  const cam = readFileSync(join(root, 'tools/fixtures/calmodulin-1cll.pdb'), 'utf8');
+  await campaign.writeFile('1ubq.pdb', ubq);
+  await campaign.writeFile('cam.pdb', cam);
+
+  const { execFileSync } = await import('node:child_process');
+  const driver = 'import json, sys\n'
+    + 'sys.path.insert(0, ".")\n'
+    + 'from proteincad import agent_tools\n'
+    + 'class Named:\n'
+    + '    def __init__(self, there): self.there = there\n'
+    + '    def is_file(self): return self.there\n'
+    + 'class Bag:\n'
+    + '    def __init__(self, files): self.files = files\n'
+    + '    def file_path(self, n): return Named(n in self.files)\n'
+    + '    def read_file(self, n): return self.files[n]\n'
+    + '    def write_file(self, n, t): self.files[n] = t; return n\n'
+    + 'sent = json.load(sys.stdin)\n'
+    + 'context = agent_tools.ToolContext(config=None, jobs=None, scans=None,\n'
+    + '                                  campaign=Bag(sent["files"]))\n'
+    + 'try:\n'
+    + '    print(json.dumps(agent_tools.run_tool(context, "soften_interface", sent["args"])))\n'
+    + 'except agent_tools.ToolError as error:\n'
+    + '    print(json.dumps({"refused": str(error)}))\n';
+  const throughPython = (files, sent) => JSON.parse(execFileSync(
+    'python3', ['-c', driver], { cwd: root, encoding: 'utf8',
+      input: JSON.stringify({ files, args: sent }),
+      maxBuffer: 64 * 1024 * 1024 }));
+
+  const drift = [];
+  const compare = (a, b, path) => {
+    const left = a === undefined ? 'absent' : (a === null ? 'null' : typeof a);
+    const right = b === undefined ? 'absent' : (b === null ? 'null' : typeof b);
+    if (left !== right) { drift.push(`${path}: ${left} / ${right}`); return; }
+    if (a && typeof a === 'object') {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        compare(a[key], b[key], `${path}.${key}`);
+      }
+      return;
+    }
+    if (a !== b) drift.push(`${path}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`);
+  };
+
+  // Ubiquitin's C-terminal tail against its body. A real interface inside one
+  // chain, which is the shape a lid on a base has, and the only one of these
+  // fixtures with a tail long enough to take 14 residues off.
+  const tail = { file: '1ubq.pdb', segment: 'chain A and resi 60-76',
+                 base: 'chain A and resi 1-59' };
+  const browser = await tools.runTool(context, 'soften_interface', tail);
+  const python = throughPython({ '1ubq.pdb': ubq }, tail);
+  compare(browser, python, 'reply');
+  check('TWO AGENTS, ONE CONTRACT: every number and every word is identical in both',
+        drift.length === 0, drift.slice(0, 4).join(' | '));
+
+  const rung = (k) => browser.series.find((row) => row.removed === k);
+  check('the untruncated rung is always measured, and the series is the paper\u2019s',
+        browser.series.map((row) => row.removed).join(',') === '0,8,11,14'
+        && rung(0).buried_area === 1961.2,
+        String(rung(0).buried_area));
+  check('GROUND TRUTH: the tail really is packed against the body, mostly with grease',
+        rung(0).buried_area_apolar > rung(0).buried_area_polar
+        && rung(0).contacts_within_cutoff === 294 && rung(0).buried_hydrophobics === 6,
+        `${rung(0).buried_area_apolar} apolar, ${rung(0).contacts_within_cutoff} pairs, `
+        + `${rung(0).buried_hydrophobics} buried hydrophobics`);
+  check('GROUND TRUTH: taking the tail off takes the interface away, rung by rung',
+        rung(8).buried_area === 1204.4 && rung(11).buried_area === 694.9
+        && rung(14).buried_area === 442.8
+        && rung(8).fraction_of_untruncated === 0.614
+        && rung(14).fraction_of_untruncated === 0.226,
+        browser.series.map((row) => `${row.removed}:${row.buried_area}`).join(' '));
+  check('and the contacts and the buried hydrophobics fall with it',
+        rung(8).contacts_within_cutoff < rung(0).contacts_within_cutoff
+        && rung(14).contacts_within_cutoff < rung(11).contacts_within_cutoff
+        && rung(14).buried_hydrophobics <= rung(8).buried_hydrophobics,
+        browser.series.map((row) => `${row.removed}:${row.contacts_within_cutoff}`).join(' '));
+  check('the softening candidates are apolar side chains the base buries, biggest first',
+        browser.softening_candidates.length > 0
+        && browser.softening_candidates[0].residue === 'A69'
+        && browser.softening_candidates[0].name === 'LEU'
+        && browser.softening_candidates.every((row, i, all) => i === 0
+          || all[i - 1].side_chain_buried_by_the_base >= row.side_chain_buried_by_the_base),
+        browser.softening_candidates.map((r) => `${r.name}${r.residue}`).join(','));
+  // The measured rows must carry no energy, rate or affinity at all -- not a
+  // unit of one, not a field named for one -- and the sentences around them
+  // must say so in words. The second half is not decoration: a reply whose
+  // numbers are honest and whose prose is not is how a proxy gets quoted as a
+  // measurement.
+  check('and nothing in the measured rows is a rate, an energy or an affinity',
+        !/on-rate|kcal|\bKd\b|M-1|s-1|ddG|affinit|kinetic|energ/i
+          .test(JSON.stringify({ series: browser.series,
+                                 candidates: browser.softening_candidates })),
+        JSON.stringify(browser.series[0]).slice(0, 70));
+  check('and the prose refuses those four words by name',
+        /never a rate, a Kd or a ddG/.test(browser.verdict)
+        && /not a kinetics prediction/.test(browser.proxy)
+        && /not a Kd, not a ddG/.test(browser.proxy)
+        && /an ORDER between variants/.test(browser.proxy),
+        browser.verdict.slice(-60));
+  check('1UBQ has no ligand, so the keep-away check is reported as not made',
+        browser.ligand.how === 'none'
+        && /no truncation could be checked for cutting into a binding site/
+          .test(browser.ligand.unchecked)
+        && /No ligand was found/.test(browser.verdict));
+
+  // Calmodulin 1CLL: two lobes on an extended central helix. They do not touch.
+  const lobes = { file: 'cam.pdb', segment: 'chain A and resi 1-75',
+                  base: 'chain A and resi 82-146' };
+  const camPage = await tools.runTool(context, 'soften_interface', lobes);
+  const camServer = throughPython({ 'cam.pdb': cam }, lobes);
+  const camDrift = [];
+  compare(camPage, camServer, 'reply');
+  for (const line of drift.splice(0)) camDrift.push(line);
+  check('and the same holds for a second structure, refusals included',
+        camDrift.length === 0, camDrift.slice(0, 4).join(' | '));
+  check('GROUND TRUTH: 1CLL\u2019s two lobes bury nothing of each other, and it says so',
+        camPage.series[0].buried_area === 0 && camPage.series[0].contacts_within_cutoff === 0
+        && /bury nothing of each other, so there is no interface here to soften/
+          .test(camPage.verdict),
+        `${camPage.series[0].buried_area} A^2, ${camPage.series[0].contacts_within_cutoff} pairs`);
+  const cut = camPage.series.find((row) => row.removed === 11);
+  check('a truncation that would cut into the calcium\u2019s own shell is refused by row',
+        Boolean(cut.refused) && cut.buried_area === undefined
+        && cut.cuts_into_the_ligand_shell.includes('A67'),
+        JSON.stringify(cut.cuts_into_the_ligand_shell));
+  check('REFUSED IN THE SAME WORDS: the page and the server send one string, not two',
+        cut.refused === camServer.series.find((row) => row.removed === 11).refused
+        && /changes the binding site rather than the interface/.test(cut.refused)
+        && /allow_cut_into_ligand_shell/.test(cut.refused),
+        cut.refused.slice(0, 70));
+  const allowed = await tools.runTool(context, 'soften_interface',
+                                      { ...lobes, allow_cut_into_ligand_shell: true });
+  check('and measuring it anyway is possible, and still flagged as cutting into the site',
+        allowed.series.find((row) => row.removed === 11).refused === undefined
+        && allowed.series.find((row) => row.removed === 11)
+          .cuts_into_the_ligand_shell.includes('A67'));
+
+  for (const [label, args, wanted] of [
+    ['two parts that overlap', { file: '1ubq.pdb', segment: 'resi 50-76', base: 'resi 1-59' },
+     /in both `segment` and `base`/],
+    ['a segment of one residue', { file: '1ubq.pdb', segment: 'resi 76', base: 'resi 1-59' },
+     /A lid that can be truncated is a stretch of chain, not a position/],
+    ['a truncation that is not a whole number',
+     { file: '1ubq.pdb', segment: 'resi 60-76', base: 'resi 1-59', truncate: [2.5] },
+     /whole numbers from 0 -- and 2.5 is not one of those/],
+    ['an end that is neither terminus',
+     { file: '1ubq.pdb', segment: 'resi 60-76', base: 'resi 1-59', truncate_from: 'middle' },
+     /`truncate_from` is "C" or "N"/],
+  ]) {
+    let fromPage = '';
+    try { await tools.runTool(context, 'soften_interface', args); } catch (error) {
+      fromPage = error.message;
+    }
+    const fromServer = throughPython({ '1ubq.pdb': ubq }, args).refused || '';
+    check(`${label} is refused, in the same words, by both`,
+          wanted.test(fromPage) && fromPage === fromServer,
+          `${fromPage.slice(0, 50)} / ${fromServer.slice(0, 50)}`);
+  }
 }
 
 

@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import assay_bridge, emdb, headless, mock_design, skills
+from . import assay_bridge, emdb, headless, mock_design, rosetta_design, skills
 from . import mutate as mutate_module
 from . import mutations as point_mutations
 from . import shift as shift_module
@@ -416,6 +416,13 @@ def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> N
     if name == "link_lobes":
         _refuse_link_before_asking(context, arguments)
         return
+    if name == "fastdesign":
+        # Certain and free: PyRosetta is installed or it is not, the positions are in
+        # the file or they are not, and the estimate is arithmetic that needs none of
+        # it. Nobody is asked to accept a quarter of an hour of their own laptop for a
+        # run that was going to be refused.
+        _refuse_fastdesign_before_asking(context, arguments)
+        return
     if name in ASSAY_TOOLS:
         # Certain and free: the repository is there or it is not, the file exists or
         # it does not, and the estimate is arithmetic. Nobody is asked to accept a
@@ -506,6 +513,8 @@ def approval_key(name: str, arguments: dict) -> str:
 def _why_approval(name: str, arguments: dict, context: ToolContext | None = None) -> str:
     if name in ASSAY_TOOLS and context is not None:
         return _assay_request_text(context, name, arguments)
+    if name == "fastdesign" and context is not None:
+        return _fastdesign_request_text(context, arguments)
     if name == "gpu_start":
         return "Starting the GPU instance costs money for as long as it runs."
     if name == "cpu_start":
@@ -5315,6 +5324,223 @@ def structure_energy(context: ToolContext, args: dict) -> dict:
     return {"file": source, **done, "reading": ASSAY_READING}
 
 
+# ----------------------------------------------------------- Rosetta FastDesign
+#
+# PyRosetta, on this computer's CPU, through `proteincad/rosetta_design.py`, which
+# owns the estimate, every refusal and the child process that can be killed at a
+# limit. Nothing is hosted: there is no worker kind and no route, so this tool is the
+# local build's alone and the page refuses it by name (web/src/agent/tools.js).
+#
+# Cost, and why it is declared the way it is. The work is minutes of THIS laptop and
+# never money, exactly like `relax_structure`: so it is the "long" kind, with
+# `free_when` making the common case -- a design the estimate puts under the owner's
+# fifteen-minute line -- need no click at all. `cost_of` can answer only with the
+# declared cost or "none", so a short run reads as free rather than as "cpu"; the
+# gate, which is the part that matters, is the same one the relax tools use.
+#
+# TWO gates, deliberately, and they are different questions. The module refuses a run
+# over the line unless `accept_long` is passed -- that is the model being made to show
+# the person an estimate -- and the agent's own gate then asks the person to approve
+# that particular call. Neither substitutes for the other, and the module's refusal is
+# raised above the gate so nobody is asked about a run that was never going to start.
+
+# The designed structure is written beside its source rather than over it: the input is
+# what every number in the reply is a difference against.
+def _designed_name(source: str) -> str:
+    return f"{source.rsplit('.', 1)[0]}-designed.pdb"
+
+
+# One seed, fixed, and not the model's to choose. PyRosetta's default is a random seed,
+# and a design nobody can reproduce is a design nobody can check; measured on 26 Dec
+# 2026, the same seed gives the same sequence and the same score to three decimals.
+FASTDESIGN_SEED = 7
+
+# Each of the four position sets takes the same two shapes: one spelling, or a list of
+# them. Written once, because four copies of a type is four places to disagree.
+_POSITION_LIST = {"anyOf": [{"type": "string"},
+                            {"type": "array", "items": {"type": "string"}}]}
+
+
+def _fastdesign_positions(text: str, value, what: str):
+    """One of the position sets, as the module wants it, from either language.
+
+    `A:44`, `A44`, `A:40-48`, `A:*` or a list of those is the module's own spelling and
+    is passed through untouched -- it is the only one that survives a ligand being
+    dropped, because it is the file's numbering and not Rosetta's. A selection
+    expression (`chain A and resi 40-48`) is resolved here through the same `select`
+    every other tool uses, so the agent does not have to learn a second language for
+    this one tool.
+    """
+    if value is None or value == "" or value == []:
+        return None
+    try:
+        rosetta_design.parse_positions(value)
+        return value
+    except rosetta_design.DesignError as error:
+        if not isinstance(value, str):
+            raise ToolError(f"`{what}`: {error}") from error
+        why = str(error)
+    try:
+        found = headless.select(text, value)
+    except HeadlessError as error:
+        # A value with a space in it was meant as a selection, so the selection
+        # language's own complaint ("nothing in this structure matches...") is the
+        # useful one. Anything else was meant as a position, and the module's
+        # complaint names the forms that work. Showing both would make the model
+        # choose which of two sentences was about its mistake.
+        raise ToolError(f"`{what}`: {error if ' ' in value.strip() else why}") from None
+    labels = list(found.get("labels") or [])
+    if found.get("truncated"):
+        raise ToolError(
+            f"`{what}` selected more than 400 residues, which is where `select` stops "
+            "listing them. Name them in the file's own numbering instead (`A:1-120`), "
+            "so that what is designed is what you asked for and not the first 400 of it.")
+    if not labels:
+        raise ToolError(f"`{what}`: nothing in this structure matches {value!r}.")
+    return labels
+
+
+def _fastdesign_numbers(context: ToolContext, args: dict):
+    """(file, text, chain, cycles, the sets, the estimate) for a call, or a refusal.
+
+    Everything that can be known without PyRosetta, so that a call which cannot work
+    is refused before the person is asked to accept anything.
+    """
+    file = _name(args.get("file"))
+    text = _text(context, file)
+    cycles = args.get("cycles", 1)
+    if isinstance(cycles, bool) or not isinstance(cycles, int) or not 1 <= cycles <= 10:
+        raise ToolError("`cycles` is a whole number from 1 to 10. Each one is four rounds of "
+                        f"pack-and-minimise; {cycles!r} is not a count of them. Three cost 5.4x "
+                        "one, measured, not 3x.")
+    chain = str(args.get("chain") or "")
+    # `held` is this tool's word and `fixed` is the module's; both are accepted, because
+    # a set named in an argument the tool ignored is a region that was not held at all.
+    sets = {
+        "designable": _fastdesign_positions(text, args.get("designable"), "designable"),
+        "repack_only": _fastdesign_positions(text, args.get("repack_only"), "repack_only"),
+        "fixed": _fastdesign_positions(text, args.get("held", args.get("fixed")), "held"),
+        "coordinate_constrain": _fastdesign_positions(
+            text, args.get("coordinate_constrain"), "coordinate_constrain"),
+    }
+    try:
+        found = rosetta_design.estimate(
+            text, designable=sets["designable"], repack_only=sets["repack_only"],
+            fixed=sets["fixed"], chain=chain, cycles=cycles)
+        # Can the springs be made? Asked here so that a typo in a held region is not
+        # found after somebody has approved a quarter of an hour of their laptop.
+        rosetta_design.constrained_positions(text, sets["coordinate_constrain"], chain)
+    except rosetta_design.DesignError as error:
+        raise ToolError(str(error)) from error
+    return file, text, chain, cycles, sets, found
+
+
+def _fastdesign_is_long(context: ToolContext, args: dict) -> bool:
+    return rosetta_design.needs_request(_fastdesign_numbers(context, args)[5])
+
+
+def _refuse_fastdesign_before_asking(context: ToolContext, args: dict) -> None:
+    """What is certain and free: no PyRosetta, a bad argument, or a run over the line.
+
+    The last one is the module's own sentence, from `over_the_line`, so the refusal the
+    person would have read after approving is the one the model reads instead.
+    """
+    ok, why = rosetta_design.available()
+    if not ok:
+        raise ToolError(why)
+    _, _, _, cycles, _, found = _fastdesign_numbers(context, args)
+    if rosetta_design.needs_request(found) and not args.get("accept_long"):
+        raise ToolError(rosetta_design.over_the_line(found, cycles))
+
+
+def _fastdesign_request_text(context: ToolContext, args: dict) -> str:
+    """What the person is shown when they are asked to accept a long design."""
+    try:
+        _, _, _, cycles, _, found = _fastdesign_numbers(context, args)
+    except ToolError as error:
+        return f"This runs Rosetta FastDesign on this computer, and cannot be sized: {error}"
+    return (f"This redesigns {found['designable_count']} position(s) of "
+            f"{_name(args.get('file'))} with Rosetta FastDesign on THIS computer's CPU, not "
+            f"on AWS: an estimated {found['minutes']:g} minutes "
+            f"({found['buried_count']} of the positions are buried, which is the expensive "
+            f"kind, over {cycles} cycle(s)). It is stopped if it is still going after "
+            f"{rosetta_design.CEILING_MINUTES} minutes, and nothing is returned for a run "
+            "that is stopped. A run this long heats a laptop and takes its memory. "
+            + ("This size was not measured, so the estimate is an extrapolation."
+               if not found["measured"] else
+               "The estimate sits above every run it was fitted to, by 1.0x to 3.9x, so it "
+               "is likely to take less."))
+
+
+@tool(
+    "fastdesign",
+    """Redesign chosen side chains with Rosetta FastDesign: PyRosetta over ref2015, on THIS computer's CPU. Writes the result as `<file>-designed.pdb`. `held` holds identity and torsions, `coordinate_constrain` holds position -- a pre-organised base kept still while a marginally stable lid is designed against it. Anything unnamed is repacked, not designed. Minutes.
+
+WHAT ITS NUMBERS DO NOT PROVE. The score drop is the relax, not the design: ubiquitin lands between -251 and -301 REU whether 3 positions are designed or all 76, repacking 76 side chains and minimising does that with no design at all. ref2015 is Rosetta Energy Units -- not a free energy, not a Kd, not a ddG -- comparable only as a difference between runs whose settings agree (`comparable_when`). Nothing here predicts switching: only the closed state is designed. A designed sequence is unvalidated until a fold check (`predict_structure`). `findings` says what was dropped (waters always).
+
+Refused by name, with the install command, where PyRosetta is absent. Over 15 estimated minutes it stops for the person and needs `accept_long`. Playbook `fastdesign`, manual `tool-manuals-design-reference`.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "A PDB file in the workspace"},
+            "designable": {
+                "description": "Positions that may change amino acid, in the FILE's "
+                               "numbering: `A:44`, `A:40-48`, `A:*`, a list of those, or a "
+                               "selection (`chain A and resi 40-48`).",
+                **_POSITION_LIST},
+            "held": {
+                "description": "Positions left alone: not designed, not repacked, backbone "
+                               "and chi not minimised. Holds identity and torsions, NOT "
+                               "coordinates (that is `coordinate_constrain`).",
+                **_POSITION_LIST},
+            "repack_only": {
+                "description": "Side chain re-placed, identity kept. Anything unnamed is "
+                               "already this.",
+                **_POSITION_LIST},
+            "coordinate_constrain": {
+                "description": "CA atoms sprung to where they started, so a pre-organised "
+                               "region stays put. `rmsd_constrained` says how far it went.",
+                **_POSITION_LIST},
+            "chain": {"type": "string",
+                      "description": "Which chain a bare residue number means."},
+            "cycles": {"type": "integer",
+                       "description": "FastDesign cycles, 1 to 10. Default 1. Three cost "
+                                      "5.4x one, not 3x."},
+            "accept_long": {"type": "boolean",
+                            "description": "Required over 15 estimated minutes, and only "
+                                           "after the person has seen the estimate; they are "
+                                           "then asked as well."},
+        },
+        "required": ["file", "designable"],
+    },
+    cost="long",
+    free_when=lambda context, args: not _fastdesign_is_long(context, args),
+)
+def fastdesign(context: ToolContext, args: dict) -> dict:
+    file, text, chain, cycles, sets, found = _fastdesign_numbers(context, args)
+    limit = (rosetta_design.CEILING_MINUTES if rosetta_design.needs_request(found)
+             else rosetta_design.DEFAULT_LIMIT_MINUTES)
+    out = _designed_name(file)
+    try:
+        # Always the child process: it is the only version that can be stopped at the
+        # limit, and the only one that can use another interpreter when this build's
+        # own Python has no PyRosetta wheel (PROTEINCAD_ROSETTA_PYTHON).
+        done = rosetta_design.fastdesign_isolated(
+            text, max_minutes=limit, designable=sets["designable"],
+            repack_only=sets["repack_only"], fixed=sets["fixed"],
+            coordinate_constrain=sets["coordinate_constrain"], chain=chain, cycles=cycles,
+            accept_long=bool(args.get("accept_long")), seed=FASTDESIGN_SEED)
+    except rosetta_design.DesignError as error:
+        raise ToolError(str(error)) from error
+    pdb = done.pop("pdb", "")
+    if not pdb.strip():
+        raise ToolError("the design finished but returned no structure, so there is nothing "
+                        "to save and nothing to check. Nothing was written.")
+    path = context.campaign.write_file(out, _carry(context, pdb, file))
+    return {"file": path.name, "from": file, "seed": FASTDESIGN_SEED,
+            "limit_minutes": float(limit), **done}
+
+
 @tool(
     "coupling_plan",
     """The experiment that would show a two-state ion design's binding and motion are ONE event, written down before there is anything to measure. Run it when about to report a two-state ion design, with the same `states` and `predictions` you gave `switch_evidence`, plus `ion`, `across`, `hold_still`. Free.
@@ -5713,6 +5939,71 @@ def normal_modes(context: ToolContext, args: dict) -> dict:
 
 
 @tool(
+    "segment_stability",
+    """Which stretch of a chain gives way first: dG_open per residue in kcal/mol, from a COREX-style partial-unfolding ensemble and a contact model (`web/src/core/opening.js`; dG_open is what hydrogen-deuterium exchange reports). Free, no GPU, seconds (3 s for 214 residues, 12 s for 1000). THE LID TOOL: on adenylate kinase `soft_segments` over the whole chain found the mobile LID unaided, open and closed.
+
+TRUST THE RANKING, NOT THE VALUE -- the reply's `caveat` is the model's own sentence about this and belongs in any report that quotes a number from here. `segment` (a selection -- the lid) adds `attached`: dG_open with the REST OF THE CHAIN PRESENT, and whether it sits below the global plateau (opens locally) or on it (a core element). The segment is never run alone: that gives a meaningless negative number, and a structure whose folded state fails the model's own check is refused.
+
+NOT computed (`not_computed` says it again): no lid stability free energy, open/closed population, Kd, rate, barrier or ligand term, and never evidence that something switches (that is `switch_evidence`). Name every chain packed against the lid in `chain`. A segment that does not come out soft has not been shown rigid: the NMP domain of adenylate kinase is missed. Not for a bare design backbone or for ranking two designs by absolute kcal/mol.
+
+Playbook `segment-stability`; the former full manual: `tool-manuals-shift-reference`.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "The workspace file to measure"},
+            "chain": {"description": "Which chain or chains to analyse. Default: the largest "
+                                     "protein chain. The ensemble's folded state is built "
+                                     "only from the residues analysed, so name the partners "
+                                     "too (`[\"A\", \"B\"]`) when the lid packs against "
+                                     "another chain.",
+                      "anyOf": [{"type": "string"},
+                                {"type": "array", "items": {"type": "string"}}]},
+            "segment": {"description": "The lid: a selection (`chain A and resi 118-167`) or "
+                                       "a list of residue labels (`[\"A118\", \"A119\"]`). At "
+                                       "least three residues of the chain being analysed. "
+                                       "Reported attached to that chain, never on its own.",
+                        "anyOf": [{"type": "string"},
+                                  {"type": "array", "items": {"type": "string"}}]},
+            "max_open": {"type": "integer",
+                         "description": "How many folding units may be open at once in the "
+                                        "states enumerated, 1 to 5. Default 3; 4 lets a lid "
+                                        "of several units come apart together and costs about "
+                                        "three times the time. `self_checks.residual` says "
+                                        "whether it was enough."},
+            "max_units": {"type": "integer",
+                          "description": "How many folding units the chain is cut into at "
+                                         "secondary-structure boundaries, 6 to 16. Default "
+                                         "14. Fewer units is a coarser answer and fewer "
+                                         "states; `open_alone` is reported per unit, so this "
+                                         "sets the resolution of the ranking."},
+            "partitions": {"type": "integer",
+                           "description": "How many shifted sets of unit boundaries to average "
+                                          "over, 1 to 7. Default 1. Above 1 a residue gets a "
+                                          "stability of its own rather than its unit's, at "
+                                          "that many times the time."},
+            "residual_limit": {"type": "number",
+                               "description": "How much of the ensemble may sit in the "
+                                              "outermost shell of states enumerated before "
+                                              "the run is refused as unconverged. Default "
+                                              "0.05, a convention, and echoed back."},
+        },
+        "required": ["file"],
+    },
+    cost="cpu",
+)
+def segment_stability(context: ToolContext, args: dict) -> dict:
+    name = _name(args.get("file"))
+    text = _text(context, name)
+    try:
+        return headless.segment_stability(
+            text, name=name, chain=args.get("chain"), segment=args.get("segment"),
+            max_open=args.get("max_open"), max_units=args.get("max_units"),
+            partitions=args.get("partitions"), residual_limit=args.get("residual_limit"))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
     "residue_geometry",
     """Where every residue sits in the frame a motor is described in: distance
 from the axis, angle round it, height along it, and the coordinates themselves.
@@ -5818,6 +6109,69 @@ def measure_interface(context: ToolContext, args: dict) -> dict:
 
 
 @tool(
+    "soften_interface",
+    """How hard a mobile lid is stuck to the part it rests on, as a SERIES of variants rather than one number. Free, instant. `segment` is the lid, `base` what it sits on (chains, a selection, or residue labels). Per rung -- the segment with 0, 8, 11 or 14 residues off its C-terminus (`truncate`) -- the buried area, contacts and buried hydrophobics left; plus `softening_candidates`, the apolar side chains the base buries, biggest first.
+A PROXY FOR INTERFACE STRENGTH AND NOTHING ELSE: an ORDER between variants of one design, never an on-rate, a Kd, a ddG or evidence that anything switches. It reads ONE conformation. Long form: `tool-manuals-motion-reference`.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "A structure in the workspace"},
+            "segment": {"description": "The mobile lid: chain ids, a selection like "
+                                       "`chain A and resi 88-120`, or residue labels",
+                        "anyOf": [{"type": "string"},
+                                  {"type": "array", "items": {"type": "string"}}]},
+            "base": {"description": "What it rests on, written the same way",
+                     "anyOf": [{"type": "string"},
+                               {"type": "array", "items": {"type": "string"}}]},
+            "ligand": {"description": "What the lid closes on, so a truncation stays clear of "
+                                      "it. Default: every ligand and ion in the file.",
+                       "anyOf": [{"type": "string"},
+                                 {"type": "array", "items": {"type": "string"}}]},
+            "truncate": {"description": "Residues to take off the segment's end, one rung each. "
+                                        "Default [0, 8, 11, 14]; 0 is always measured.",
+                         "anyOf": [{"type": "integer"},
+                                   {"type": "array", "items": {"type": "integer"}}]},
+            "truncate_from": {"type": "string", "enum": ["C", "N"],
+                              "description": "Which end they come off (default C)."},
+            "cutoff": {"type": "number",
+                       "description": "Contact distance, angstroms (default 4.5). Use 8 on a "
+                                      "bare backbone."},
+            "skip_adjacent": {"type": "integer",
+                              "description": "Residues either side of the cut left out of the "
+                                             "base (default 1): the peptide bond joining a lid "
+                                             "to its base is not an interface contact."},
+            "ligand_shell": {"type": "number",
+                             "description": "How close to the ligand a cut is refused "
+                                            "(default 4.5 A)."},
+            "allow_cut_into_ligand_shell": {
+                "type": "boolean",
+                "description": "Measure such a truncation anyway; it changes the binding site, "
+                               "not just the interface."},
+            "min_buried_side_chain": {
+                "type": "number",
+                "description": "Side-chain area the base must bury for a position to count "
+                               "(default 20 square angstroms)."},
+            "limit": {"type": "number", "description": "Rows per list. Default 20."},
+        },
+        "required": ["file", "segment", "base"],
+    },
+)
+def soften_interface(context: ToolContext, args: dict) -> dict:
+    name = _name(args.get("file"))
+    text = _text(context, name)
+    try:
+        return headless.soften_interface(
+            text, name=name, segment=args.get("segment"), base=args.get("base"),
+            ligand=args.get("ligand"), truncate=args.get("truncate"),
+            truncate_from=args.get("truncate_from"), cutoff=args.get("cutoff"),
+            skip_adjacent=args.get("skip_adjacent"), ligand_shell=args.get("ligand_shell"),
+            allow_cut_into_ligand_shell=args.get("allow_cut_into_ligand_shell"),
+            min_buried_side_chain=args.get("min_buried_side_chain"), limit=args.get("limit"))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
     "merge_structures",
     """Put several workspace files into ONE file, each placed where you say: how a machine is assembled from parts designed separately (an axle from one run, a ring from another). `parts`: each `{file, chains, turn, rise, shift, copies, axis, as_chain}`: `turn` degrees about the axis, `rise` and `shift` translations, `copies` written several times round the axis. The reply gives the chain ids each part ended up with (every later call names them) and the clash count.
 `as_chain: "A"` writes parts as ONE chain (two lobes for `link_lobes` or a linker diffusion): renumbered from 1, the next part at the next hundred; `linker_contig_example` gives the contig. Arrangement only: nothing docked, no interface designed until `fold_design`, nothing known about the site until `score_site`.
@@ -5907,10 +6261,12 @@ def merge_structures(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "link_lobes",
-    """Join two lobes with a linker diffused between them and get ONE chain back (RFdiffusion builds an output chain from one input chain, so two placed chains cannot be diffused between). Both lobes come back exactly as they went in, every atom, nothing moved. A GPU job needing approval, unless `dry_run: true` (free: writes the lobes file, returns `gap`, the contig and the numbering).
+    """Join two lobes with a linker diffused between them and get ONE chain back (one output chain comes from one input chain). Both lobes come back as they went in, every atom, nothing moved. A GPU job needing approval, unless `dry_run: true` (free: the file, `gap`, the contig, the numbering).
 
-`lobes`: two entries in the order the chain runs (the first's LAST residue joins the second's FIRST), each `{file, chains, attach, turn, rise, shift, axis}`; `attach` is checked, not chosen, and must be a chain end. `length` (the linker): a value under the shortest that can span the gap (n residues reach at most (n+1) x 3.8 A) is refused with the numbers; left out it is the shortest spanning at most 80% of its reach: a number from geometry, not a measured optimum. `num_designs`, `seed`, `options`, `runner`, `name`.
-Numbering is kept (lobe one, linker, lobe two); `numbering` and each lobe's `offset` convert a number from its own file. A ligand or ion in a lobe is not carried (`not_carried`). Then `fold_design` designs only the linker (lobes held): a linker that came back is a backbone, not shown to fold or to hold the lobes in place.
+`lobes`: two entries in the order the chain runs (the first's LAST residue joins the second's FIRST), each `{file, chains, attach, turn, rise, shift, axis}`; `attach` is checked, not chosen. `length` (the linker): under the shortest that can span the gap (n residues reach at most (n+1) x 3.8 A) is refused with the numbers; left out it is the shortest spanning at most 80% of its reach: a number from geometry, not a measured optimum.
+Numbering is kept; each lobe's `offset` converts a number from its own file. A ligand or ion in a lobe is not carried (`not_carried`). Then `fold_design` designs only the linker (lobes held); what came back is a backbone, not shown to fold or to hold the lobes in place.
+
+`insert_after` (a residue of the FIRST lobe) puts the second INSIDE it rather than after it -- a lid on a surface loop. Two junctions, a linker at each; four more refusals. See the playbook.
 
 Playbook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.""",
     {
@@ -5941,9 +6297,17 @@ Playbook `place-and-assemble-parts`; the former full manual: `tool-manuals-motio
                     "required": ["file"],
                 },
             },
-            "length": {"type": "integer",
-                       "description": "Linker residues, one number. Default: chosen from the "
-                                      "gap. Refused below the shortest that can reach."},
+            "length": {"description": "Linker residues; with `insert_after`, `[n1, n2]`. "
+                                      "Default: from the gap. Refused below the shortest "
+                                      "that reaches.",
+                       "anyOf": [{"type": "integer"},
+                                 {"type": "array", "items": {"type": "integer"}}]},
+            "insert_after": {"description": "A residue of the FIRST lobe; the second goes "
+                                            "in after it.",
+                             "anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "allow_cut_in_structure": {
+                "type": "boolean",
+                "description": "Insert where the cut is inside a helix or strand"},
             "num_designs": {"type": "integer", "description": "How many to generate"},
             "seed": {"type": "integer"},
             "options": {"type": "object",
@@ -5980,7 +6344,12 @@ def link_lobes(context: ToolContext, args: dict) -> dict:
         parts.append(part)
 
     try:
-        plan = headless.link_lobes(parts, length=args.get("length"))
+        # `insert_after` and `allow_cut_in_structure` are the insertion mode, and
+        # the core ignores them when they are absent: the one-junction path is
+        # byte for byte the one it was.
+        plan = headless.link_lobes(
+            parts, length=args.get("length"), insert_after=args.get("insert_after"),
+            allow_cut_in_structure=args.get("allow_cut_in_structure"))
     except HeadlessError as error:
         raise ToolError(str(error)) from error
 

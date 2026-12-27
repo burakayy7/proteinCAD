@@ -17,7 +17,7 @@ down here, so this page cannot silently fall behind the engines.
 
 | Component | Constant / where | Terms | Checked |
 |---|---|---|---|
-| **PyRosetta** (and Rosetta) | `ROSETTA_LICENCE` in `proteincad/landscape.py`; the `rosetta` row of `stereochemistry` (`proteincad/stereo.py`); `scan_landscape`'s energy backend; the RPXDock protocols that need it (`docs/rpxdock.md`). The sibling repo `simulations` has a `pyrosetta` engine too | Free for academic, non-profit and government use. Commercial use needs a **paid licence from the University of Washington (CoMotion)**, and fee-for-service work counts as commercial. Using it as a library inside another program does not remove the need, per a RosettaCommons forum post | read (pyrosetta.org page and a search summary of UW's page; UW's own text not read) |
+| **PyRosetta** (and Rosetta) | `ROSETTA_LICENCE` in `proteincad/landscape.py`; the `rosetta` row of `stereochemistry` (`proteincad/stereo.py`); `scan_landscape`'s energy backend; the RPXDock protocols that need it (`docs/rpxdock.md`); FastDesign (`proteincad/rosetta_design.py` and the `fastdesign` tool both agents are handed, 27 Dec 2026 -- local only, nothing hosted). The sibling repo `simulations` has a `pyrosetta` engine too | Free for academic, non-profit and government use. Commercial use needs a **paid licence from the University of Washington (CoMotion)**, and fee-for-service work counts as commercial. Using it as a library inside another program does not remove the need, per a RosettaCommons forum post | read (pyrosetta.org page and a search summary of UW's page; UW's own text not read) |
 | **ESM3 open weights** | `ESM3_LICENCE` in `proteincad/colab_worker.py`; the ESM3 engine | **Unresolved, treat as blocking until it is settled.** Our own notes (README, `colab_worker.py`) say EvolutionaryScale's licence is non-commercial; they were written earlier and were not re-checked until now. On 20 Dec 2026 the model card says only "This repository is under a MIT license", pointing at a repository `LICENSE.md` that is MIT, copyright 2026 Chan Zuckerberg Biohub. The card does not say the **weights** are MIT | card, plus the repository LICENSE.md read |
 
 Nothing else read so far restricts commercial use.
@@ -101,7 +101,8 @@ Nothing else read so far restricts commercial use.
 ## 5. The day proteinCAD is commercial
 
 1. **PyRosetta/Rosetta:** buy the UW licence, or remove the `rosetta` backend row, the landscape
-   energy, the RPXDock modes that need it, and the `simulations` `pyrosetta` engine.
+   energy, the RPXDock modes that need it, the `fastdesign` tool with
+   `proteincad/rosetta_design.py`, and the `simulations` `pyrosetta` engine.
 2. **ESM3:** read the weights' terms from EvolutionaryScale or Biohub directly and write the
    answer in section 1; do not rely on the card's one line.
 3. **willutil:** permission or removal.
