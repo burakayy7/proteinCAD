@@ -269,6 +269,17 @@ class Config:
     # interpreter and where `setup --only ligandmpnn` puts the checkpoints.
     ligandmpnn_python: str = ""
     ligandmpnn_weights: str = ""
+    # DynamicMPNN, for the `dynamicmpnn` runner. Unlike the two above there is
+    # NO default interpreter: its environment is python 3.10 with numpy 1 and
+    # cannot be any of the others, so empty means the runner is not offered.
+    dynamicmpnn_python: str = ""
+    dynamicmpnn_weights: str = ""
+    # ProDiT, for the `prodit` runner. Empty means the built-in paths, which is
+    # where `setup --only prodit` puts them. The checkout is the model code --
+    # upstream publish no package -- so there are three paths and not two.
+    prodit_python: str = ""
+    prodit_home: str = ""
+    prodit_weights: str = ""
 
     structure_dirs: list = field(default_factory=list)
 
@@ -381,6 +392,9 @@ def from_env(**overrides) -> Config:
         rfd3_weights=str(_env("RFD3_WEIGHTS", "")).strip(),
         ligandmpnn_python=str(_env("LIGANDMPNN_PYTHON", "")).strip(),
         ligandmpnn_weights=str(_env("LIGANDMPNN_WEIGHTS", "")).strip(),
+        prodit_python=str(_env("PRODIT_PYTHON", "")).strip(),
+        prodit_home=str(_env("PRODIT_HOME", "")).strip(),
+        prodit_weights=str(_env("PRODIT_WEIGHTS", "")).strip(),
         # On by default when this is a single-user server on loopback: following
         # a Colab tunnel to its new address is ordinary use there, and the risk
         # it carries -- pointing the server somewhere else -- needs something on

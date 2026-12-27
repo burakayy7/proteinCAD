@@ -38,6 +38,11 @@ deploy/aws/worker/build.sh weights esm3       # 5.5 GB; also proteina, rfdiffusi
                                               # rfdiffusion3, boltz1,
                                               # rpxdock_ilv_h, rpxdock_ailv_h
 deploy/aws/worker/build.sh weights ligandmpnn # 42 MB: four checkpoints, no image to build
+deploy/aws/worker/build.sh weights boltz2     # 6.2 GB: Boltz-2, its affinity head and
+                                              # mols.tar. No image to build either --
+                                              # `boltz==2.2.1` in the core image already
+                                              # runs both checkpoints. The machine
+                                              # unpacks the archive to 1.9 GB more.
 ```
 
 All of them run in CodeBuild rather than locally, for two different reasons.
@@ -99,7 +104,9 @@ needs one and nobody did.
 -v /mnt/fast/weights/esmfold:ro                       folding weights
 -v /mnt/fast/weights/esm3:ro                         ESM3, as a hub cache
 -v /mnt/fast/weights/<engine>:ro                     proteina, rfdiffusion_aa,
-                                                     rfdiffusion3, boltz1
+                                                     rfdiffusion3, boltz1, boltz2
+                                                     (boltz2 is a cache of its own:
+                                                     it shares no file with boltz1)
 -v /mnt/fast/weights/rpxdock_<table>:ro              docking's tables, in a dock's
                                                      container and no other
 -v /mnt/fast/weights/ligandmpnn:ro                   four 10 MB checkpoints, in the

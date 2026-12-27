@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import gzip
 import hashlib
 import json
@@ -565,6 +566,14 @@ MODELS = (
              "each trained with a different amount of coordinate noise. Tiny, and "
              "it runs inside RFdiffusion3's environment, so nothing else is needed.",
      "needs": "designing a sequence around a ligand, an ion or DNA"},
+    # The sum of DYNAMICMPNN_WEIGHTS, which is defined further down because its
+    # section is: written out here for the same reason LigandMPNN's is.
+    {"id": "dynamicmpnn", "label": "DynamicMPNN", "bytes": 180_317_956,
+     "help": "Gives ONE sequence to a protein shown in two conformations at once, "
+             "rather than to one set of coordinates. Five checkpoints. Unlike the "
+             "other two it needs its own environment -- a second torch, python 3.10 "
+             "and numpy 1 -- so it is a real image layer and not just a download.",
+     "needs": "designing one sequence for two conformations"},
     {"id": "esmfold", "label": "ESMFold", "bytes": 8_500_000_000,
      "help": "Folds that sequence on its own to see whether it comes back to "
              "the shape it was designed for. The big one.",
@@ -598,11 +607,27 @@ MODELS = (
              "ligand and enzyme sites, DNA and RNA binders, symmetric rings, "
              "and a ring built around an axle that is not symmetric.",
      "needs": "designing with RFdiffusion3"},
+    {"id": "prodit", "label": "ProDiT", "bytes": 14_372_310_609,
+     "help": "Writes a sequence and a shape at once, and is the only engine "
+             "here that can be aimed at a molecular function -- a Gene "
+             "Ontology term -- rather than at a geometry. Two checkpoints, "
+             "4.8 and 8.6 GB, because they are training checkpoints with the "
+             "optimizer state still in them. The shape is a C-alpha trace.",
+     "needs": "designing with ProDiT"},
     {"id": "boltz1", "label": "Boltz-1", "bytes": 3_941_211_842,
      "help": "Predicts the structure of a complex from its sequences: protein, "
              "DNA, RNA and small molecules together, with a confidence for "
              "every interface. Also the other way to check a design folds.",
      "needs": "predicting a complex"},
+    {"id": "boltz2", "label": "Boltz-2", "bytes": 6_204_362_719,
+     "help": "The next checkpoint of the same program. Two things Boltz-1 cannot "
+             "do: it takes a structure as a TEMPLATE, which is how a two-state "
+             "design is screened against each of its endpoints, and it predicts "
+             "a binding affinity for a single small-molecule ligand. Its numbers "
+             "are not comparable with Boltz-1's. Larger than it looks: the "
+             "chemical dictionary is a 1.9 GB archive as well as the two "
+             "checkpoints.",
+     "needs": "predicting with a template, or a ligand affinity"},
     {"id": "rpxdock_ilv_h", "label": "RPXDock tables (ILV)", "bytes": 364_883_728,
      "help": "What a dock is scored against: residue pairs the PDB has seen, between "
              "isoleucine, leucine and valine in helices. The usual one.",
@@ -1640,9 +1665,10 @@ def rfd3_probe(python: str, timeout: int = 600) -> dict:
 #   * the folding check inside stage two, in place of ESMFold. Unlike ESMFold it
 #     can predict an assembly, which is what a ring or a two-chain binder is.
 #
-# Upstream is the `boltz` package, which now ships Boltz-2 as well. What is run
-# is `--model boltz1`, said explicitly because the package's default is the
-# other one.
+# Upstream is the `boltz` package, which ships Boltz-2 as well; both are wired
+# up here and `--model` is always said explicitly, because the package's default
+# is Boltz-2 and the default HERE is Boltz-1 -- the one that has actually run.
+# See "Boltz-2" below for what the second checkpoint adds and what it costs.
 #
 # WHAT UPSTREAM DOES THAT IS EASY TO MISS
 # ---------------------------------------
@@ -1668,6 +1694,10 @@ BOLTZ_DEPS = ("boltz==2.2.1",)
 BOLTZ_VERSION = "2.2.1"
 BOLTZ_MODULE = "boltz.main"
 BOLTZ_MODEL = "boltz1"
+# Both checkpoints the package can run. `BOLTZ_MODEL` stays the default and the
+# answer `auto` resolves to, because Boltz-2 has not run on hardware here and two
+# folders' numbers do not belong in one column -- see `source` on every metric.
+BOLTZ_MODELS = ("boltz1", "boltz2")
 BOLTZ_LICENCE = "https://github.com/jwohlwend/boltz/blob/main/LICENSE"
 
 # Pinned to a revision rather than `main`, so that what is published is the file
@@ -1683,9 +1713,59 @@ BOLTZ_WEIGHTS = {
         "sha256": "2d3b2f03a3c5665944adba51e33263511e51b21c9cd05d902f9c4b7c1e58d2f4"},
 }
 
+# ----------------------------------------------------------------- Boltz-2
+#
+# The same package, the same interpreter and the same image layer: `--model`
+# picks the checkpoint, and that is the whole difference in the software. What
+# differs is the cache, and it differs more than the plan for this assumed --
+# read from boltz 2.2.1's `main.py`, not guessed:
+#
+#   * Boltz-1 reads `ccd.pkl`. Boltz-2 does NOT: it calls
+#     `load_canonicals(cache/"mols")` instead, over the directory `mols.tar`
+#     extracts to. The dictionary is not shared between them.
+#   * `download_boltz2` checks `mols.tar` BEFORE it checks `mols/`, so a cache
+#     holding only the extracted directory still tries to fetch the tar -- and
+#     the container has no network. Both have to be published.
+#   * It checks `boltz2_aff.ckpt` unconditionally, whether or not the job asks
+#     for an affinity. So the affinity checkpoint is not optional: a
+#     structure-only Boltz-2 run with no `boltz2_aff.ckpt` in the cache dies
+#     trying to download it.
+#
+# Hence a mount of its own rather than one shared with Boltz-1: `/models/boltz2`
+# beside `/models/boltz1`, which also leaves the Boltz-1 cache byte for byte the
+# directory it has always been.
+_BOLTZ2_HUB = ("https://huggingface.co/boltz-community/boltz-2/resolve/"
+               "6fdef46d763fee7fbb83ca5501ccceff43b85607/")
+# Sizes and hashes are the hub's own at that revision, read from its tree API on
+# 26 December 2026 (the `lfs.oid` of each file, which is its SHA-256). MIT, code
+# and weights, the same licence as Boltz-1.
+BOLTZ2_WEIGHTS = {
+    "boltz2_conf.ckpt": {
+        "url": _BOLTZ2_HUB + "boltz2_conf.ckpt", "bytes": 2_286_561_469,
+        "sha256": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1"},
+    "boltz2_aff.ckpt": {
+        "url": _BOLTZ2_HUB + "boltz2_aff.ckpt", "bytes": 2_062_139_170,
+        "sha256": "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e"},
+    "mols.tar": {
+        "url": _BOLTZ2_HUB + "mols.tar", "bytes": 1_855_662_080,
+        "sha256": "39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7"},
+}
+# What `mols.tar` extracts to. A read-only mount cannot be extracted into, so the
+# publishing step unpacks it and both go in the bucket.
+BOLTZ2_MOLS_DIR = "mols"
+
+BOLTZ_WEIGHTS_BY_MODEL = {"boltz1": BOLTZ_WEIGHTS, "boltz2": BOLTZ2_WEIGHTS}
+BOLTZ_LABELS = {"boltz1": "Boltz-1", "boltz2": "Boltz-2"}
+# Which checkpoint can do what. Not a preference: a job that asks for a template
+# or an affinity against Boltz-1 is refused by name rather than run without it.
+BOLTZ_TEMPLATES = ("boltz2",)
+BOLTZ_AFFINITY = ("boltz2",)
+
 BOLTZ_ROOT = os.environ.get("PROTEINCAD_BOLTZ_ROOT", "/opt/boltz")
 BOLTZ_PYTHON = os.environ.get("PROTEINCAD_BOLTZ_PYTHON", BOLTZ_ROOT + "/bin/python")
 BOLTZ_WEIGHTS_DIR = os.environ.get("PROTEINCAD_BOLTZ_WEIGHTS", "/models/boltz1")
+BOLTZ2_WEIGHTS_DIR = os.environ.get("PROTEINCAD_BOLTZ2_WEIGHTS", "/models/boltz2")
+BOLTZ_WEIGHTS_DIR_BY_MODEL = {"boltz1": BOLTZ_WEIGHTS_DIR, "boltz2": BOLTZ2_WEIGHTS_DIR}
 # The same Python and torch as RFdiffusion3, on purpose: it is what lets one
 # image hold both over a single copy of torch. Its other requirements do not
 # agree with RFdiffusion3's, so the two still have an environment each.
@@ -1881,7 +1961,9 @@ LIGANDMPNN_BATCH = 8
 LIGANDMPNN_SOLVENT = frozenset(("HOH", "DOD", "WAT", "SOL", "TIP", "TP3", "H2O"))
 LIGANDMPNN_NUCLEOTIDES = frozenset("A C G U I DA DC DG DT DU DI".split())
 
-SEQUENCERS = ("proteinmpnn", "ligandmpnn")
+# `dynamicmpnn` is defined further down, in its own section, and named here
+# because this tuple is what both agents and `sequencer_check` validate against.
+SEQUENCERS = ("proteinmpnn", "ligandmpnn", "dynamicmpnn")
 
 # What the package prints on every start that is not worth a line in a log, or a
 # place in the explanation of a failure. atomworks asks for two environment
@@ -1894,7 +1976,7 @@ LIGANDMPNN_CHATTER = ("Environment variable", "(1) add the line", "(2) set it in
 
 
 def sequencer_of(spec) -> str:
-    """`proteinmpnn`, `ligandmpnn`, or `auto` when the job leaves it open.
+    """One of `SEQUENCERS`, or `auto` when the job leaves it open.
 
     Absent means what it always did, which is why `auto` exists at all: every
     spec written before there was a second designer has to run unchanged.
@@ -1925,6 +2007,24 @@ def resolve_sequencer(spec: dict, available: bool) -> str:
 
     LigandMPNN where the structure has something for it to see and this machine
     has it; ProteinMPNN everywhere else, which is what the stage always used.
+
+    **`auto` is never DynamicMPNN, including on a multi-state job**, which is
+    the one place it would be tempting. Three reasons, and the first alone is
+    enough:
+
+      * Nothing has run. No copy of DynamicMPNN has designed a sequence in this
+        project, on any machine. `auto` choosing it would move every two-state
+        spec ever written onto an unrun model without anybody asking.
+      * It takes no per-state weight. A weighted two-state job -- the switch
+        case, the whole reason `tiedWeights` exists -- would come back a
+        sequence compatible with both states while the reply still called it a
+        preference. That is exactly the fault `NO_LIGANDMPNN_WEIGHTS` refuses,
+        and silently making it the default would be worse than refusing it.
+      * Its sequences arrive with no score (`NO_DYNAMICMPNN_SCORE`), so the
+        column designs are sorted by would quietly empty.
+
+    So it is named or it does not run, and `sequencer_for` says in the reply
+    that it was there and was not chosen.
     """
     asked = sequencer_of(spec)
     if asked != "auto":
@@ -2000,6 +2100,282 @@ def ligandmpnn_probe(python: str, timeout: int = 600) -> dict:
     return {"error": f"{python} did not answer: " + " / ".join(tail), "modules": {}}
 
 
+# ---------------------------------------------------------- dynamicmpnn
+#
+# Stage two's third sequence designer, and the first one that is given the
+# protein MORE THAN ONCE. ProteinMPNN and LigandMPNN are each shown one set of
+# coordinates; a two-state design reaches them as one file with the states
+# renamed into extra chains and position i tied to position i, which is a
+# mechanism built out of a homo-oligomer's tie file. DynamicMPNN was trained on
+# the question instead: several conformations of one protein in, one sequence
+# out, with the states as states and not as chains.
+#
+# `Alex-Abrudan/DynamicMPNN`, MIT, the paper arXiv:2507.21938. GVP-GNN rather
+# than ProteinMPNN's message-passing encoder, so it is a different architecture
+# and not a retrained one: its numbers do not go in a column beside either of
+# the other two.
+#
+# WHAT WAS READ, FROM UPSTREAM'S OWN SOURCE, 26 DEC 2026
+# -----------------------------------------------------
+# Every constant below was read off a fetched file, not inferred. The files
+# were `pyproject.toml`, `environment.yml`, `src/dynamicmpnn/configs/evaluate.yaml`,
+# `src/dynamicmpnn/eval/{pipeline,inputs,sampling}.py`, one example target config,
+# and the GitHub contents API for `checkpoints/`.
+#
+# * The entry point is the console script `dynamicmpnn-evaluate`, which is
+#   `dynamicmpnn.evaluate:main` under `@hydra.main(config_name="evaluate")`. So a
+#   run is Hydra overrides on a command line, not a JSON request to a script --
+#   which is why this one is driven differently from `LIGANDMPNN_SCRIPT`.
+# * **It takes exactly two states.** `evaluate.yaml` has `eval.targets.state1`
+#   and `eval.targets.state2` and nothing else, and `pipeline.build_request`
+#   reads those two keys by name rather than looping over whatever is under
+#   `eval.targets`. There is no `k`, no `num_states`, and no `state3`. The
+#   README says the single-chain checkpoints "support up to 5 conformational
+#   states (k=2,3,5 available)" and the checkpoint files are named for it, but
+#   the shipped evaluation pipeline exposes no way to hand a third one over:
+#   an extra key is SILENTLY IGNORED, so a three-state job would come back
+#   sequenced against the first two with nothing saying so. Hence
+#   `DYNAMICMPNN_MAX_STATES`, and a refusal by name rather than a run.
+# * One chain per state: each target is a `pdb_path` and a single `chain_id`.
+#   `eval.sampling_mode` (`single`/`multi`, default `multi`) says whether the
+#   other protein chains of that file come in as context; it is not a way to
+#   design more than one of them.
+# * Lengths. `inputs.resolve_alignment` raises when the two chains differ in
+#   length and no explicit alignment was given, and `eval.alignment.state1/2`
+#   take 1-indexed inclusive ranges or index lists. Nothing here sends an
+#   alignment: `build_multistate_fold_spec` already refuses states whose
+#   corresponding chains differ in length, so the two agree and the easy
+#   disagreement -- a silent truncation -- cannot happen.
+# * Nothing superposes anything. The fetched `inputs.py` has no Kabsch step and
+#   `alignment` only maps residue indices, so the states are read where they lie.
+# * **No seed, anywhere.** Not in `evaluate.yaml`, not in `sampling.py`, no
+#   `torch.manual_seed`. `af3.model_seeds` is AlphaFold 3's and not the
+#   sampler's. So "same seed, same sequences", which is true of both the other
+#   designers here, is NOT true of this one and must not be claimed of it.
+# * **No per-sequence score.** `samples.csv` is written with three columns --
+#   `sequence_id`, `sequence`, `length`. There is no log likelihood, perplexity
+#   or recovery beside a sampled sequence. Upstream's own numbers come from the
+#   `af3_evaluate` path, which shells out to a local AlphaFold 3 and normalises
+#   against decoy structures (`eval.decoys.state1/state2`). AF3 is not here and
+#   is not going to be, so **a DynamicMPNN design arrives with no number on it**
+#   and `mpnn_score`/`mpnn_confidence` are absent rather than zero. What a
+#   design is judged by instead is `realized_preference` below -- ProteinMPNN
+#   `--score_only` against each state with the design's own shuffled sequence as
+#   the control -- and `switch_evidence`, which refuses a run with no decoy. See
+#   `NO_DYNAMICMPNN_SCORE`.
+# * `eval.num_samples` is 25 by default; `model.temperature` is `null`, meaning
+#   the checkpoint's own.
+# * Ligands: none of the fetched files reads a HETATM record, and the README
+#   says only that it "generates protein sequences". That is an absence of
+#   evidence and not a confirmed no -- `structure_utils.py` was not read -- so
+#   nothing here claims it ignores a ligand. A design around one wants
+#   LigandMPNN, which is known to see it.
+#
+# WHERE IT RUNS, AND WHY THAT IS THE EXPENSIVE PART
+# -------------------------------------------------
+# Not inside RFdiffusion3's interpreter, which is what made LigandMPNN free.
+# `environment.yml` asks for python 3.10, `numpy<2`, `pyg`, `pytorch-scatter`
+# and `pytorch-cluster` (compiled against one torch build each) and
+# `graphein==1.7.6`. rc-foundry here is numpy 2.5.5 on python 3.12, so the two
+# cannot share an interpreter: `numpy<2` alone settles it. This is a second
+# environment with a second torch -- the thing the core image was built to
+# avoid -- and so a real image layer and a real decision, not a 42 MB download.
+# Nothing in this file installs it on the hosted machine; `setup_dynamicmpnn`
+# builds it where somebody runs their own copy and says what it costs.
+DYNAMICMPNN_LICENCE = "https://github.com/Alex-Abrudan/DynamicMPNN/blob/main/LICENSE"
+DYNAMICMPNN_REPO = "https://github.com/Alex-Abrudan/DynamicMPNN"
+DYNAMICMPNN_PAPER = "https://arxiv.org/abs/2507.21938"
+_DYNAMICMPNN_RAW = ("https://raw.githubusercontent.com/Alex-Abrudan/DynamicMPNN/"
+                    "main/checkpoints/")
+
+# The checkpoints are committed into the repository rather than published to a
+# weights host, so the address is a raw file on a branch. Two consequences, both
+# awkward and both handled rather than ignored:
+#
+#   * upstream publishes no sha256, so there is nothing of theirs to check
+#     against. What there is, is the git object id -- sha1("blob <len>\0" + the
+#     bytes) -- which the contents API returns and which any copy of the file
+#     can be made to reproduce. It is a weaker hash than sha256 and it is a real
+#     one: a file that changed under the address fails it. `sha256` is left
+#     None until a copy is actually fetched and hashed here, and the installer
+#     refuses rather than guessing one.
+#   * `main` is not a revision. The blob id IS the pin: when the branch moves,
+#     the check fails and says so, which is the behaviour wanted.
+#
+# Read from the GitHub contents API on 26 Dec 2026. NOT DOWNLOADED: no copy of
+# any of these files has been fetched, hashed or loaded by this project.
+DYNAMICMPNN_WEIGHTS = {
+    "single_chain_k2.ckpt": {
+        "url": _DYNAMICMPNN_RAW + "single_chain_k2.ckpt", "bytes": 25_846_212,
+        "blob": "0c9f457bfc561f5f090c69ab8c74d3caa6d5f791", "sha256": None},
+    "single_chain_k3.ckpt": {
+        "url": _DYNAMICMPNN_RAW + "single_chain_k3.ckpt", "bytes": 25_843_339,
+        "blob": "f1f77f35b9f7ac30ac8d98af7b1bc4b3695fbe14", "sha256": None},
+    "single_chain_k5.ckpt": {
+        "url": _DYNAMICMPNN_RAW + "single_chain_k5.ckpt", "bytes": 25_846_724,
+        "blob": "3d4c4b93347f2e087d463a016300937e525f7c50", "sha256": None},
+    "multi_chain_reload.ckpt": {
+        "url": _DYNAMICMPNN_RAW + "multi_chain_reload.ckpt", "bytes": 51_387_680,
+        "blob": "867785cc72fb5a21dffaf9a8b07fe8b0e9bde23b", "sha256": None},
+    "multi_chain_no_reload.ckpt": {
+        "url": _DYNAMICMPNN_RAW + "multi_chain_no_reload.ckpt", "bytes": 51_394_001,
+        "blob": "1e78937c113e95d35020be509ed72524ed09cf08", "sha256": None},
+}
+DYNAMICMPNN_BYTES = sum(entry["bytes"] for entry in DYNAMICMPNN_WEIGHTS.values())
+
+# Which checkpoint a job gets, and what `sampling_mode` goes with it. The names
+# are upstream's and so is the division: `multi_chain_*` were trained with the
+# whole deposit encoded, `single_chain_k*` on k conformations of one chain.
+# `reload` against `no_reload` is per-epoch cluster resampling against static --
+# upstream offers both and says which is which, and nothing here has measured a
+# difference, so the resampled one is the default for no better reason than that
+# it is the one their own example command names.
+DYNAMICMPNN_DEFAULT_CHECKPOINT = "multi_chain_reload.ckpt"
+DYNAMICMPNN_CHECKPOINTS = {
+    "multi": "multi_chain_reload.ckpt",
+    "multi_static": "multi_chain_no_reload.ckpt",
+    "single": "single_chain_k2.ckpt",
+}
+# Two, from `evaluate.yaml` and `pipeline.build_request`, and not the five the
+# README's checkpoint table implies. See the note above: the difference is the
+# reason this is a constant and not a comment.
+DYNAMICMPNN_MAX_STATES = 2
+DYNAMICMPNN_MIN_STATES = 2
+# Upstream's own default for `eval.num_samples`.
+DYNAMICMPNN_DEFAULT_SAMPLES = 25
+
+_DYNAMICMPNN_LOCAL = Path.home() / ".proteincad" / "dynamicmpnn"
+DYNAMICMPNN_PYTHON = os.environ.get("PROTEINCAD_DYNAMICMPNN_PYTHON", "")
+DYNAMICMPNN_WEIGHTS_DIR = os.environ.get(
+    "PROTEINCAD_DYNAMICMPNN_WEIGHTS",
+    str(_DYNAMICMPNN_LOCAL / "checkpoints") if sys.platform == "darwin"
+    else "/models/dynamicmpnn")
+
+# What the run prints that is not worth a line in a log. Hydra announces its
+# output directory on every start and lightning its accelerator; wandb is turned
+# off by the environment and says so anyway.
+DYNAMICMPNN_CHATTER = ("wandb:", "GPU available", "TPU available", "HPU available",
+                       "IPU available", "LOCAL_RANK:", "Set `WANDB", "DeprecationWarning",
+                       "UserWarning", "rank_zero_warn")
+
+
+def state_chains_of(spec) -> list:
+    """The chain groups of the joined file, one per conformation, or [].
+
+    `stateChains` is what makes a spec multi-state at all, and it cannot be read
+    off the tie groups: a ring of three subunits and a three-state design both
+    arrive as one group three chains wide. The same reason `realized_preference`
+    reads this key and not that one.
+    """
+    run = (spec or {}).get("run") or {}
+    groups = [[c for c in group if c]
+              for group in (run.get("stateChains") or [])
+              if isinstance(group, (list, tuple))]
+    return [group for group in groups if group]
+
+
+def dynamicmpnn_checkpoint(name=None, states: int = 2) -> str:
+    """The checkpoint file for a job, or a SetupError naming the ones there are.
+
+    `name` is a file name, or one of the short keys in
+    `DYNAMICMPNN_CHECKPOINTS`, or nothing for the default. `states` is how many
+    conformations the job has, and it is checked against the name: the
+    `single_chain_k*` files are named for a number of states and asking for k2
+    with three of them is a request upstream's own pipeline would not refuse and
+    would not honour either.
+    """
+    wanted = str(name or "").strip() or DYNAMICMPNN_DEFAULT_CHECKPOINT
+    wanted = DYNAMICMPNN_CHECKPOINTS.get(wanted.lower(), wanted)
+    if wanted not in DYNAMICMPNN_WEIGHTS:
+        raise SetupError(
+            "DynamicMPNN has checkpoints " + ", ".join(DYNAMICMPNN_WEIGHTS)
+            + f"; `{name}` is not one of them. The short names are "
+            + ", ".join(f"`{k}` ({v})" for k, v in DYNAMICMPNN_CHECKPOINTS.items()))
+    if wanted.startswith("single_chain_k"):
+        trained = int(wanted[len("single_chain_k"):].split(".")[0])
+        if trained < states:
+            raise SetupError(
+                f"`{wanted}` was trained on {trained} conformations and this job has "
+                f"{states}. Upstream's evaluation pipeline would not say so -- it reads "
+                f"two states whatever the checkpoint -- so it is said here.")
+    return wanted
+
+
+def dynamicmpnn_environment(base: dict | None = None) -> dict:
+    """The environment a run gets: nothing that reaches the network.
+
+    `wandb` is a dependency of upstream's training code and it is imported on
+    the evaluation path too, so it is turned off by name rather than left to
+    find a credentials file. `HYDRA_FULL_ERROR` because a Hydra failure
+    otherwise prints a one-line summary and asks you to re-run with it set,
+    which is no use to a worker that has already exited.
+    """
+    env = dict(base if base is not None else os.environ)
+    env.setdefault("WANDB_MODE", "disabled")
+    env.setdefault("WANDB_SILENT", "true")
+    env.setdefault("WANDB_DISABLED", "true")
+    env.setdefault("HYDRA_FULL_ERROR", "1")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("PYTHONWARNINGS", "ignore")
+    env.setdefault("TOKENIZERS_PARALLELISM", "false")
+    return env
+
+
+# Asked of the interpreter, not of the command line, because the thing most
+# likely to be wrong is an import: `pyg`, `pytorch-scatter` and
+# `pytorch-cluster` are compiled against one torch build each, so a mismatch is
+# an ImportError at load and not a bad answer at run time. `states` is what the
+# probe cannot answer and the constants above have to: upstream's module layout
+# says nothing about how many conformations its pipeline reads.
+DYNAMICMPNN_PROBE = r'''
+import importlib, json, shutil, sys
+out = {"python": ".".join(str(v) for v in sys.version_info[:3]), "modules": {}}
+try:
+    import torch
+    out["torch"] = torch.__version__
+    out["cuda"] = bool(torch.cuda.is_available())
+    if out["cuda"]:
+        out["gpu"] = torch.cuda.get_device_name(0)
+except BaseException as error:
+    out["torch"], out["cuda"] = None, False
+    out["torch_error"] = "%s: %s" % (type(error).__name__, error)
+for name in ("torch_geometric", "torch_scatter", "torch_cluster", "hydra",
+             "graphein", "dynamicmpnn", "dynamicmpnn.evaluate",
+             "dynamicmpnn.eval.pipeline"):
+    try:
+        importlib.import_module(name)
+        out["modules"][name] = "ok"
+    except BaseException as error:
+        out["modules"][name] = "%s: %s" % (type(error).__name__, error)
+try:
+    import numpy
+    out["numpy"] = numpy.__version__
+except BaseException:
+    out["numpy"] = None
+try:
+    from importlib.metadata import version
+    out["dynamicmpnn_version"] = version("dynamicmpnn")
+except BaseException:
+    out["dynamicmpnn_version"] = None
+out["evaluate"] = shutil.which("dynamicmpnn-evaluate") or ""
+print("PROBE " + json.dumps(out))
+'''
+
+
+def dynamicmpnn_probe(python: str, timeout: int = 600) -> dict:
+    """Run DYNAMICMPNN_PROBE in `python` and return what it found."""
+    try:
+        done = subprocess.run([python, "-c", DYNAMICMPNN_PROBE], capture_output=True,
+                              text=True, timeout=timeout, env=dynamicmpnn_environment())
+    except Exception as error:                    # noqa: BLE001 - reported
+        return {"error": f"could not run {python}: {error}", "modules": {}}
+    for line in reversed((done.stdout or "").splitlines()):
+        if line.startswith("PROBE "):
+            return json.loads(line[6:])
+    tail = ((done.stdout or "") + (done.stderr or "")).strip().splitlines()[-5:]
+    return {"error": f"{python} did not answer: " + " / ".join(tail), "modules": {}}
+
+
 MODELS_BY_ID = {model["id"]: model for model in MODELS}
 
 # Stage two is a kind rather than a mode, so its models are named here instead
@@ -2011,13 +2387,325 @@ FOLD_MODELS = ("proteinmpnn", "esmfold")
 # answer: whoever runs the job resolves it against what they actually have, and
 # ESMFold is the answer everywhere that has not been given Boltz-1.
 FOLDERS = {"esmfold": ("proteinmpnn", "esmfold"),
-           "boltz1": ("proteinmpnn", "boltz1")}
+           "boltz1": ("proteinmpnn", "boltz1"),
+           # The same program as `boltz1` and a second checkpoint beside it, so
+           # the image is the same and only the weights differ. Never what `auto`
+           # settles on: its numbers are not comparable with Boltz-1's, and
+           # nothing has run on hardware yet.
+           "boltz2": ("proteinmpnn", "boltz2")}
 
 
 def folder_of(spec) -> str:
-    """`esmfold`, `boltz1`, or `auto` when the job leaves it open."""
+    """`esmfold`, `boltz1`, `boltz2`, or `auto` when the job leaves it open."""
     asked = str(((spec or {}).get("run") or {}).get("folder") or "").strip().lower()
     return asked if asked in FOLDERS else "auto"
+
+
+def boltz_model_of(spec) -> str:
+    """Which Boltz checkpoint this job would run, or "" for one that runs none.
+
+    One function because three places have to agree: which weights to fetch,
+    which image can do it, and which model the worker builds. An unsettled `auto`
+    answers "" rather than a guess -- `resolve_folder` is what settles it, on the
+    machine that knows what it has.
+    """
+    spec = spec or {}
+    kind = kind_of(spec)
+    if kind == "predict":
+        asked = str(spec.get("predictor") or BOLTZ_MODEL).strip().lower()
+        return asked if asked in BOLTZ_MODELS else BOLTZ_MODEL
+    if kind == "fold":
+        asked = folder_of(spec)
+        return asked if asked in BOLTZ_MODELS else ""
+    return ""
+
+
+# ---------------------------------------------------------------- prodit
+#
+# ProDiT writes a sequence and a shape at the same time: discrete diffusion over
+# the amino acids, continuous diffusion over the coordinates, one transformer
+# over both. It can be conditioned on a Gene Ontology term, which is the only
+# engine here that takes a *function* as the thing to design for rather than a
+# geometry. Jing, Sappington et al., Nature Machine Intelligence 2026.
+#
+# NOTHING BELOW HAS BEEN RUN
+# --------------------------
+# Every statement in this section was read out of upstream's own source at
+# commit 2de7036 (25 September 2026) and is marked as read rather than
+# measured. No ProDiT job has run on this Mac, on a card, or on the hosted
+# worker; the checkpoints have not been downloaded, so there is no sha256 for
+# them -- only the byte count and the CRC32C that Google Cloud Storage serves,
+# both recorded below. Where the source did not settle a question, the plan
+# refuses instead of guessing.
+#
+# SIX THINGS THAT DECIDED HOW THIS IS WIRED UP
+# --------------------------------------------
+# * **There is no inference entry point.** The repository is, in its own words,
+#   "provided for in silico research reproducibility". The only program is
+#   `train.py`, and a design run is `train.py --config <yaml> --validate`: a
+#   PyTorch Lightning validation pass whose "validation set" is a generator.
+#   Everything a job would want to say -- the length, the step count, the
+#   temperatures, how many to make -- is a key in that YAML and not a flag. So
+#   this engine's job is a config file, and `prodit_plan` writes it.
+# * **The shape it writes is a C-alpha trace.** `make_ca_prot` in
+#   `openprot/utils/prot_utils.py` builds a 37-atom residue, sets atom 1 (CA)
+#   present and leaves the other thirty-six absent, and every eval writes its
+#   PDB through it. There is no N, no C, no O and no side chain, and
+#   `data.all_atom` is `false` in all six of upstream's shipped configs. That
+#   is the single most important fact here: **ProteinMPNN and LigandMPNN both
+#   need N, CA, C and O**, so a ProDiT design cannot be handed to stage two as
+#   it stands. `ca_only_problem` below is what says so, and it is checked
+#   before a fold job is accepted rather than after a sequence comes back
+#   empty.
+# * **The architecture lives in the config, not in the checkpoint.** The two
+#   published checkpoints need different `model:` blocks -- 321M is `dim: 768`
+#   with `attn_mask: 2`, 576M is `dim: 1024` with `attn_mask: null` -- and
+#   loading one under the other's config is a shape error a long way into the
+#   load. So the checkpoint is **not a setting**: each protocol names the
+#   config upstream shipped for it and the checkpoint that config names, and
+#   nothing here rewrites a `model:` key.
+# * **Two of upstream's six configs are not offered.** `StructureGenerationEval`
+#   overrides `setup()` with `pass`, and the `run_batch` it inherits from
+#   `CodesignEval` then reads `self.struct_sched_fn`, which only that `setup`
+#   builds -- so unconditional structure generation, the README's first
+#   example, reads as an AttributeError. `SequenceGenerationEval.compute_metrics`
+#   calls ESMFold in a second conda environment through
+#   `scripts/switch_conda_env.sh` with no flag to turn it off (`run_esmfold`
+#   defaults to True). Both are read from the source and neither was run, so
+#   they are described here and not wired up.
+# * **The published checkpoints have no ligand head.** `model.ligand` is
+#   `false` in every shipped config, `CodesignEval`'s `ligand` branch wants a
+#   SMILES and upstream's own `Ligand` class, and that class reads a chemical
+#   component dictionary from `data/boltz/ccd.pkl`, which the repository does
+#   not ship. A job that names a ligand is refused. For a protein around a
+#   cofactor or an ion, RFdiffusion3 and RFdiffusionAA remain the engines.
+# * **`FunctionConditioningEval` computes its metrics unconditionally.** It
+#   shells out to a `deepfri` conda environment and a sibling `../DeepFRI`
+#   checkout, then to the `eval` environment for ESMFold, with no flag between
+#   it and either. Neither is installed here, so that call fails -- *after*
+#   `run_batch` has written the designs. The runner therefore keeps the
+#   designs that landed and reports the metrics step as the thing that failed,
+#   which is the same shape as a sampler that stopped halfway.
+#
+# WHAT UPSTREAM'S DEPENDENCY LIST LEAVES OUT
+# ------------------------------------------
+# `networkx` (`openprot/utils/structure.py`), `tqdm` (`train.py`,
+# `openprot/model/wrapper.py`) and `pandas` (`openprot/evals/codesign.py`) are
+# imported at module scope and are not in the README's list. `neptune` is in the
+# list and is imported at the top of `openprot/utils/logger.py`, so it is needed
+# even with `logger.neptune: false`.
+PRODIT_GIT = "https://github.com/bjing2016/ProDiT.git"
+
+# Pinned, not tracked: three commits and no tag, on a default branch that is
+# where development happens. A rebuild that silently picked up a new sampler
+# would change the designs without changing anything anybody wrote down.
+PRODIT_COMMIT = "2de7036f068a2bb1e11129c3c6218e60b35235a7"
+PRODIT_MARKER = "train.py"
+
+# MIT, and the notice covers "the Software and associated documentation files".
+# It says nothing about the weights, which are served from a bucket with no
+# licence file beside them -- see docs/noncommercial.md. That is why the
+# checkpoints are not mirrored into this project's own bucket by default.
+PRODIT_LICENCE = "https://github.com/bjing2016/ProDiT/blob/main/LICENSE"
+PRODIT_WEIGHTS_LICENCE = ""
+PRODIT_PAPER = "https://www.biorxiv.org/content/10.1101/2025.09.03.672144"
+
+# torch 2.2.0 is upstream's pin and it is the reason this cannot share
+# RFdiffusion3's environment, which is torch 2.11 and numpy 2.x against this
+# one's numpy 1.26. cu121 rather than RFdiffusion3's cu126 because 2.2.0 has no
+# cu126 build: the CUDA minor-version rule still lets a 12.1 wheel run on a 525+
+# driver, which is what these machines have.
+PRODIT_PYTHON_VERSION = "3.12"
+PRODIT_TORCH = "2.2.0"
+PRODIT_CUDA = "cu121"
+PRODIT_DEPS = ("pytorch-lightning==2.4.0", "numpy==1.26.4", "scipy==1.14.1",
+               "biopython", "biopandas", "pandas", "dm-tree", "omegaconf",
+               "fair-esm", "einops", "transformers<5,>=4.40", "modelcif",
+               "neptune", "networkx", "tqdm")
+
+# Two checkpoints, and which one a protocol uses is upstream's choice and not
+# the user's: see the note on the architecture above. Sizes are from a HEAD
+# request on 26 December 2026; `crc32c` is what the bucket serves in its
+# `x-goog-hash` header, base64 of the four-byte CRC, and it is here because
+# there is no published sha256 to record. Both are PyTorch Lightning training
+# checkpoints, which is why 576M parameters come to 9.2 GB: optimizer state and
+# an EMA copy travel with them.
+PRODIT_WEIGHTS = {
+    "321M.ckpt": {"url": "https://storage.googleapis.com/prodit/321M.ckpt",
+                  "bytes": 5_150_866_007, "crc32c": "5FcIUQ==", "dim": 768},
+    "576M.ckpt": {"url": "https://storage.googleapis.com/prodit/576M.ckpt",
+                  "bytes": 9_221_444_602, "crc32c": "TTbsrQ==", "dim": 1024},
+}
+PRODIT_BYTES = sum(entry["bytes"] for entry in PRODIT_WEIGHTS.values())
+
+# Where it lives. Like RFdiffusion3: under /opt on a machine with a card, and in
+# the home directory on a Mac, where nothing needs sudo.
+_PRODIT_LOCAL = Path.home() / ".proteincad" / "prodit"
+PRODIT_ROOT = os.environ.get("PROTEINCAD_PRODIT_ROOT",
+                             str(_PRODIT_LOCAL) if sys.platform == "darwin" else "/opt/prodit")
+PRODIT_PYTHON = os.environ.get("PROTEINCAD_PRODIT_PYTHON", PRODIT_ROOT + "/bin/python")
+PRODIT_HOME = os.environ.get("PROTEINCAD_PRODIT_HOME",
+                             str(_PRODIT_LOCAL / "ProDiT") if sys.platform == "darwin"
+                             else "/opt/prodit/ProDiT")
+PRODIT_WEIGHTS_DIR = os.environ.get(
+    "PROTEINCAD_PRODIT_WEIGHTS",
+    str(_PRODIT_LOCAL / "weights") if sys.platform == "darwin" else "/models/prodit")
+
+# The longest upstream's own configs sample. Above it nothing is known: the
+# attention is quadratic in the length and no card here has run this at all, so
+# a job over this is refused rather than sent to find the memory ceiling at the
+# owner's expense.
+PRODIT_MAX_LENGTH = 512
+
+# Upstream scale the step count with the length in the co-generation configs --
+# 100 steps at length 100, 500 at 500 -- and use a flat 600 for GO conditioning
+# at length 300. Both are encoded on the protocol rather than averaged into one
+# number, because they are two different recipes and neither was measured here.
+PRODIT_STEPS_PER_RESIDUE = 1
+PRODIT_FUNCTION_STEPS = 600
+
+# Small on purpose, for RFdiffusion3's reason: what a run costs is not known on
+# these cards, and a design is written as it finishes, so a job that is too big
+# loses designs rather than everything.
+PRODIT_DEFAULT_DESIGNS = 4
+
+
+def prodit_device(spec: dict | None = None) -> str:
+    """Which Lightning accelerator to ask for.
+
+    `cpu` on a Mac, and that is a refusal to claim rather than a preference:
+    upstream's configs ask for `precision: 16-mixed`, Lightning maps
+    `accelerator: auto` to `mps` on Apple silicon, and nobody has run this on
+    either. `gpu` on Linux, because the fallback when there is no card is an
+    hour of CPU on a machine somebody is paying a GPU rate for.
+    """
+    asked = os.environ.get("PROTEINCAD_PRODIT_DEVICE", "").strip().lower()
+    if asked:
+        return asked
+    return "cpu" if sys.platform == "darwin" else "gpu"
+
+
+def prodit_environment(work: Path | None = None, home: str = "",
+                       base: dict | None = None) -> dict:
+    """The environment a run gets.
+
+    Nothing here may reach the network. `train.py` imports `neptune` through
+    the logger whatever the config says, and a client that phones home from a
+    design job is a client that hangs in a container with no network, so it is
+    told to stay offline. The checkout goes on PYTHONPATH rather than being the
+    working directory: `train.py` writes `workdir/<name>/` beside wherever it is
+    run from, and in the container the checkout is a read-only layer.
+    """
+    env = dict(base if base is not None else os.environ)
+    root = str(home or PRODIT_HOME)
+    env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"]
+                                if env.get("PYTHONPATH") else "")
+    env.setdefault("NEPTUNE_MODE", "offline")
+    env.setdefault("WANDB_MODE", "disabled")
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("TOKENIZERS_PARALLELISM", "false")
+    if work is not None:
+        env.setdefault("NUMBA_CACHE_DIR", str(Path(work) / "numba"))
+        env.setdefault("MPLCONFIGDIR", str(Path(work) / "mpl"))
+    return env
+
+
+# Asked of the interpreter that will run the model. The last three are the ones
+# a job actually executes -- the eval classes, the sampler and the wrapper --
+# so importing them is the only check that covers what a job covers. They are
+# imported by name through `openprot.evals`, which registers every subclass of
+# `OpenProtEval` by its class name; a protocol whose class is missing from that
+# registry is a protocol this build cannot run, so the probe reports the names.
+PRODIT_PROBE = r'''
+import importlib, json, os, sys
+out = {"python": ".".join(str(v) for v in sys.version_info[:3]), "modules": {}}
+try:
+    import torch
+    out["torch"] = torch.__version__
+    out["cuda_build"] = torch.version.cuda
+    out["cuda"] = bool(torch.cuda.is_available())
+    if out["cuda"]:
+        out["gpu"] = torch.cuda.get_device_name(0)
+    out["mps"] = bool(torch.backends.mps.is_available())
+except BaseException as error:
+    out["torch"] = None
+    out["cuda"] = False
+    out["mps"] = False
+    out["torch_error"] = "%s: %s" % (type(error).__name__, error)
+for name in ("omegaconf", "pytorch_lightning", "numpy", "pandas", "biopandas",
+             "modelcif", "networkx", "neptune", "esm",
+             "openprot.evals", "openprot.generate.sampler",
+             "openprot.model.wrapper"):
+    try:
+        importlib.import_module(name)
+        out["modules"][name] = "ok"
+    except BaseException as error:
+        out["modules"][name] = "%s: %s" % (type(error).__name__, error)
+try:
+    import openprot.evals as evals
+    out["evals"] = sorted(
+        name for name, value in vars(evals).items()
+        if isinstance(value, type) and name.endswith("Eval"))
+except BaseException as error:
+    out["evals"] = []
+    out["evals_error"] = "%s: %s" % (type(error).__name__, error)
+print("PROBE " + json.dumps(out))
+'''
+
+
+def prodit_probe(python: str, home: str = "", timeout: int = 600) -> dict:
+    """Run PRODIT_PROBE in `python` and return what it found."""
+    try:
+        done = subprocess.run([python, "-c", PRODIT_PROBE], capture_output=True,
+                              text=True, timeout=timeout,
+                              env=prodit_environment(home=home))
+    except Exception as error:                    # noqa: BLE001 - reported
+        return {"error": f"could not run {python}: {error}", "modules": {}}
+    for line in reversed((done.stdout or "").splitlines()):
+        if line.startswith("PROBE "):
+            return json.loads(line[6:])
+    tail = ((done.stdout or "") + (done.stderr or "")).strip().splitlines()[-5:]
+    return {"error": f"{python} did not answer: " + " / ".join(tail), "modules": {}}
+
+
+def ca_only_problem(pdb_text: str, chains=None) -> str:
+    """Why a sequence designer cannot read this file, or "".
+
+    ProteinMPNN and LigandMPNN build each residue's neighbourhood from N, CA, C
+    and O; LigandMPNN drops a residue that is missing any of them outright. A
+    C-alpha trace therefore does not fail loudly in either -- it comes back with
+    nothing designed, or with a sequence for the handful of residues that did
+    have a backbone, and a confidence beside it that looks like an answer.
+
+    ProDiT writes exactly such a trace, and so would any other CA-only
+    generator, so the check is on the file rather than on the engine that made
+    it. It only fires when a designed chain has **no** residue with a backbone:
+    a partial model, a loop with missing density, a chain that is mostly there
+    is left alone, because those are cases the existing path already handles.
+    """
+    wanted = {str(c).strip()[:1] for c in (chains or []) if str(c).strip()}
+    seen: dict = {}
+    for line in atom_lines(pdb_text):
+        chain = line[21]
+        if wanted and chain not in wanted:
+            continue
+        atom = line[12:16].strip().upper()
+        if atom in ("N", "C", "O"):
+            seen.setdefault(chain, set()).add(atom)
+        elif atom == "CA":
+            seen.setdefault(chain, set())
+    bare = sorted(chain for chain, atoms in seen.items() if not atoms)
+    if not bare or len(bare) < len(seen):
+        return ""
+    return (f"chain{'s' if len(bare) > 1 else ''} {', '.join(bare)} "
+            f"{'are' if len(bare) > 1 else 'is'} a C-alpha trace: no backbone N, C or O "
+            "anywhere in it. ProteinMPNN and LigandMPNN read a residue's neighbourhood "
+            "from N, CA, C and O, so neither can sequence this -- LigandMPNN drops such a "
+            "residue silently, which would come back as a confident sequence for nothing. "
+            "A ProDiT design already carries its own sequence (`metrics.sequence`); fold or "
+            "predict from that sequence instead, or rebuild a full backbone first. See "
+            "docs/prodit.md.")
 
 
 # ----------------------------------------------------- which image a job needs
@@ -2039,7 +2727,7 @@ PACKS = ("core", "classic")
 BOOT_MODES = ("classic", "split")
 DEFAULT_BOOT_MODE = "classic"
 CORE_ENGINES = ("rfdiffusion3",)
-CORE_PREDICTORS = ("boltz1",)
+CORE_PREDICTORS = ("boltz1", "boltz2")
 
 
 def pack_for(spec) -> str:
@@ -2049,8 +2737,9 @@ def pack_for(spec) -> str:
         return "core"
     if kind == "fold":
         # A fold that also scores each site needs PLACER in the same container.
-        return ("core" if folder_of(spec) == "boltz1" and not (spec or {}).get("score")
-                else "classic")
+        # Either Boltz is the core image: one package, one layer, two checkpoints.
+        return ("core" if folder_of(spec) in ("boltz1", "boltz2")
+                and not (spec or {}).get("score") else "classic")
     if kind == "binder" and engine_of(spec) in CORE_ENGINES:
         return "core"
     return "classic"
@@ -2091,7 +2780,10 @@ def models_for(spec) -> list:
     if kind == "placer":
         return []
     if kind == "predict":
-        return ["boltz1"]
+        # Which checkpoint, not which program: the two have separate caches and
+        # a job that asks for the second one is refused by name here, before a
+        # machine is paid for, if nothing has published it.
+        return [boltz_model_of(spec) or BOLTZ_MODEL]
     if kind == "dock":
         table = str((spec.get("run") or {}).get("table") or RPXDOCK_DEFAULT_TABLE)
         return [RPXDOCK_MODELS[table]] if table in RPXDOCK_MODELS else []
@@ -2099,8 +2791,18 @@ def models_for(spec) -> list:
         wanted = list(FOLDERS.get(folder_of(spec), FOLD_MODELS))
         # Only when it is said. `auto` is settled by whoever knows what they
         # have -- see `resolve_sequencer` -- and unsettled it is what it always was.
-        if sequencer_of(spec) == "ligandmpnn":
-            wanted = ["ligandmpnn" if name == "proteinmpnn" else name for name in wanted]
+        named = sequencer_of(spec)
+        if named in ("ligandmpnn", "dynamicmpnn"):
+            wanted = [named if name == "proteinmpnn" else name for name in wanted]
+            # ProteinMPNN comes too when DynamicMPNN is the designer, and not as
+            # a fallback: DynamicMPNN returns sequences with no score on them, so
+            # `realized_preference` -- ProteinMPNN `--score_only` against each
+            # state with a shuffled control -- is the only thing that can say
+            # whether the sequence prefers a conformation. A job that fetched
+            # DynamicMPNN alone would design fine and have nothing to report.
+            if named == "dynamicmpnn" and state_chains_of(spec) \
+                    and "proteinmpnn" not in wanted:
+                wanted.append("proteinmpnn")
         return wanted
     engine = engine_of(spec)
     if engine == "esm3":
@@ -2114,6 +2816,8 @@ def models_for(spec) -> list:
     if engine == "rfdiffusion3":
         return list(rfd3_mode_spec(spec.get("mode")).get("models")
                     or ("rfdiffusion3",))
+    if engine == "prodit":
+        return list(prodit_mode_spec(spec.get("mode")).get("models") or ("prodit",))
     return list(mode_spec(spec.get("mode")).get("models") or ("rfdiffusion",))
 
 # DGL is the awkward dependency, for three separate reasons.
@@ -2923,6 +3627,105 @@ def setup_rfd3(args, attempt, say) -> None:
         attempt(f"download {RFD3_WEIGHTS_FILE}", download, RFD3_WEIGHTS_URL, checkpoint)
 
 
+def setup_prodit(args, attempt, say) -> None:
+    """ProDiT: a pinned checkout, an environment of its own, and 4.8 GB.
+
+    Three things make this different from the engines above.
+
+    There is no package to install: upstream publish a repository and not a
+    wheel, so the checkout *is* the model code, pinned to a commit, and it
+    reaches the interpreter through PYTHONPATH rather than through pip.
+
+    The dependency list in their README is short of three things that are
+    imported at module scope -- `networkx`, `tqdm` and `pandas` -- and those
+    are in `PRODIT_DEPS` with a note saying why.
+
+    And the checkpoints are big for what they contain: 4.8 GB for 321M
+    parameters and 8.6 GB for 576M, because they are Lightning training
+    checkpoints with the optimizer state and an EMA copy still in them. Only
+    the 321M one is fetched unless `--prodit-models` asks for both, because the
+    co-generation protocol -- the one that stands where RFdiffusion3 stood -- is
+    the one that uses it, and the 576M file is only needed for GO conditioning.
+    """
+    root = Path(getattr(args, "prodit_root", None) or PRODIT_ROOT).expanduser()
+    home = Path(getattr(args, "prodit_home", None) or PRODIT_HOME).expanduser()
+    into = Path(getattr(args, "prodit_weights", None) or PRODIT_WEIGHTS_DIR).expanduser()
+    python = str(getattr(args, "prodit_python", "") or "")
+
+    if python:
+        say(f"  installing into the interpreter given: {python}")
+    else:
+        if not shutil.which("uv") and sys.version_info[:2] < (3, 12):
+            raise SetupError(
+                f"ProDiT needs Python 3.12 and this is {sys.version_info[0]}."
+                f"{sys.version_info[1]}. Install `uv` (it fetches the right Python by "
+                "itself), or run this with a newer interpreter.")
+        python = make_venv(root, PRODIT_PYTHON_VERSION, "prodit", attempt, say)
+    if not Path(python).exists():
+        raise SetupError(f"no interpreter at {python} after making the environment, "
+                         "so there is nothing to install into")
+    ensure_pip(python, say)
+
+    attempt("prodit checkout", clone_at, home, PRODIT_GIT, PRODIT_COMMIT,
+            PRODIT_MARKER, "--prodit-home")
+
+    pinned: list = []
+    if sys.platform != "darwin":
+        torch = f"torch=={PRODIT_TORCH}+{PRODIT_CUDA}"
+        attempt("torch", pip, python, torch, "--index-url", TORCH_INDEX + PRODIT_CUDA,
+                "--extra-index-url", "https://pypi.org/simple")
+        pinned = [torch, "--extra-index-url", TORCH_INDEX + PRODIT_CUDA]
+    else:
+        attempt("torch", pip, python, f"torch=={PRODIT_TORCH}")
+    attempt("prodit dependencies", pip, python, *PRODIT_DEPS, *pinned)
+
+    wanted = prodit_models_wanted(getattr(args, "prodit_models", None))
+    if getattr(args, "skip_weights", False):
+        say(f"  not fetching {', '.join(wanted)}; publish them to {into} with")
+        say("  `deploy/aws/worker/build.sh weights prodit`")
+        return
+    into.mkdir(parents=True, exist_ok=True)
+    for file in wanted:
+        entry = PRODIT_WEIGHTS[file]
+        checkpoint = into / file
+        if checkpoint.is_file() and checkpoint.stat().st_size == entry["bytes"]:
+            say(f"  checkpoint already at {checkpoint} ({human(entry['bytes'])})")
+            continue
+        free = shutil.disk_usage(str(into)).free
+        if free < entry["bytes"] + 2_000_000_000:
+            raise SetupError(
+                f"{human(entry['bytes'])} of checkpoint will not fit: {into} has "
+                f"{human(free)} free, and filling a disk is worse than not having a "
+                "model. Free some space, or point --prodit-weights at another disk.")
+        say(f"  fetching {file} — {human(entry['bytes'])}, once")
+        # No sha256 is published for these, so there is nothing to verify
+        # against beyond the length. The bucket serves a CRC32C in its
+        # `x-goog-hash` header and it is recorded in PRODIT_WEIGHTS; checking
+        # it would mean reading 4.8 GB back through a CRC this file would have
+        # to implement, which is not worth it for a checksum that is not a
+        # cryptographic one anyway.
+        attempt(f"download {file}", download, entry["url"], checkpoint)
+
+
+def prodit_models_wanted(text) -> list:
+    """Which ProDiT checkpoints to fetch. The small one unless asked."""
+    text = str(text or "").strip()
+    if not text:
+        return ["321M.ckpt"]
+    if text == "all":
+        return list(PRODIT_WEIGHTS)
+    names, unknown = [], []
+    for name in re.split(r"[,\s]+", text):
+        if not name:
+            continue
+        name = name if name.endswith(".ckpt") else name + ".ckpt"
+        (names if name in PRODIT_WEIGHTS else unknown).append(name)
+    if unknown:
+        raise SetupError(f"no such prodit checkpoint: {', '.join(unknown)}. "
+                         f"Known: {', '.join(PRODIT_WEIGHTS)}, or `all`.")
+    return names or ["321M.ckpt"]
+
+
 def setup_boltz(args, attempt, say) -> None:
     """Boltz-1, in an environment of its own.
 
@@ -3022,6 +3825,83 @@ def setup_ligandmpnn(args, attempt, say) -> None:
             attempt(f"check {name}", _refuse, f"{name} is not the file this build was written "
                     "against: its hash differs. The host may have republished it; the hashes "
                     "are LIGANDMPNN_WEIGHTS")
+
+
+def git_blob_sha1(path: Path) -> str:
+    """Git's own object id for a file: sha1("blob <length>\\0" + the bytes).
+
+    The only hash upstream's checkpoints can be checked against. They are
+    committed into a repository rather than published to a weights host, so
+    there is no sha256 of theirs to compare with -- but the contents API returns
+    the git object id of every file, and any copy can be made to reproduce it.
+    Weaker than sha256 and not nothing: a file that changed under the address
+    fails it.
+    """
+    data = Path(path).read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324
+
+
+def setup_dynamicmpnn(args, attempt, say) -> None:
+    """DynamicMPNN: the checkpoints, and a refusal to pretend about the rest.
+
+    This one is not like LigandMPNN, which was four small files inside an
+    environment that was already there. Upstream's `environment.yml` is a conda
+    environment -- python 3.10, `numpy<2`, `pyg`, `pytorch-scatter` and
+    `pytorch-cluster` compiled against one torch build each, and
+    `graphein==1.7.6` -- and it cannot share RFdiffusion3's interpreter, which
+    is python 3.12 on numpy 2.5.5. `numpy<2` alone settles that.
+
+    So the environment is **not built here**. Building a conda environment from
+    somebody else's lock-free `environment.yml` is a step that either works or
+    leaves a half-installed tree, and this project has never run a single
+    DynamicMPNN inference to know which. What this does is fetch the weights,
+    check them, and print the three commands upstream documents -- which is
+    honest about where the work is, and leaves the person doing it able to see
+    what happened.
+    """
+    into = Path(getattr(args, "dynamicmpnn_weights", None)
+                or DYNAMICMPNN_WEIGHTS_DIR).expanduser()
+    python = str(getattr(args, "dynamicmpnn_python", "") or DYNAMICMPNN_PYTHON)
+
+    say("  DynamicMPNN needs an environment of its own; this does not build it.")
+    say("  Upstream's three steps, from its README:")
+    say(f"      git clone {DYNAMICMPNN_REPO}")
+    say("      conda env create -f environment.yml && conda activate dynamicmpnn")
+    say("      pip install -e .")
+    say("  Then point proteinCAD at it:")
+    say("      PROTEINCAD_DYNAMICMPNN_PYTHON=<that env>/bin/python")
+    say(f"      PROTEINCAD_DYNAMICMPNN_WEIGHTS={into}")
+    if python:
+        say(f"  configured interpreter: {python}"
+            + ("" if Path(python).exists() else "  (nothing there yet)"))
+
+    if getattr(args, "skip_weights", False):
+        say(f"  not fetching the checkpoints; publish them to {into} with")
+        say("  `deploy/aws/worker/build.sh weights dynamicmpnn`")
+        return
+    into.mkdir(parents=True, exist_ok=True)
+    for name, entry in DYNAMICMPNN_WEIGHTS.items():
+        path = into / name
+        if path.is_file() and path.stat().st_size == entry["bytes"] \
+                and git_blob_sha1(path) == entry["blob"]:
+            say(f"  {name} already there ({human(entry['bytes'])})")
+            continue
+        free = shutil.disk_usage(str(into)).free
+        if free < entry["bytes"] + 200_000_000:
+            raise SetupError(f"{human(entry['bytes'])} of {name} will not fit: {into} has "
+                             f"{human(free)} free")
+        path.unlink(missing_ok=True)
+        if not attempt(f"download {name}", download, entry["url"], path):
+            continue
+        if path.is_file() and git_blob_sha1(path) != entry["blob"]:
+            got = git_blob_sha1(path)
+            path.unlink(missing_ok=True)
+            attempt(f"check {name}", _refuse,
+                    f"{name} is not the file this build was written against: its git object "
+                    f"id is {got} and DYNAMICMPNN_WEIGHTS says {entry['blob']}. The address "
+                    "is a raw file on a branch, so the branch has probably moved; nothing "
+                    "here has ever loaded one of these files, so do not assume the new one "
+                    "is equivalent")
 
 
 def _refuse(message: str) -> None:
@@ -3275,6 +4155,10 @@ def run_setup(args) -> int:
     rfd3 = only == "rfd3"
     boltz = only == "boltz"
     ligandmpnn = only == "ligandmpnn"
+    dynamicmpnn = only == "dynamicmpnn"
+    # Excluded from `all` for every reason the ones above are, and one of its
+    # own: a checkout rather than a package, so there is nothing pip can pin.
+    prodit = only == "prodit"
     troubles: list = []
 
     def attempt(what, function, *arguments):
@@ -3423,6 +4307,59 @@ def run_setup(args) -> int:
         for problem in wrong:
             say("  ! " + problem)
         say("LigandMPNN is " + ("not ready." if wrong else "ready."))
+        return 1 if wrong else 0
+
+    if prodit:
+        say("\n=== 4/5  ProDiT")
+        setup_prodit(args, attempt, say)
+        model = ProditGenerator(
+            python=str(getattr(args, "prodit_python", "") or ""),
+            weights=str(getattr(args, "prodit_weights", "") or ""),
+            home=str(getattr(args, "prodit_home", "") or ""))
+        wrong = list(troubles)
+        found = prodit_probe(model.python, model.home) if Path(model.python).exists() else {
+            "error": f"no interpreter at {model.python}", "modules": {}}
+        if found.get("error"):
+            wrong.append(found["error"])
+        wrong += [f"cannot import {name} ({state})"
+                  for name, state in (found.get("modules") or {}).items() if state != "ok"]
+        if not getattr(args, "skip_weights", False):
+            for file in prodit_models_wanted(getattr(args, "prodit_models", None)):
+                wrong += model.installed(file)
+        for problem in wrong:
+            say("  ! " + problem)
+        say("ProDiT is " + ("not ready." if wrong else "ready."))
+        if not wrong:
+            say("  Ready means it imports and a checkpoint is there. NOTHING HAS EVER "
+                "SAMPLED A DESIGN WITH IT in this project -- not on a Mac, not on a card, "
+                "not on the hosted worker -- so the first run is the measurement. See "
+                "docs/prodit.md for what is known and what is not.")
+        return 1 if wrong else 0
+
+    if dynamicmpnn:
+        say("\n=== 4/5  DynamicMPNN")
+        setup_dynamicmpnn(args, attempt, say)
+        where = str(getattr(args, "dynamicmpnn_python", "") or DYNAMICMPNN_PYTHON)
+        model = DynamicMPNN(where, getattr(args, "dynamicmpnn_weights", None) or "")
+        wrong = list(troubles)
+        if not where or not Path(where).exists():
+            wrong.append(f"no interpreter at {where or '(unset)'}: the environment above has "
+                         "to be built by hand")
+        else:
+            found = dynamicmpnn_probe(where)
+            if found.get("error"):
+                wrong.append(found["error"])
+            wrong += [f"cannot import {name} ({state})"
+                      for name, state in (found.get("modules") or {}).items() if state != "ok"]
+        if not getattr(args, "skip_weights", False):
+            wrong += model.installed()
+        for problem in wrong:
+            say("  ! " + problem)
+        say("DynamicMPNN is " + ("not ready." if wrong else "ready."))
+        if not wrong:
+            say("  Ready means it imports and the checkpoint is there. NOTHING HAS EVER "
+                "DESIGNED A SEQUENCE WITH IT in this project: the first one to do so is the "
+                "first evidence that any of this works.")
         return 1 if wrong else 0
 
     say("\n=== 5/5  checking it can actually run")
@@ -4817,6 +5754,8 @@ def describe_options(models_dir=None) -> dict:
                  **rfaa_describe_options(models_dir)),
             dict(_plain(ENGINES_BY_ID["rfdiffusion3"]),
                  **rfd3_describe_options(models_dir)),
+            dict(_plain(ENGINES_BY_ID["prodit"]),
+                 **prodit_describe_options(models_dir)),
         ],
     }
 
@@ -7654,6 +8593,18 @@ ENGINES = (
              "builds a symmetric ring around an axle that is not symmetric, "
              "and the only one a Mac can run.",
      "kinds": ("binder",), "models": ("rfdiffusion3",)},
+    {"id": "prodit", "label": "ProDiT",
+     "help": "One transformer over both modalities: the amino acids by "
+             "discrete diffusion and the coordinates by continuous diffusion, "
+             "so a design arrives with its own sequence and needs no separate "
+             "sequence step. The only engine here that can be aimed at a "
+             "molecular function -- a Gene Ontology term -- rather than at a "
+             "geometry, and the only one with nothing to condition on in the "
+             "scene: no target, no hotspots, no ligand. What comes back is a "
+             "C-alpha trace, one atom a residue, which no sequence designer "
+             "here can read; the sequence beside it is the design. NOT RUN on "
+             "any hardware -- see docs/prodit.md.",
+     "kinds": ("binder",), "models": ("prodit",)},
 )
 
 ENGINES_BY_ID = {engine["id"]: engine for engine in ENGINES}
@@ -7957,6 +8908,8 @@ def modes_for_engine(name) -> tuple:
         return RFAA_MODES
     if name == "rfdiffusion3":
         return RFD3_MODES
+    if name == "prodit":
+        return PRODIT_MODES
     return RFDIFFUSION_MODES
 
 
@@ -7976,6 +8929,8 @@ def mode_spec_for(spec) -> dict:
         return rfaa_mode_spec((spec or {}).get("mode"))
     if engine == "rfdiffusion3":
         return rfd3_mode_spec((spec or {}).get("mode"))
+    if engine == "prodit":
+        return prodit_mode_spec((spec or {}).get("mode"))
     return mode_spec((spec or {}).get("mode"))
 
 
@@ -9811,6 +10766,790 @@ class Rfd3Generator(Generator):
              "always build all assemblies")
 
 
+# ----------------------------------------------- everything ProDiT can do
+#
+# Three protocols, and each one is a pair: an eval class of upstream's and the
+# config file upstream shipped for it. The pair is fixed, because the config
+# carries the architecture the checkpoint was trained with (see the note at the
+# top of the `prodit` section) -- so the checkpoint is not a setting here and a
+# protocol is not a set of flags, it is "upstream's own file, with these keys
+# changed".
+#
+# What a job changes is in `PRODIT_OWNED` below and nowhere else. Everything
+# else in the file upstream wrote is left exactly as they wrote it.
+
+PRODIT_MODES = (
+    {"id": "codesign", "label": "Sequence and shape together", "engine": "prodit",
+     "generates": ("sequence", "structure"),
+     "help": "A new protein of a given length from nothing: the amino acids and "
+             "the fold at once, out of one model. The shape that comes back is "
+             "a C-alpha trace -- one atom a residue, no N, C or O -- so it is a "
+             "starting shape and not a model you can hand to a sequence "
+             "designer. The sequence beside it is the design.",
+     "target": "none", "hotspots": "ignored", "contigs": "length",
+     "ligand": "none", "site": "none",
+     "models": ("prodit",), "groups": ("sampling", "run"),
+     "eval": "CodesignEval", "config": "experiments/codesign/config.yaml",
+     "checkpoint": "321M.ckpt",
+     "defaults": {"length": 100, "skew": 0, "seqTempStart": 1.0, "seqTempEnd": 0.1,
+                  "structTemp": 0.5}},
+    {"id": "function", "label": "Conditioned on a GO term", "engine": "prodit",
+     "generates": ("sequence", "structure"),
+     "help": "The same, aimed at a molecular function rather than a shape: give "
+             "one or more Gene Ontology terms (`GO:0004089`) and the model is "
+             "guided towards proteins predicted to have them. The only engine "
+             "here that takes a function as the thing to design for. Upstream "
+             "report that generations were predicted functional for 463 of the "
+             "915 terms they tried, which is a prediction and not an assay.",
+     "target": "none", "hotspots": "ignored", "contigs": "length",
+     "ligand": "none", "site": "none",
+     "models": ("prodit",), "groups": ("function", "sampling", "run"),
+     "eval": "FunctionConditioningEval", "config": "experiments/function/config.yaml",
+     "checkpoint": "576M.ckpt",
+     "defaults": {"length": 300, "steps": PRODIT_FUNCTION_STEPS, "guidance": 3,
+                  "skew": 1.0, "seqTempStart": 0.1, "seqTempEnd": 0.1,
+                  "structTemp": 0.5}},
+    {"id": "multistate", "label": "Two states of one protein", "engine": "prodit",
+     "generates": ("sequence", "structure"),
+     "help": "NOT WIRED UP, and listed so that what is missing is readable "
+             "rather than absent. Upstream's multistate protocol takes a "
+             "protein as a `.npz` in their own packing plus a per-residue mask "
+             "as a `.npy`, and the repository ships two of each (lysozyme, "
+             "carbonic anhydrase) and no program that makes one from a PDB. A "
+             "job here is refused with that sentence rather than being handed "
+             "a file the model cannot read.",
+     "target": "optional", "hotspots": "ignored", "contigs": "length",
+     "ligand": "none", "site": "none",
+     "models": ("prodit",), "groups": ("sampling", "run"),
+     "eval": "MultistateEditEval", "config": "experiments/lysozyme/config.yaml",
+     "checkpoint": "576M.ckpt", "available": False,
+     "defaults": {}},
+)
+
+PRODIT_MODES_BY_ID = {mode["id"]: mode for mode in PRODIT_MODES}
+PRODIT_DEFAULT_MODE = PRODIT_MODES[0]["id"]
+
+PRODIT_GROUPS = (
+    {"id": "function", "label": "Function",
+     "help": "Which molecular function the model is aimed at, and how hard. The "
+             "terms are the ones the checkpoint was trained with: a term that "
+             "is not in its vocabulary is refused by name."},
+    {"id": "sampling", "label": "Sampling",
+     "help": "How long the protein is and how the two diffusions are run. "
+             "Upstream scale the step count with the length for co-generation "
+             "-- 100 steps at 100 residues, 500 at 500 -- and use a flat 600 "
+             "for GO conditioning at 300."},
+    {"id": "run", "label": "Run",
+     "help": "How many to make, and in what size batch. A batch is sampled "
+             "together and written together, so the batch size is also how "
+             "often a design appears."},
+)
+
+PRODIT_OPTIONS = (
+    _option("length", "cfg.sample_length", "int", "sampling", "length",
+            "How many residues, exactly. ProDiT samples one length, not a "
+            f"range: the range in the panel is read as its top end. Up to "
+            f"{PRODIT_MAX_LENGTH}; above that nothing is known, because the "
+            "attention is quadratic in the length and no card here has run "
+            "this at all.", common=True),
+    _option("steps", "cfg.steps", "int", "sampling", "steps",
+            "Denoising steps, shared by both diffusions. Left out, the "
+            "protocol's own default: one step a residue for co-generation and "
+            "600 for GO conditioning, which are upstream's own numbers for "
+            "their own configs.", common=True),
+    _option("skew", "cfg.skew", "float", "sampling", "skew",
+            "Which of the two modalities is resolved first. 0 runs them "
+            "together, which is upstream's co-generation setting; 1.0 puts the "
+            "structure ahead of the sequence and is theirs for GO "
+            "conditioning. Negative puts the sequence first."),
+    _option("structTemp", "cfg.struct.temp_factor", "float", "sampling",
+            "structure temperature",
+            "Noise added back at each structure step, as a fraction. 0.5 in "
+            "every config upstream ship."),
+    _option("seqTempStart", "cfg.seq.temp_start", "float", "sampling",
+            "sequence temperature at the start",
+            "The sequence is unmasked over the run, and the temperature is "
+            "ramped from this to the one below. 1.0 to 0.1 is upstream's "
+            "co-generation ramp; GO conditioning holds 0.1 throughout."),
+    _option("seqTempEnd", "cfg.seq.temp_end", "float", "sampling",
+            "sequence temperature at the end", "The other end of that ramp."),
+    _option("goTerms", "cfg.terms", "list", "function", "GO terms",
+            "One or more Gene Ontology molecular-function terms, as ids: "
+            "`GO:0004089`. Each term gets its own designs, so two terms and "
+            "four designs is eight runs. A term outside the checkpoint's "
+            "vocabulary is refused with the vocabulary's size, not "
+            "substituted.", common=True, modes=("function",),
+            placeholder="GO:0004089"),
+    _option("guidance", "cfg.guidance", "float", "function", "guidance",
+            "How hard the GO term is pushed, as classifier-free guidance "
+            "against an unconditioned pass. 3 is upstream's. Higher follows "
+            "the term more closely and samples less widely.",
+            modes=("function",)),
+)
+
+PRODIT_OPTIONS_BY_KEY = {option["key"]: option for option in PRODIT_OPTIONS}
+
+# Ours: written into upstream's config by `prodit_plan`, and so not a setting
+# anybody may send. Everything outside this list is upstream's file untouched.
+PRODIT_OWNED = ("ckpt", "pretrained", "validate", "logger.name", "logger.neptune",
+                "logger.logfile", "trainer.devices", "trainer.accelerator",
+                "trainer.precision", "data.num_workers", "data.seed",
+                "evals", "evals.proteincad.savedir", "evals.proteincad.num_samples",
+                "evals.proteincad.batch", "evals.proteincad.run_inf",
+                "evals.proteincad.run_metrics", "tracks.FunctionTrack.go_vocab")
+
+# The eval block each protocol is run with: upstream's own, verbatim from the
+# config named on the mode, with the `run_*` flags settled. Two of those flags
+# are the whole arrangement, and they pull in opposite directions:
+#
+#   run_inf      gates the *sampling*, in `validation_step_extra`. It must be
+#                true or nothing is generated at all.
+#   run_metrics  gates `compute_metrics`, which is where every one of
+#                upstream's numbers comes from -- and every one of them shells
+#                out to a conda environment this project does not have
+#                (`eval` for ESMFold, `deepfri` for the GO recall, `chai` for
+#                Chai-1), or to a sibling checkout of DeepFRI. It is false
+#                here, and that is why a ProDiT design arrives with no
+#                self-consistency number beside it. The numbers this project
+#                puts on a design come from its own stages: Boltz or ESMFold
+#                for the fold, PLACER for a site.
+#
+# `run_metrics` is read with a default of True, so leaving it out would run the
+# DeepFRI call on every GO job and fail after the designs had landed.
+PRODIT_EVAL_TEMPLATES = {
+    "codesign": {
+        "type": "CodesignEval",
+        "num_samples": PRODIT_DEFAULT_DESIGNS, "batch": PRODIT_DEFAULT_DESIGNS,
+        "sample_length": 100, "steps": 100, "skew": 0,
+        "struct": {"edm": "${edm}", "temp_factor": 0.5, "sde_weight": 1.0,
+                   "align": False},
+        "seq": {"temp_start": 1.0, "temp_end": 0.1, "strategy": "dplm", "noise": 20,
+                "logits": "gumbel", "adjust_unmasked": False,
+                "replace_unmasked": True, "topk_temp": 0.0, "allow_mutation": False},
+        "run_inf": True, "run_metrics": False, "run_chai": False,
+        "run_designability": False, "run_pmpnn_designability": False,
+        "run_diversity": False, "run_secondary": False, "run_plot": False,
+        "savedir": "",
+    },
+    "function": {
+        "type": "FunctionConditioningEval",
+        "terms": [], "num_samples": PRODIT_DEFAULT_DESIGNS,
+        "batch": PRODIT_DEFAULT_DESIGNS, "guidance": 3,
+        "sample_length": 300, "steps": PRODIT_FUNCTION_STEPS, "skew": 1.0,
+        "struct": {"edm": "${edm}", "temp_factor": 0.5, "sde_weight": 1.0,
+                   "align": False, "sde_exp": 0},
+        "seq": {"temp_start": 0.1, "temp_end": 0.1, "strategy": "random", "noise": 20,
+                "logits": "standard", "adjust_unmasked": False,
+                "replace_unmasked": False, "topk_temp": 0.0, "allow_mutation": False},
+        "go_vocab": "splits/go_vocab.json",
+        "target_go_terms": "splits/deepfri_molecular_function_terms.txt",
+        "max_depth": 86, "threshold": 0.25,
+        "run_inf": True, "run_metrics": False, "run_chai": False,
+        "run_designability": False, "run_pmpnn_designability": False,
+        "run_diversity": False, "run_secondary": False, "run_plot": False,
+        "savedir": "",
+    },
+}
+
+# Where the GO vocabulary lives inside the checkout, and what it is: a JSON
+# object whose keys are term ids and whose values start with the index the
+# model was trained to use for that term. `FunctionConditioningEval` looks a
+# term up in it with `[]`, so a term it does not have is a KeyError in the
+# first batch -- which is a model load and a dataloader worth of waiting for a
+# typo. Checked here instead, by name, before anything is started.
+PRODIT_GO_VOCAB = "splits/go_vocab.json"
+
+
+def prodit_mode_spec(name) -> dict:
+    return PRODIT_MODES_BY_ID.get(str(name or PRODIT_DEFAULT_MODE),
+                                  PRODIT_MODES_BY_ID[PRODIT_DEFAULT_MODE])
+
+
+def prodit_go_terms(home: str = "") -> dict:
+    """The checkpoint's GO vocabulary, read from the checkout, or {}.
+
+    Empty means the checkout is not here -- which is a different answer from
+    "the term is not in it", and the plan says so rather than refusing every
+    term on a machine that simply has no ProDiT installed.
+    """
+    path = Path(home or PRODIT_HOME).expanduser() / PRODIT_GO_VOCAB
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def prodit_describe_options(models_dir=None) -> dict:
+    """The ProDiT catalogue, as the browser and the agent get it."""
+    return {
+        "modes": [_plain(mode) for mode in PRODIT_MODES],
+        "groups": [dict(group) for group in PRODIT_GROUPS],
+        "options": [_plain(option) for option in PRODIT_OPTIONS],
+        "owned": list(PRODIT_OWNED),
+        "licence": {
+            "code": PRODIT_LICENCE,
+            "weights": PRODIT_WEIGHTS_LICENCE or "none published",
+            "note": "MIT for the code. The checkpoints are served from a bucket "
+                    "with no licence beside them, so what may be done with them "
+                    "is not stated anywhere -- see docs/noncommercial.md.",
+        },
+        "limits": {
+            "max_length": PRODIT_MAX_LENGTH,
+            "backbone": "ca_only",
+            "note": "The structure is a C-alpha trace: one atom a residue. It "
+                    "cannot be sequenced by ProteinMPNN or LigandMPNN, which "
+                    "need N, CA, C and O. The sequence ProDiT writes beside it "
+                    "is the design, and it is what to fold or predict from.",
+        },
+    }
+
+
+def prodit_plan(spec: dict) -> dict:
+    """What this job would run, worked out once.
+
+    `rfd3_plan`'s arrangement, for its reason: the server runs this to accept a
+    job and the worker runs it to run one, so what is refused and what is run
+    cannot disagree. It returns the eval block that will be written into
+    upstream's own config, the keys that will be set outside it, every note
+    worth saying and every reason it cannot run.
+
+    It never touches the model, the checkout or the network, so the hosted API
+    can run it on a machine with no ProDiT on it at all. The one thing it reads
+    from disk is the GO vocabulary, and it says which answer it is giving when
+    that file is not there.
+    """
+    spec = spec or {}
+    problems: list = []
+    notes: list = []
+    name = str(spec.get("mode") or PRODIT_DEFAULT_MODE)
+    if name not in PRODIT_MODES_BY_ID:
+        return {"problems": [f"'{name}' is not a ProDiT protocol: "
+                             f"{', '.join(PRODIT_MODES_BY_ID)}"],
+                "notes": [], "document": {}, "settings": {}, "mode": name}
+    mode = prodit_mode_spec(name)
+    run = dict(spec.get("run") or {})
+    binder = dict(spec.get("binder") or {})
+
+    if mode.get("available") is False:
+        problems.append(
+            f"the {mode['label'].lower()} protocol is not wired up. Upstream's "
+            "`MultistateEditEval` takes the starting protein as a `.npz` in their own "
+            "packing and the residues to hold as a `.npy` mask, and ships two of each "
+            "with no program that makes either from a PDB. Writing one here would mean "
+            "guessing their array names and dtypes, which is how a model silently "
+            "designs against the wrong thing. For two states of one protein, use the "
+            "two-state route that is built: RFdiffusion3 for the backbones and "
+            "`switch_evidence` for the number.")
+
+    # Length. ProDiT takes one exact number, so a range is read as its top end
+    # and the number used is said out loud rather than quietly chosen.
+    low = int(binder.get("lengthMin") or 0)
+    high = int(binder.get("lengthMax") or 0)
+    asked = run.get("length")
+    length = int(asked or high or low or (mode.get("defaults") or {}).get("length") or 0)
+    if asked in (None, "") and high and low and low != high:
+        notes.append(f"ProDiT samples one length and not a range; {high} residues "
+                     f"(the top of {low}-{high}) is what will be sampled. `length` "
+                     "says it directly.")
+    if length < 16:
+        problems.append(f"{length or 'no'} residues is not a protein to sample: "
+                        "ProDiT needs a length, and the shortest upstream ran is 100")
+    elif length > PRODIT_MAX_LENGTH:
+        problems.append(
+            f"{length} residues is over the {PRODIT_MAX_LENGTH} this build will send. "
+            "Upstream's own configs stop at 500, the attention is quadratic in the "
+            "length, and nobody has run this engine on a card here -- so above that "
+            "the only thing that would be learned is where the memory runs out, at "
+            "the cost of the run. Raise PRODIT_MAX_LENGTH deliberately if that is "
+            "the experiment.")
+
+    # Nothing but a length and a function reaches this model.
+    if (spec.get("target") or {}).get("hotspots"):
+        notes.append("ProDiT conditions on nothing in the scene, so the picked "
+                     "residues are not used. They are left in the spec and ignored.")
+    if str(run.get("ligand") or "").strip() or (spec.get("target") or {}).get("ligands"):
+        problems.append(
+            "ProDiT cannot design around a ligand: `model.ligand` is false in every "
+            "config upstream shipped, so the published checkpoints have no ligand "
+            "head, and the ligand branch in their code reads a chemical component "
+            "dictionary the repository does not ship. RFdiffusion3 is the engine for "
+            "a protein around a cofactor, an ion or a nucleotide.")
+
+    terms = _as_list(run.get("goTerms") or [])
+    if name == "function":
+        if not terms:
+            problems.append("the GO protocol needs at least one term, as an id: "
+                            "`GO:0004089`. `prodit_guide` topic `function` has the "
+                            "ones upstream report working.")
+        vocabulary = prodit_go_terms()
+        if vocabulary:
+            unknown = [term for term in terms if term not in vocabulary]
+            if unknown:
+                problems.append(
+                    f"the checkpoint's vocabulary has no {', '.join(unknown[:6])}"
+                    + (f" (and {len(unknown) - 6} more)" if len(unknown) > 6 else "")
+                    + f". It has {len(vocabulary)} terms, and they are the keys of "
+                    f"{PRODIT_GO_VOCAB} in the checkout. A term is not substituted "
+                    "for a nearby one, because a design for the wrong function "
+                    "scores as a design.")
+        else:
+            notes.append("the GO vocabulary could not be read here, so the terms were "
+                         "not checked against it. On the machine that runs the job an "
+                         "unknown term is a KeyError in the first batch.")
+    elif terms:
+        problems.append(f"GO terms are the `function` protocol's: {name} does not take "
+                        "them, and sending them to it would condition on nothing")
+
+    designs = max(1, int(run.get("numDesigns") or PRODIT_DEFAULT_DESIGNS))
+    batch = max(1, min(designs, int(run.get("batchSize") or designs)))
+    steps = int(run.get("steps") or 0) or (
+        PRODIT_FUNCTION_STEPS if name == "function"
+        else max(100, length * PRODIT_STEPS_PER_RESIDUE))
+    if steps < 10:
+        problems.append(f"{steps} denoising steps is not a run; upstream's are 100 to 600")
+
+    # The block upstream's config will be given, built from theirs.
+    template = PRODIT_EVAL_TEMPLATES.get(name) or PRODIT_EVAL_TEMPLATES["codesign"]
+    document = json.loads(json.dumps(template))
+    document.update(sample_length=length, steps=steps, num_samples=designs, batch=batch)
+    for key, into in (("skew", ("skew",)),
+                      ("structTemp", ("struct", "temp_factor")),
+                      ("seqTempStart", ("seq", "temp_start")),
+                      ("seqTempEnd", ("seq", "temp_end")),
+                      ("guidance", ("guidance",))):
+        if run.get(key) in (None, ""):
+            continue
+        if into[0] not in document:
+            problems.append(f"{key} is not a setting the {name} protocol has")
+            continue
+        where = document if len(into) == 1 else document[into[0]]
+        where[into[-1]] = float(run[key])
+    if name == "function":
+        document["terms"] = terms
+        # Each term gets `num_samples` designs of its own: upstream's
+        # __len__ is len(terms) * num_samples. Said here because the number of
+        # designs that come back is then not the number that was asked for.
+        if len(terms) > 1:
+            notes.append(f"{len(terms)} terms x {designs} designs = "
+                         f"{len(terms) * designs} designs, which is upstream's "
+                         "arithmetic: each term is sampled num_samples times.")
+
+    seed = int(run.get("seed") or 0) or random.randint(1, 2 ** 31 - 1)
+    notes.append("upstream's `train.py` never calls `seed_everything`, so the seed "
+                 f"below ({seed}) is written into the config and recorded on every "
+                 "design, and whether it makes a run repeatable has not been checked "
+                 "here. Two runs of the same job may differ.")
+    device = prodit_device(spec)
+    settings = {
+        "ckpt": mode["checkpoint"],
+        "validate": True,
+        "logger.name": "proteincad",
+        "logger.neptune": False,
+        "logger.logfile": None,
+        "trainer.devices": 1,
+        "trainer.accelerator": device,
+        # 16-mixed is upstream's and is a GPU setting. On the CPU it is slower
+        # than full precision and some of these ops have no half kernel at all.
+        "trainer.precision": "16-mixed" if device == "gpu" else "32-true",
+        "data.num_workers": 0,
+        "data.seed": seed,
+    }
+    if device == "cpu":
+        notes.append("this machine has no card this engine will use, so it is set to "
+                     "the CPU at full precision. Nobody has timed that: a 300-residue "
+                     "design is 600 passes through a 576M-parameter transformer.")
+    return {
+        "problems": problems, "notes": notes, "mode": name,
+        "document": document, "settings": settings,
+        "eval": mode["eval"], "config": mode["config"],
+        "checkpoint": mode["checkpoint"], "length": length, "designs": designs,
+        "batch": batch, "steps": steps, "seed": seed, "terms": terms,
+        "expected": (len(terms) or 1) * designs if name == "function" else designs,
+    }
+
+
+# Run in ProDiT's own interpreter, because merging a config is OmegaConf's job
+# and OmegaConf is not in this project's standard library. It does four things
+# and nothing else: load the file upstream shipped, put this job's eval block in
+# place of theirs, set the keys in `PRODIT_OWNED`, and make the paths upstream
+# wrote relative to their repository absolute -- because `train.py` is run from
+# the job's own directory and not from the checkout.
+#
+# It never loads the model and never touches the network, so a fault in a job is
+# a second rather than a checkpoint load.
+PRODIT_CONFIG_SCRIPT = r'''
+import json, os, sys
+from omegaconf import OmegaConf
+
+request = json.loads(sys.stdin.read())
+home = request["home"]
+cfg = OmegaConf.load(request["base"])
+
+# Theirs out, ours in, under one name. Upstream's configs carry five eval
+# blocks (one per length) and every one of them would be sampled.
+cfg.evals = OmegaConf.create({"proteincad": request["document"]})
+
+for key, value in request["settings"].items():
+    OmegaConf.update(cfg, key, value, merge=False)
+
+# `splits/go_vocab.json` and friends are written relative to the checkout.
+def absolute(node, path=""):
+    if OmegaConf.is_dict(node):
+        for key in list(node.keys()):
+            absolute(node[key], f"{path}.{key}" if path else str(key))
+            value = node[key]
+            if isinstance(value, str) and value.startswith("splits/"):
+                node[key] = os.path.join(home, value)
+
+absolute(cfg)
+OmegaConf.save(cfg, request["out"], resolve=True)
+print("CONFIG " + json.dumps({
+    "out": request["out"],
+    "dim": int(cfg.model.dim),
+    "tracks": sorted(cfg.tracks.keys()),
+    "eval": str(cfg.evals.proteincad.type),
+    "ckpt": str(cfg.ckpt),
+    "savedir": str(cfg.evals.proteincad.savedir),
+}))
+'''
+
+
+def prodit_sequence(text: str) -> str:
+    """The one sequence in a FASTA upstream wrote, or ""."""
+    lines = [line.strip() for line in str(text or "").splitlines()]
+    return "".join(line for line in lines if line and not line.startswith(">")).upper()
+
+
+def prodit_design(plan: dict, pdb_text: str, sequence: str) -> tuple:
+    """One design, checked against what was asked for.
+
+    Checked rather than trusted, because the only thing between this and a
+    plausible-looking wrong answer is arithmetic: the file is a C-alpha trace,
+    so "the right length" and "the right residues" are the whole of what can be
+    verified about it here. A design that does not match is returned with the
+    mismatch on it rather than dropped, so a run that went wrong says so.
+    """
+    lines = list(atom_lines(pdb_text))
+    others = sorted({line[12:16].strip().upper() for line in lines} - {"CA"})
+    metrics = {
+        "source": "prodit",
+        "backbone": "ca_only",
+        "sequence": sequence,
+        "length": len(sequence),
+        "residues": len(lines),
+        "checkpoint": plan.get("checkpoint", ""),
+        "protocol": plan.get("mode", ""),
+        "steps": plan.get("steps", 0),
+        "seed": plan.get("seed", 0),
+        "prodit_note": "a C-alpha trace and the sequence that was designed with it. "
+                       "ProteinMPNN and LigandMPNN cannot read a trace; fold or "
+                       "predict from the sequence instead.",
+    }
+    if plan.get("terms"):
+        metrics["go_terms"] = list(plan["terms"])
+    wrong = []
+    if len(lines) != plan.get("length"):
+        wrong.append(f"{len(lines)} residues came back and {plan.get('length')} "
+                     "were asked for")
+    if sequence and len(sequence) != len(lines):
+        wrong.append(f"the sequence is {len(sequence)} long and the trace is "
+                     f"{len(lines)} residues")
+    if others:
+        wrong.append("the file has atoms other than CA in it (" + ", ".join(others[:6])
+                     + "), which is not what this model writes")
+    if "X" in sequence:
+        wrong.append(f"{sequence.count('X')} residues came back unassigned (X), which "
+                     "means the sequence diffusion did not finish unmasking")
+    if wrong:
+        metrics["mismatch"] = "; ".join(wrong)
+    return pdb_text, metrics
+
+
+# --------------------------------------------------------- running ProDiT
+
+
+class ProditGenerator(Generator):
+    """Runs ProDiT over the spec.
+
+    Two processes. The first merges this job into the config upstream shipped
+    and writes it next to the job; the second is `train.py --validate`, which is
+    how upstream sample. Both run in ProDiT's own interpreter, from the job's
+    own directory, with the checkout on PYTHONPATH -- `train.py` makes
+    `workdir/<name>/` beside wherever it is started, and in the container the
+    checkout is a read-only layer.
+
+    NOTHING HERE HAS BEEN RUN. The plan, the config this writes, the refusals
+    and the reading-back are covered by `tools/check_prodit.py` against a
+    stand-in interpreter; the model itself has not been installed, on this Mac
+    or anywhere else, so every number this would report is still unmeasured.
+    """
+
+    name = "prodit"
+    SETUP = "run `python colab_worker.py setup --only prodit`"
+
+    def __init__(self, python: str = "", weights: str = "", home: str = ""):
+        self.python = str(python or PRODIT_PYTHON)
+        self.home = str(home or PRODIT_HOME)
+        self.weights = Path(str(weights or PRODIT_WEIGHTS_DIR)).expanduser()
+        self._report: dict | None = None
+
+    def report(self) -> dict | None:
+        return self._report
+
+    def checkpoint(self, name: str) -> Path:
+        return self.weights / name
+
+    def installed(self, checkpoint: str = "") -> list:
+        """What is missing, found by looking rather than by importing.
+
+        Cheap on purpose, like RFdiffusion3's: the probe imports torch and
+        Lightning, which is half a minute the first time, and this is asked at
+        the local server's startup to decide whether to offer a runner at all.
+        """
+        found = []
+        if not Path(self.python).exists():
+            found.append(f"no ProDiT interpreter at {self.python} — {self.SETUP}")
+        if not (Path(self.home) / PRODIT_MARKER).is_file():
+            found.append(f"no ProDiT checkout at {self.home} (no {PRODIT_MARKER} in it) "
+                         f"— {self.SETUP}")
+        wanted = [checkpoint] if checkpoint else list(PRODIT_WEIGHTS)
+        for entry in wanted:
+            path = self.checkpoint(entry)
+            if not path.is_file():
+                found.append(
+                    f"no ProDiT checkpoint at {path} ({human(PRODIT_WEIGHTS[entry]['bytes'])}) "
+                    f"— {self.SETUP}, or publish it with deploy/aws/worker/build.sh "
+                    "weights prodit")
+        return found
+
+    def diagnose(self) -> dict:
+        report = {"interpreter": self.python, "home": self.home,
+                  "weights": sorted(name for name in PRODIT_WEIGHTS
+                                    if self.checkpoint(name).is_file())}
+        problems = self.installed()
+        if not any("interpreter" in p or "checkout" in p for p in problems):
+            report.update(prodit_probe(self.python, self.home))
+            if report.get("error"):
+                problems.append(report["error"])
+            broken = {name: state for name, state in (report.get("modules") or {}).items()
+                      if state != "ok"}
+            for name, state in list(broken.items())[:3]:
+                problems.append(f"cannot import {name} ({state}) — {self.SETUP}")
+            wanted = {mode["eval"] for mode in PRODIT_MODES
+                      if mode.get("available") is not False}
+            missing = sorted(wanted - set(report.get("evals") or wanted))
+            if missing:
+                problems.append(f"this checkout has no {', '.join(missing)}, so the "
+                                "protocols that need it cannot run. It is pinned to "
+                                f"{PRODIT_COMMIT[:8]}; a different commit is a different "
+                                "set of protocols")
+            if not report.get("error") and prodit_device() == "gpu" and not report.get("cuda"):
+                problems.append("no CUDA device. PROTEINCAD_PRODIT_DEVICE=cpu runs this "
+                                "on the CPU, which nobody here has timed")
+        report["problems"] = problems
+        self._report = report
+        return report
+
+    def problems(self) -> list:
+        return self.diagnose()["problems"]
+
+    # Where a run has got to. Upstream print nothing between the model loading
+    # and a batch finishing, so these are the few lines there are, and a design
+    # landing is what progress is actually read from.
+    STAGES = (
+        ("CONFIG ", "writing the config"),
+        ("Restoring states from the checkpoint", "loading the checkpoint"),
+        ("Loaded model weights", "loading the model"),
+        ("Validation DataLoader", "sampling"),
+    )
+
+    HINTS = (
+        ("size mismatch for",
+         "the checkpoint and the config disagree about the architecture, which should not "
+         "be possible: each protocol names the config upstream shipped with its own "
+         "checkpoint. Check that the checkpoint in the weights directory is the file it "
+         "is named after."),
+        ("no module named 'openprot'",
+         f"the checkout is not on PYTHONPATH, or it is not a ProDiT checkout — {SETUP}"),
+        ("attributeerror: 'structuregenerationeval' object has no attribute",
+         "upstream's unconditional-structure eval overrides the setup that builds the "
+         "schedules its sampler reads. That protocol is not offered here for this reason."),
+        ("switch_conda_env.sh",
+         "an eval tried to shell out to a second conda environment, which means "
+         "`run_metrics` did not reach the config. Nothing here installs those "
+         "environments; the designs that landed are still good."),
+        ("keyerror: 'go:",
+         "that GO term is not in the checkpoint's vocabulary. The vocabulary is the keys "
+         f"of {PRODIT_GO_VOCAB} in the checkout."),
+        ("out of memory", OUT_OF_MEMORY + " For this engine the length is the thing to "
+                          "cut first: the attention is quadratic in it."),
+        ("neptune", "the experiment tracker tried to reach the network. `logger.neptune` "
+                    "is false in every config this writes, so this is a new path."),
+        ("mps", "this engine has not been run on Apple's GPU. PROTEINCAD_PRODIT_DEVICE=cpu "
+                "is what is set here by default on a Mac."),
+    )
+
+    @staticmethod
+    def fault(output: list) -> str:
+        """The exception's own line, out of a page of traceback."""
+        for index in range(len(output) - 1, -1, -1):
+            text = output[index].strip(" │|╭╰─\t")
+            if re.match(r"^[\w.]*(Error|Exception|Interrupt)\b", text):
+                rest = [line.strip(" │|\t") for line in output[index + 1:index + 4]]
+                return " ".join([text] + [r for r in rest if r])[:600]
+        return ""
+
+    def explain(self, returncode: int, output: list, what: str = "ProDiT") -> str:
+        joined = "\n".join(output[-60:]).lower()
+        hints = [hint for needle, hint in self.HINTS if needle in joined]
+        missing = re.search(r"no module named ['\"]([\w.]+)['\"]", joined)
+        if missing:
+            hints.append(f"{missing.group(1)} is not importable — {self.SETUP}")
+        parts = [f"{what} exited with {returncode}"]
+        fault = self.fault(output)
+        if fault:
+            parts.append(fault)
+        if hints:
+            parts.append("Likely cause: " + "\n  ".join(dict.fromkeys(hints)))
+        if not fault:
+            parts.append("--- last output ---\n" + "\n".join(
+                line for line in output[-20:] if line.strip()))
+        return "\n".join(parts)
+
+    def write_config(self, plan: dict, work: Path, out: Path) -> tuple:
+        """Merge this job into upstream's config. Returns (path, summary)."""
+        document = dict(plan["document"], savedir=str(out))
+        settings = dict(plan["settings"])
+        settings["ckpt"] = str(self.checkpoint(plan["checkpoint"]))
+        request = {
+            "base": str(Path(self.home) / plan["config"]),
+            "home": str(self.home),
+            "out": str(work / "config.yaml"),
+            "document": document,
+            "settings": settings,
+        }
+        done = subprocess.run(
+            [self.python, "-c", PRODIT_CONFIG_SCRIPT], input=json.dumps(request),
+            capture_output=True, text=True, timeout=600, cwd=str(work),
+            env=prodit_environment(work, self.home))
+        for line in reversed((done.stdout or "").splitlines()):
+            if line.startswith("CONFIG "):
+                return Path(request["out"]), json.loads(line[7:])
+        tail = ((done.stdout or "") + (done.stderr or "")).splitlines()
+        raise SetupError(self.explain(done.returncode, tail, "the config step"))
+
+    def generate(self, spec, job):
+        plan = prodit_plan(spec)
+        if plan["problems"]:
+            job["error"] = ("this job cannot be run:\n"
+                            + "\n".join("  ! " + problem for problem in plan["problems"]))
+            return
+        missing = self.installed(plan["checkpoint"])
+        if missing:
+            job["error"] = ("cannot run ProDiT here:\n"
+                            + "\n".join("  ! " + problem for problem in missing))
+            return
+        expected = int(plan["expected"])
+
+        work = Path(tempfile.mkdtemp(prefix="proteincad_prodit_"))
+        process = None
+        try:
+            out = work / "designs"
+            out.mkdir()
+            job["stage"] = "writing the config"
+            try:
+                config, summary = self.write_config(plan, work, out)
+            except SetupError as error:
+                job["error"] = str(error)
+                return
+            command = [self.python, str(Path(self.home) / PRODIT_MARKER),
+                       "--config", str(config), "--validate",
+                       "--devices", "1", "--workers", "0"]
+            job["log"] = (" ".join(command) + "\n"
+                          + json.dumps({"eval": plan["document"],
+                                        "set": plan["settings"],
+                                        "config": summary}, indent=1))
+            print("[proteincad] " + " ".join(command), flush=True)
+            for note in plan["notes"]:
+                print("[proteincad] " + note, flush=True)
+
+            process = subprocess.Popen(
+                command, cwd=str(work), env=prodit_environment(work, self.home),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                errors="replace")
+            lines: queue.Queue = queue.Queue()
+            reader = threading.Thread(
+                target=lambda: [lines.put(line) for line in process.stdout], daemon=True)
+            reader.start()
+            output: list = []
+            seen: set = set()
+            job["stage"] = "starting"
+
+            def collect():
+                """Pick up designs as they land.
+
+                A batch is written together: the trace first and the FASTA
+                after it, one file a design. The FASTA is what is waited for,
+                and a FASTA whose sequence is not the length that was asked for
+                is one still being written -- so the length check is both the
+                completeness test and the correctness test.
+                """
+                for path in sorted(out.glob("sample*.fasta")):
+                    if "_traj" in path.name or path.name in seen:
+                        continue
+                    if len(job["designs"]) >= expected:
+                        continue
+                    trace = path.with_suffix(".pdb")
+                    try:
+                        sequence = prodit_sequence(path.read_text())
+                        pdb = trace.read_text()
+                    except OSError:
+                        continue
+                    if not sequence or not pdb.strip():
+                        continue
+                    seen.add(path.name)
+                    pdb, metrics = prodit_design(plan, pdb, sequence)
+                    job["designs"].append({
+                        "name": f"prodit_{len(job['designs']) + 1:02d}",
+                        "pdb": pdb, "metrics": metrics})
+                    job["progress"] = len(job["designs"])
+                    job["stage"] = f"designed {len(job['designs'])} of {expected}"
+
+            while True:
+                if job["cancel"]:
+                    process.terminate()
+                    return
+                try:
+                    text = lines.get(timeout=0.5).rstrip()
+                except queue.Empty:
+                    text = None
+                if text is not None:
+                    print(text[:240], flush=True)
+                    output.append(text[:400])
+                    del output[:-400]
+                    for needle, stage in self.STAGES:
+                        if needle in text:
+                            job["stage"] = stage
+                elif process.poll() is not None and not reader.is_alive():
+                    break
+                collect()
+            collect()
+            if process.returncode not in (0, None) and not job["designs"]:
+                job["error"] = self.explain(process.returncode, output)
+            elif not job["designs"]:
+                job["error"] = ("ProDiT finished and wrote no designs.\n"
+                                + "\n".join(output[-12:]))
+            elif len(job["designs"]) < expected:
+                job["stage"] = (f"{len(job['designs'])} of {expected} designs; the run "
+                                "then stopped: "
+                                + (self.fault(output) or f"exit {process.returncode}"))
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+            shutil.rmtree(work, ignore_errors=True)
+
+
 # ------------------------------------------------- stage two: sequence, fold
 
 
@@ -10234,6 +11973,32 @@ NO_PREFERENCE_SCORE = (
     "measured with ProteinMPNN instead -- which cannot see the ion. For a switch that "
     "turns on a bound ion, read the number as backbone preference only.")
 
+# Per designer, because the reason the scorer is not the designer differs. The
+# DynamicMPNN one is the sharper case: it is not that the model cannot be asked
+# for a number, it is that the number here comes from the model whose
+# approximation of this question DynamicMPNN exists to replace -- so a design
+# that scores badly may be a worse sequence or may be a sequence ProteinMPNN
+# would never have written. The control is what keeps the comparison honest
+# either way, because it is scored by the same scorer.
+NO_PREFERENCE_SCORER = (
+    "no preference was measured: this worker has no ProteinMPNN, which is the only model here "
+    "that can score a sequence it was given. The designs are a sequence for every state and "
+    "nothing says whether one of them suits a state better than another, so do not report a "
+    "preference from this job. The measurement is a second `fold_design` on a worker that has "
+    "ProteinMPNN, over the same states.")
+
+PREFERENCE_CAVEATS = {
+    "dynamicmpnn": (
+        "DynamicMPNN does not score a sequence, its own or anyone's: its sampler writes "
+        "sequences and lengths and no likelihoods. So this preference was measured with "
+        "ProteinMPNN -- a different architecture, and the one whose tied-chain approximation "
+        "of multi-state design DynamicMPNN was built to replace. Read it as what ProteinMPNN "
+        "thinks of this sequence on each backbone, against the same shuffled control, and not "
+        "as DynamicMPNN's own verdict. Upstream's own numbers come from folding every sample "
+        "and normalising against decoy structures; the comparable check here is a fold of both "
+        "states with a decoy, which is what `switch_evidence` asks for."),
+}
+
 
 def scrambled(parts: list, seed: int) -> list:
     """The same residues in a shuffled order, chain by chain.
@@ -10350,7 +12115,7 @@ def realized_preference(mpnn, pdb_text: str, run: dict, sequences: list, chains:
                                 f"{-block['realized']:.4f}, which is what compatibility "
                                 "across the states looks like")
         if designed_by != "proteinmpnn":
-            block["caveat"] = NO_PREFERENCE_SCORE
+            block["caveat"] = PREFERENCE_CAVEATS.get(designed_by, NO_PREFERENCE_SCORE)
         out.append(block)
     return out
 
@@ -10804,14 +12569,427 @@ class LigandMPNN:
                          + ("\n--- last output ---\n" + "\n".join(spoken[-10:]) if spoken else ""))
 
 
+# ------------------------------------------- stage two: several conformations
+#
+# Word for word the Python's, and the JS's: each of these sentences is also in
+# agent_tools.py and in web/src/agent/tools.js, because a refusal worded twice is
+# a refusal that will eventually disagree with itself. `check_agent.mjs` compares
+# them.
+NO_DYNAMICMPNN_WEIGHTS = (
+    "DynamicMPNN cannot weight a conformation. Its evaluation config has a `state1` and a "
+    "`state2` and no coefficient on either, so a weighted job would quietly return a sequence "
+    "compatible with both states -- which is not a switch -- while the reply called it a "
+    "preference. ProteinMPNN carries weights: its tied decoding sums the states' logits and a "
+    "negative weight subtracts one. Name `proteinmpnn` as the `sequencer` for a weighted "
+    "multi-state job. What DynamicMPNN is for is the unweighted question -- one sequence that "
+    "suits every state it was shown -- which it was trained on and ProteinMPNN's tie file only "
+    "approximates.")
+
+NO_DYNAMICMPNN_ONE_STATE = (
+    "DynamicMPNN needs at least two conformations: it is an inverse-folding model for a protein "
+    "shown more than once, and with one structure it has nothing the other two designers do not "
+    "do better. Pass `states` -- a list of structures of the SAME protein -- instead of `file`, "
+    "or name `proteinmpnn` (or `ligandmpnn`, which can see a ligand) for a single structure.")
+
+TOO_MANY_DYNAMICMPNN_STATES = (
+    "DynamicMPNN takes two conformations here, and this job has {n}. Upstream's README says the "
+    "single-chain checkpoints support up to five (k=2,3,5) and the shipped evaluation pipeline "
+    "does not: its config declares `eval.targets.state1` and `eval.targets.state2`, and "
+    "`build_request` reads those two keys by name rather than looping, so a third state is "
+    "SILENTLY IGNORED and the answer comes back designed against the first two with nothing "
+    "saying so. Refused rather than run, because a quietly two-state answer to a five-state "
+    "question is the expensive kind of wrong. Send two states, or name `proteinmpnn`, whose "
+    "tied decoding takes as many as you give it.")
+
+NO_DYNAMICMPNN_SCORE = (
+    "A DynamicMPNN design has no score of its own. Its sampler writes `samples.csv` with three "
+    "columns -- id, sequence, length -- and no log likelihood, perplexity or recovery beside a "
+    "sequence; the numbers in its paper come from a second path that folds every sample with a "
+    "local AlphaFold 3 and normalises against decoy structures, which is not available here. So "
+    "`mpnn_score` and `mpnn_confidence` are absent on these designs rather than zero, the "
+    "designs come back in the order they were sampled rather than best first, and what judges "
+    "them is the `preference` block beside each one -- ProteinMPNN scored against each state "
+    "with the design's own shuffled sequence as the control -- plus a fold check. Do not report "
+    "a number for one of these designs without saying which model produced the number and what "
+    "the control was.")
+
+NO_DYNAMICMPNN_HOLD = (
+    "DynamicMPNN cannot hold a residue. There is no fixed-position key anywhere in its "
+    "evaluation config, so a hold would be dropped and the design would come back with the "
+    "residue changed and nothing saying so. For an active site that must survive a two-state "
+    "design, name `proteinmpnn`, which takes held positions in a multi-state job.")
+
+NO_DYNAMICMPNN_CONTEXT = (
+    "DynamicMPNN is given one chain per conformation, and these states carry chains that are "
+    "neither designed nor recorded as that state's context ({extra}). The states go into one "
+    "file under new names and only the DESIGNED chains are written down per state, so there is "
+    "nothing here that says which file an undesignated chain belongs to -- and putting it in "
+    "the wrong state's file would change the neighbourhood the sequence is chosen against "
+    "without failing. Design each state as a single chain, or name `proteinmpnn`, which sees "
+    "the whole joined file.")
+
+NO_DYNAMICMPNN_MANY_CHAINS = (
+    "DynamicMPNN designs one chain per conformation. Its config gives each state a `pdb_path` "
+    "and a single `chain_id`, so a state that designs several chains -- a ring in two "
+    "conformations, say -- has no way of being asked for. Name `proteinmpnn`, which ties as "
+    "many chains as you give it, or design one subunit and build the ring from the answer.")
+
+
+def dynamicmpnn_plan(residues: dict, chains: list, states: list, tied=None,
+                     fixed=None, weights=None, context=None) -> dict:
+    """What a DynamicMPNN run is told, and a SetupError for what it cannot be.
+
+    One function for the same reason `ligandmpnn_plan` is one: the host runs it
+    to accept a job and the worker runs it to run one, so what is refused and
+    what is run cannot disagree. Everything refused here is something upstream's
+    own pipeline would either drop in silence or honour wrongly -- all of it read
+    off its `configs/evaluate.yaml` and `eval/pipeline.py`, not guessed.
+
+      states   [{"design": chain, "context": [chains]}], one per conformation
+      mode     `single` or `multi`, upstream's `eval.sampling_mode`
+      tied     the groups, kept only so the caller can see they were understood
+    """
+    # First, because it costs nothing and everything below is about a run that
+    # is not going to happen.
+    if any(w != 1 for row in (weights or []) for w in row):
+        raise SetupError(NO_DYNAMICMPNN_WEIGHTS)
+    if fixed:
+        raise SetupError(NO_DYNAMICMPNN_HOLD)
+
+    groups = [[c for c in group if c] for group in (states or [])]
+    groups = [group for group in groups if group]
+    if len(groups) < DYNAMICMPNN_MIN_STATES:
+        raise SetupError(NO_DYNAMICMPNN_ONE_STATE)
+    if len(groups) > DYNAMICMPNN_MAX_STATES:
+        raise SetupError(TOO_MANY_DYNAMICMPNN_STATES.format(n=len(groups)))
+    wide = [group for group in groups if len(group) > 1]
+    if wide:
+        raise SetupError(NO_DYNAMICMPNN_MANY_CHAINS)
+
+    named = [group[0] for group in groups]
+    missing = [c for c in named if c not in residues]
+    if missing:
+        raise SetupError(f"the joined file has no chain {', '.join(missing)}: it has "
+                         + (", ".join(sorted(residues)) or "none"))
+    # Position i of one state is position i of the next, which is what makes a
+    # single sequence meaningful at all. `build_multistate_fold_spec` has already
+    # refused a mismatch; this is the worker checking the file it was actually
+    # handed rather than the spec it was described by.
+    sizes = {chain: len(residues[chain]) for chain in named}
+    if len(set(sizes.values())) != 1:
+        raise SetupError(
+            "the conformations must be the same length for one sequence to fit them all: "
+            + ", ".join(f"chain {c} has {n} residues" for c, n in sizes.items())
+            + ". Upstream wants explicit 1-indexed alignment ranges for chains of unequal "
+            "length and nothing here sends any, so this is refused rather than aligned by "
+            "a rule nobody chose.")
+    stray = [c for c in chains if c not in named]
+    if stray:
+        raise SetupError(f"the job designs chains {', '.join(chains)} and the states account "
+                         f"for {', '.join(named)}; {', '.join(stray)} belongs to no state")
+
+    # Context, when the spec recorded which chains are which state's. Without it
+    # the only safe file is the designed chain on its own, and a file that holds
+    # more than that is refused rather than split by a guess -- see
+    # `stateContextChains` in design.py.
+    extra = sorted(set(residues) - set(named))
+    given = [[c for c in (row or []) if c] for row in (context or [])]
+    if given and len(given) != len(groups):
+        raise SetupError("the spec records context chains for some states and not others, "
+                         "so there is no telling which file the rest belong to")
+    if given:
+        claimed = [c for row in given for c in row]
+        unknown = [c for c in claimed if c not in residues]
+        if unknown:
+            raise SetupError(f"the spec puts chain {', '.join(unknown)} in a state's context "
+                             "and the joined file has no such chain")
+        left = sorted(set(extra) - set(claimed))
+        if left:
+            raise SetupError(NO_DYNAMICMPNN_CONTEXT.format(extra=", ".join(left)))
+    elif extra:
+        raise SetupError(NO_DYNAMICMPNN_CONTEXT.format(extra=", ".join(extra)))
+
+    rows = [{"design": chain, "context": list(given[i]) if given else []}
+            for i, chain in enumerate(named)]
+    return {"states": rows,
+            "mode": "multi" if any(row["context"] for row in rows) else "single",
+            "tied": [list(group) for group in (tied or [])],
+            "length": next(iter(sizes.values()))}
+
+
+class DynamicMPNN:
+    """One sequence for a protein shown in two conformations, from the model that
+    was trained on that question.
+
+    The same answer shape as `ProteinMPNN` and `LigandMPNN` -- a sequence for
+    every chain asked for, in `Designed` pairs -- with the second half of the
+    pair empty, because this designer does not score what it samples. See
+    `NO_DYNAMICMPNN_SCORE`: that is the one real difference and it changes how a
+    result is read, not how it is carried.
+
+    It is driven by its own console script rather than by a script written into
+    a temporary directory, which is what `LigandMPNN` does. The reason is
+    upstream's: `dynamicmpnn-evaluate` is a Hydra entry point, so its whole
+    interface is key=value overrides on a command line, and reaching past it
+    into `eval/pipeline.py` would be running a private API that the project has
+    never run even the public one of.
+
+    **Nothing here has ever run.** No checkpoint has been downloaded, no
+    environment built and no sequence designed, on this machine or any other.
+    Every refusal above was read off upstream's source; none of them has been
+    seen to fire against the real thing.
+    """
+
+    name = "dynamicmpnn"
+    SETUP = "run `python colab_worker.py setup --only dynamicmpnn`"
+
+    def __init__(self, python: str = "", weights: str = "", evaluate: str = ""):
+        self.python = str(python or DYNAMICMPNN_PYTHON)
+        self.weights = Path(str(weights or "") or DYNAMICMPNN_WEIGHTS_DIR).expanduser()
+        # The console script, which is what actually runs. Beside the
+        # interpreter by default, because that is where pip puts it.
+        self.evaluate = str(evaluate or os.environ.get("PROTEINCAD_DYNAMICMPNN_EVALUATE", "")
+                            or (str(Path(self.python).parent / "dynamicmpnn-evaluate")
+                                if self.python else ""))
+        self.found: dict = {}
+        self._probed: list | None = None
+
+    def installed(self, checkpoint=None) -> list:
+        """What is missing, by looking rather than by importing. Cheap enough to
+        ask on every job and on the status page."""
+        out = []
+        if not self.python:
+            out.append("no interpreter is set for DynamicMPNN. It needs one of its own -- "
+                       "python 3.10 with numpy 1 and torch_geometric -- which is why it "
+                       "cannot share RFdiffusion3's. " + self.SETUP)
+            return out
+        if not Path(self.python).exists():
+            out.append(f"no interpreter at {self.python}. " + self.SETUP)
+        if not self.evaluate or not Path(self.evaluate).exists():
+            out.append(f"no `dynamicmpnn-evaluate` at {self.evaluate or '(unset)'}, which is "
+                       "the only entry point upstream publishes. " + self.SETUP)
+        try:
+            name = dynamicmpnn_checkpoint(checkpoint)
+        except SetupError as error:
+            return out + [str(error)]
+        entry = DYNAMICMPNN_WEIGHTS[name]
+        path = self.weights / name
+        if not path.is_file():
+            out.append(f"no checkpoint at {path} ({entry['bytes'] / 1e6:.0f} MB). "
+                       + self.SETUP + ", or "
+                       "`deploy/aws/worker/build.sh weights dynamicmpnn`")
+        elif path.stat().st_size != entry["bytes"]:
+            out.append(f"{path} is {path.stat().st_size} bytes and upstream's copy is "
+                       f"{entry['bytes']}, so this is not the file it claims to be")
+        return out
+
+    def problems(self, states=None, checkpoint=None) -> list:
+        """Everything `installed` says, plus what the interpreter answers when
+        asked. Probed once per process, like RFdiffusion3's."""
+        out = list(self.installed(checkpoint))
+        if out:
+            return out
+        if self._probed is None:
+            self.found = dynamicmpnn_probe(self.python)
+            bad = [f"{name}: {why}" for name, why in (self.found.get("modules") or {}).items()
+                   if why != "ok"]
+            if self.found.get("error"):
+                bad.insert(0, self.found["error"])
+            # numpy 2 with a pyg built against numpy 1 is the failure most likely
+            # to look like something else, so it is named.
+            version = str(self.found.get("numpy") or "")
+            if version[:2] == "2.":
+                bad.append(f"numpy {version}: upstream's environment pins numpy<2 and its "
+                           "compiled graph extensions are built against it")
+            self._probed = bad
+        return list(self._probed)
+
+    def design(self, pdb_path: Path, chains: list, count: int, temperature: float,
+               seed: int, work: Path, lengths: list | None = None, tied: list | None = None,
+               membrane: dict | None = None, fixed: dict | None = None,
+               note=None, stop=None, weights: list | None = None,
+               states: list | None = None, context: list | None = None,
+               checkpoint=None) -> list:
+        """Sequences for `chains`, one per sample, in the order they were sampled.
+
+        The signature is ProteinMPNN's plus `states`, `context` and
+        `checkpoint`, so stage two can call any of the three designers the same
+        way. `membrane` is accepted and refused rather than ignored: the bilayer
+        here is a per-residue bias and upstream's config has nowhere to put one.
+        """
+        if membrane:
+            raise SetupError(
+                "DynamicMPNN takes no per-residue bias, so the bilayer cannot be given to it. "
+                "Its config has `targets`, `alignment`, `decoys` and a sample count and nothing "
+                "else that reaches the sampler. Name `proteinmpnn` for a membrane job.")
+        text = Path(pdb_path).read_text()
+        residues = chain_residues(text)
+        plan = dynamicmpnn_plan(residues, chains, states, tied, fixed, weights, context)
+        if lengths:
+            for chain, wanted in zip(chains, lengths):
+                if len(residues.get(chain, ())) != wanted:
+                    raise SetupError(f"chain {chain} has {len(residues.get(chain, ()))} residues "
+                                     f"in the file and the job counted {wanted}")
+        name = dynamicmpnn_checkpoint(checkpoint, states=len(plan["states"]))
+        path = self.weights / name
+
+        # One file per conformation. Upstream reads each state's file on its
+        # own and nothing superposes anything, so the offset each state was
+        # moved by to get it clear of the others is harmless: it translates a
+        # whole state and the geometry inside one is what the model reads.
+        lines = list(atom_lines(text))
+        written = []
+        for index, row in enumerate(plan["states"]):
+            keep = {row["design"], *row["context"]}
+            where = work / f"dynamicmpnn_state_{index + 1}.pdb"
+            where.write_text("\n".join(l for l in lines if l[21] in keep) + "\nEND\n")
+            written.append(where)
+
+        out_dir = work / "dynamicmpnn_out"
+        # Hydra writes a run directory wherever it is told and `.hydra/` inside
+        # it, and on the hosted worker everything outside the job's own
+        # temporary directory is read-only -- so both are named rather than left
+        # to a default that is the current directory.
+        overrides = [
+            f"eval.model_ref={path}",
+            f"eval.num_samples={max(1, int(count))}",
+            f"eval.sampling_mode={plan['mode']}",
+            "eval.af3_evaluate=false",
+            f"output_dir={out_dir}",
+            f"hydra.run.dir={work / 'dynamicmpnn_hydra'}",
+            "hydra.output_subdir=null",
+        ]
+        for index, (row, where) in enumerate(zip(plan["states"], written), start=1):
+            overrides.append(f"eval.targets.state{index}.pdb_path={where}")
+            overrides.append(f"eval.targets.state{index}.chain_id={row['design']}")
+        # proteinCAD's own sampling temperature, said out loud in `extra` below
+        # because it is not upstream's default: theirs is `null`, meaning
+        # whatever the checkpoint was saved with, and this stage has always
+        # carried 0.1, which is ProteinMPNN's convention and not this model's.
+        if temperature:
+            overrides.append(f"model.temperature={float(temperature)}")
+        # Hydra's own parser, not the shell's: a value holding one of these is
+        # read as structure rather than as a path, so it is caught by name
+        # instead of becoming an unreadable grammar error two layers down.
+        bad = [o for o in overrides if any(ch in o.split("=", 1)[1] for ch in ",[]{}:'\"\\ ")]
+        if bad:
+            raise SetupError("DynamicMPNN is driven by Hydra overrides and one of this job's "
+                             f"paths holds a character Hydra reads as structure: {bad[0]}. "
+                             "Run it from a directory whose path is plainer.")
+
+        answer = self.run(overrides, out_dir, note, stop)
+        designs = []
+        for row in answer:
+            sequence = row["sequence"]
+            if len(sequence) != plan["length"]:
+                raise SetupError(f"DynamicMPNN answered with {len(sequence)} residues and the "
+                                 f"conformations are {plan['length']} long")
+            # The same sequence on every designed chain, which is the whole
+            # claim: the states are one protein and the tie groups say so.
+            design = Designed((["".join(sequence)] * len(chains), None))
+            design.extra = {
+                "sequencer": "dynamicmpnn",
+                "states": len(plan["states"]),
+                "state_chains": [r["design"] for r in plan["states"]],
+                "checkpoint": name,
+                "sampling_mode": plan["mode"],
+                "sample_id": row.get("sequence_id"),
+                "temperature": float(temperature) if temperature else None,
+                # Not an omission. There is no seed argument in upstream's
+                # config or sampler, so two runs of this job are not the same
+                # run and nothing here can make them be.
+                "mpnn_seed": None,
+                "reproducible": False,
+                "score_note": NO_DYNAMICMPNN_SCORE,
+            }
+            designs.append(design)
+        if not designs:
+            raise SetupError("DynamicMPNN returned no sequences")
+        return designs
+
+    def run(self, overrides: list, out_dir: Path, note=None, stop=None) -> list:
+        """`dynamicmpnn-evaluate`, and the rows of the `samples.csv` it writes."""
+        if note:
+            note("designing one sequence for the conformations")
+        command = [self.evaluate, *overrides]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True,
+                                   cwd=str(out_dir.parent),
+                                   env=dynamicmpnn_environment())
+        tail: list = []
+        for line in process.stdout:                      # type: ignore[union-attr]
+            line = line.rstrip()
+            if any(noise in line for noise in DYNAMICMPNN_CHATTER):
+                continue
+            tail.append(line[:300])
+            del tail[:-40]
+            if line:
+                print("    " + line[:200], flush=True)
+            if stop and stop():
+                process.terminate()
+                raise SetupError("sequence design was cancelled")
+        code = process.wait()
+        samples = out_dir / "samples" / "samples.csv"
+        if code != 0 or not samples.is_file():
+            spoken = [l for l in tail if l.strip()]
+            if code in (-9, 137):
+                reason = "DynamicMPNN was killed, which means the machine ran out of memory"
+            elif code == 0:
+                reason = (f"DynamicMPNN exited cleanly and wrote no {samples.name}. Upstream "
+                          "writes it under `<output_dir>/samples/`; if that moved, this code "
+                          "is reading the wrong place")
+            else:
+                reason = spoken[-1] if spoken else f"DynamicMPNN exited with {code}"
+            raise SetupError(f"DynamicMPNN failed: {reason}"
+                             + ("\n--- last output ---\n" + "\n".join(spoken[-10:])
+                                if spoken else ""))
+        return dynamicmpnn_samples(samples.read_text())
+
+
+def dynamicmpnn_samples(text: str) -> list:
+    """The rows of upstream's `samples.csv`, as dicts, in file order.
+
+    Three columns -- `sequence_id`, `sequence`, `length` -- written by
+    `pandas.DataFrame.to_csv(index=False)`, so the header is the contract and it
+    is checked rather than assumed: a column that moved would otherwise be read
+    as a sequence. `csv` from the standard library, because a sequence holds no
+    comma and this file is not worth a dependency.
+    """
+    rows = list(csv.DictReader(text.splitlines()))
+    if not rows:
+        raise SetupError("DynamicMPNN wrote an empty samples.csv")
+    head = set(rows[0])
+    if not {"sequence_id", "sequence"} <= head:
+        raise SetupError("DynamicMPNN's samples.csv has columns "
+                         + ", ".join(sorted(head))
+                         + " and this code reads `sequence_id` and `sequence`; upstream's "
+                         "output format has changed and nothing should be read off it until "
+                         "the change is understood")
+    out = []
+    for row in rows:
+        sequence = str(row.get("sequence") or "").strip().upper()
+        if not sequence or not set(sequence) <= set(ONE_LETTER.values()) | {"X"}:
+            raise SetupError(f"DynamicMPNN answered `{sequence[:40]}`, which is not a protein "
+                             "sequence")
+        said = str(row.get("length") or "").strip()
+        if said and said.isdigit() and int(said) != len(sequence):
+            raise SetupError(f"DynamicMPNN's own row says {said} residues and its sequence is "
+                             f"{len(sequence)} long")
+        out.append({"sequence_id": str(row.get("sequence_id") or ""), "sequence": sequence})
+    return out
+
+
 class NoFolder:
     """Stands in when no structure predictor is installed. Sequences still come
     back; only the check that they fold is missing, and it says so."""
 
     name = "none"
 
+    def __init__(self, why: str = ""):
+        self.why = why
+
     def problems(self) -> list:
-        return ["no structure predictor is installed on this worker"]
+        return [self.why or "no structure predictor is installed on this worker"]
 
     def fold(self, sequences, work, note=None, stop=None):  # pragma: no cover - guarded
         raise SetupError("no structure predictor is installed")
@@ -11387,14 +13565,129 @@ def boltz_problems(spec: dict) -> list:
                 found.append("stepScale must be between 0.5 and 5")
         except (TypeError, ValueError):
             found.append("stepScale must be a number")
+    return found + boltz2_problems(spec, chains)
+
+
+# Monatomic ligands, by the chemical component code the PDB gives them. The
+# affinity head was trained on small-molecule binding data; a log10 IC50 for a
+# bare calcium is a number with nothing behind it, so asking for one is refused
+# by name rather than answered. Not a complete list of ions and does not need to
+# be: it is the ones this app places, plus the common halides.
+BOLTZ_BARE_IONS = frozenset((
+    "CA ZN MG MN FE FE2 FE3 CU CU1 CU2 NA K CO 3CO NI 3NI CD HG AG AU PT PB "
+    "AL GA CR MO W V TL LI RB CS SR BA SM EU GD YB LU PR CE LA Y SB SN BE "
+    "CL BR IOD F IOD3 O OH").split())
+
+
+def boltz2_problems(spec: dict, chains: list) -> list:
+    """What only Boltz-2 can be asked for, and what it still cannot.
+
+    Separate from `boltz_problems` only to keep one subject in one place: it is
+    called from there and is part of the same answer. The predictor is read from
+    the spec, so a template or an affinity against Boltz-1 is refused here --
+    before a queue, before a machine -- rather than by upstream after the GPU is
+    running, where it exits 0 with no file.
+    """
+    found: list = []
+    model = str(spec.get("predictor") or BOLTZ_MODEL).strip().lower()
+    if model not in BOLTZ_MODELS:
+        return [f"`{model}` is not a Boltz model: " + ", ".join(BOLTZ_MODELS)]
+    protein = [entry for entry in chains
+               if isinstance(entry, dict) and str(entry.get("type") or "").lower() == "protein"]
+    templates = spec.get("templates") or []
+    if templates and model not in BOLTZ_TEMPLATES:
+        found.append(f"templates are {', '.join(BOLTZ_TEMPLATES)}'s; "
+                     f"{BOLTZ_LABELS.get(model, model)} takes none, and upstream refuses the "
+                     "whole input rather than ignoring them. Ask for `predictor` "
+                     f"`{BOLTZ_TEMPLATES[0]}`, or send no templates")
+    elif templates:
+        if not isinstance(templates, list):
+            return found + ["`templates` is a list of {pdb, chains, templateChains}"]
+        if not protein:
+            found.append("a template is aligned to a protein chain, and this job has none")
+        for index, template in enumerate(templates):
+            label = f"template {index + 1}"
+            if not isinstance(template, dict):
+                found.append(f"{label}: every template is an object")
+                continue
+            text = str(template.get("pdb") or "")
+            if not text.strip():
+                found.append(f"{label}: no structure. A template is the coordinates to aim "
+                             "at, as `pdb`")
+            elif not any(True for _ in atom_lines(text)):
+                found.append(f"{label}: that structure has no atoms in it")
+            for key in ("chains", "templateChains"):
+                value = template.get(key)
+                if value in (None, "", []):
+                    continue
+                if not isinstance(value, list) or not all(isinstance(c, str) and len(c) == 1
+                                                          for c in value):
+                    found.append(f"{label}: `{key}` is a list of one-letter chain ids")
+            mine = [c for c in (template.get("chains") or []) if isinstance(c, str)]
+            for chain in mine:
+                if chain not in [entry["id"] for entry in protein]:
+                    found.append(f"{label}: `{chain}` is not a protein chain of this job, and "
+                                 "upstream refuses a template assigned to one that is not")
+            theirs = [c for c in (template.get("templateChains") or []) if isinstance(c, str)]
+            if mine and theirs and len(mine) != len(theirs):
+                found.append(f"{label}: `chains` and `templateChains` are matched up in order, "
+                             "so there has to be the same number of each")
+            if template.get("force"):
+                try:
+                    float(template["threshold"])
+                except (KeyError, TypeError, ValueError):
+                    found.append(f"{label}: `force` steers the prediction towards the template "
+                                 "and upstream requires a `threshold` with it")
+    binder = (spec.get("affinity") or {}).get("binder")
+    if binder and model not in BOLTZ_AFFINITY:
+        found.append(f"the affinity head is {', '.join(BOLTZ_AFFINITY)}'s; "
+                     f"{BOLTZ_LABELS.get(model, model)} has none, and upstream refuses the "
+                     "whole input rather than leaving it out")
+    elif binder:
+        entry = next((c for c in chains if isinstance(c, dict) and c.get("id") == binder), None)
+        if entry is None:
+            found.append(f"`affinity.binder` is `{binder}`, which is not a chain of this job")
+        elif str(entry.get("type") or "").lower() != "ligand":
+            found.append(f"`affinity.binder` is `{binder}`, which is a "
+                         f"{entry.get('type')} chain. The affinity head is for a single "
+                         "SMALL-MOLECULE ligand: there is no protein-protein affinity here, "
+                         "and asking for one against an interface would be a number about "
+                         "something else")
+        else:
+            code = str(entry.get("ccd") or "").upper()
+            smiles = str(entry.get("smiles") or "").strip()
+            bare = code in BOLTZ_BARE_IONS or bool(
+                re.fullmatch(r"\[[A-Za-z][a-z]?[^\]]*\]", smiles))
+            if bare:
+                found.append(f"`affinity.binder` is `{binder}`, which is a bare ion "
+                             f"({code or smiles}). The affinity head was trained on "
+                             "small-molecule binding data and a log10 IC50 for an ion is a "
+                             "number with nothing behind it. Predict the structure without "
+                             "an affinity, and read the site geometry instead")
+        if len([c for c in chains if isinstance(c, dict)
+                and str(c.get("type") or "").lower() == "ligand"]) > 1:
+            # Ours, not upstream's: upstream refuses a second *affinity* ligand
+            # and takes any number of ordinary ones. The head answers for one
+            # ligand against one protein, so a number computed with a second
+            # molecule in the pocket is about a complex it was not asked about,
+            # and there would be no way to say so on the number afterwards.
+            found.append("this job has more than one ligand chain, and the affinity is for ONE "
+                         "small molecule against the protein. Predict them one at a time, or "
+                         "ask for the structure without an affinity")
     return found
 
 
-def boltz_document(spec: dict, msa_dir) -> tuple:
-    """(the document upstream reads, {file name: alignment text}).
+def boltz_document(spec: dict, msa_dir, template_dir=None,
+                   model: str = BOLTZ_MODEL) -> tuple:
+    """(the document upstream reads, {path: text to write there}).
 
     JSON, which is also YAML -- so nothing in a name or a SMILES string can
     become structure.
+
+    The second element is every file the document names and the caller has to
+    write: alignments under `msa_dir`, and, for Boltz-2, each template structure
+    under `template_dir`. Written by the caller rather than here, so that this
+    stays a function of its arguments and can be checked without a disk.
     """
     files: dict = {}
     sequences = []
@@ -11410,7 +13703,7 @@ def boltz_document(spec: dict, msa_dir) -> tuple:
                 body["msa"] = "empty"
                 if entry.get("msa"):
                     name = hashlib.sha256(entry["msa"].encode()).hexdigest()[:16] + ".a3m"
-                    files[name] = entry["msa"]
+                    files[Path(msa_dir) / name] = entry["msa"]
                     body["msa"] = str(Path(msa_dir) / name)
             if entry.get("cyclic"):
                 body["cyclic"] = True
@@ -11425,6 +13718,40 @@ def boltz_document(spec: dict, msa_dir) -> tuple:
         contacts = [list(boltz_residue(one, spec["chains"])) for one in pocket["contacts"]]
         document["constraints"] = [{"pocket": {"binder": pocket["binder"],
                                                "contacts": contacts}}]
+    # Templates and the affinity head, both Boltz-2's. The field names are read
+    # from boltz 2.2.1's `boltz/data/parse/schema.py` (`parse_boltz_schema`), not
+    # guessed: a template is `{cif | pdb: <path>}` with optional `chain_id` (ours)
+    # and `template_id` (the chains in the file), and `force` with a `threshold`
+    # it refuses to be given without. `properties: [{affinity: {binder: <id>}}]`
+    # takes one ligand chain. Upstream raises on either against Boltz-1, which is
+    # what `boltz_problems` refuses first, by name.
+    if spec.get("templates") and model not in BOLTZ_TEMPLATES:
+        raise ValueError(f"{BOLTZ_LABELS.get(model, model)} takes no templates; "
+                         "upstream refuses the document outright")
+    if (spec.get("affinity") or {}).get("binder") and model not in BOLTZ_AFFINITY:
+        raise ValueError(f"{BOLTZ_LABELS.get(model, model)} has no affinity head; "
+                         "upstream refuses the document outright")
+    for index, template in enumerate(spec.get("templates") or []):
+        if template_dir is None:
+            raise ValueError("a template needs somewhere to be written")
+        # A PDB, because that is the currency here and upstream parses both. The
+        # name is the file's stem upstream, so it is kept short and spelt out.
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(template.get("name") or "")) \
+            or f"template_{index + 1}"
+        path = Path(template_dir) / f"{name}.pdb"
+        files[path] = template["pdb"]
+        body = {"pdb": str(path)}
+        if template.get("chains"):
+            body["chain_id"] = [str(c) for c in template["chains"]]
+        if template.get("templateChains"):
+            body["template_id"] = [str(c) for c in template["templateChains"]]
+        if template.get("force"):
+            body["force"] = True
+            body["threshold"] = float(template["threshold"])
+        document.setdefault("templates", []).append(body)
+    affinity = (spec.get("affinity") or {}).get("binder")
+    if affinity:
+        document["properties"] = [{"affinity": {"binder": str(affinity)}}]
     return document, files
 
 
@@ -11640,9 +13967,18 @@ class BoltzModel:
 
     SETUP = "run `python colab_worker.py setup --only boltz`"
 
-    def __init__(self, python: str = "", weights: str = ""):
+    def __init__(self, python: str = "", weights: str = "", model: str = ""):
         self.python = str(python or BOLTZ_PYTHON)
-        self.weights = Path(str(weights or "") or BOLTZ_WEIGHTS_DIR).expanduser()
+        # Which checkpoint this instance runs. One program, two models, and the
+        # name travels with the instance so that nothing downstream has to infer
+        # it -- `source` on every metric is this string.
+        self.name = str(model or BOLTZ_MODEL).strip().lower()
+        if self.name not in BOLTZ_MODELS:
+            raise ValueError(f"{self.name!r} is not a Boltz model: "
+                             + ", ".join(BOLTZ_MODELS))
+        self.label = BOLTZ_LABELS[self.name]
+        self.weights = Path(str(weights or "")
+                            or BOLTZ_WEIGHTS_DIR_BY_MODEL[self.name]).expanduser()
         self.found: dict = {}
         self._problems: list | None = None
 
@@ -11652,14 +13988,22 @@ class BoltzModel:
         out = []
         if not Path(self.python).exists():
             out.append(f"no Boltz interpreter at {self.python} — {self.SETUP}")
-        for name, entry in BOLTZ_WEIGHTS.items():
+        for name, entry in BOLTZ_WEIGHTS_BY_MODEL[self.name].items():
             path = self.weights / name
             if not path.is_file():
                 out.append(f"no {name} at {path} — publish it with "
-                           "deploy/aws/worker/build.sh weights boltz1")
-            elif path.stat().st_size != entry["bytes"]:
+                           f"deploy/aws/worker/build.sh weights {self.name}")
+            elif entry["bytes"] and path.stat().st_size != entry["bytes"]:
                 out.append(f"{path} is {path.stat().st_size} bytes and should be "
                            f"{entry['bytes']} — publish it again")
+        # Boltz-2 reads the chemical dictionary as a directory, which the archive
+        # beside it unpacks to. Upstream would extract it itself; it cannot here,
+        # because the mount is read-only -- so its absence is a publishing fault
+        # and says so rather than failing inside the model.
+        if self.name == "boltz2" and not (self.weights / BOLTZ2_MOLS_DIR).is_dir():
+            out.append(f"no {BOLTZ2_MOLS_DIR}/ directory at "
+                       f"{self.weights / BOLTZ2_MOLS_DIR} — mols.tar has not been unpacked "
+                       "beside it; publish the weights again")
         return out
 
     def problems(self) -> list:
@@ -11686,7 +14030,7 @@ class BoltzModel:
             return default if value in (None, "") else value
         command = [
             self.python, "-m", BOLTZ_MODULE, "predict", str(inputs),
-            "--model", BOLTZ_MODEL, "--cache", str(self.weights), "--out_dir", str(out),
+            "--model", self.name, "--cache", str(self.weights), "--out_dir", str(out),
             "--accelerator", boltz_accelerator(), "--devices", "1",
             "--output_format", "pdb", "--write_full_pae",
             "--recycling_steps", str(int(number("recycles", BOLTZ_RECYCLES))),
@@ -11709,18 +14053,19 @@ class BoltzModel:
         A result is {"pdb", "confidence", "pae": (shape, values) or None}.
         """
         inputs, out, msa = work / "inputs", work / "out", work / "msa"
-        for folder in (inputs, out, msa):
+        templates = work / "templates"
+        for folder in (inputs, out, msa, templates):
             folder.mkdir(parents=True, exist_ok=True)
         for name, spec in specs.items():
-            document, files = boltz_document(spec, msa)
-            for filename, text in files.items():
-                (msa / filename).write_text(text)
+            document, files = boltz_document(spec, msa, templates, model=self.name)
+            for path, text in files.items():
+                Path(path).write_text(text)
             (inputs / f"{name}.yaml").write_text(json.dumps(document, indent=1))
         seed = int(run.get("seed") or 0) or random.randint(1, 2 ** 31 - 1)
         command = self.command(inputs, out, run, seed)
         print("[proteincad] " + " ".join(command), flush=True)
         if note:
-            note("loading Boltz-1")
+            note(f"loading {self.label}")
         process = subprocess.Popen(command, cwd=str(work), env=boltz_environment(work),
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, errors="replace")
@@ -11768,12 +14113,24 @@ class BoltzModel:
         """What upstream left for one input, in its own order: best first."""
         import zipfile
 
+        # One affinity per input, not one per sample: upstream computes it from
+        # the top-ranked structure alone (`pre_affinity_<id>.npz`, written for
+        # rank 0) and writes a single `affinity_<id>.json`. So it is attached to
+        # the first entry only, and no other sample is given a number that was
+        # not computed for it.
+        affinity: dict = {}
+        try:
+            affinity = json.loads((folder / f"affinity_{name}.json").read_text())
+        except (OSError, ValueError):
+            pass
         out = []
         for index in range(64):
             path = folder / f"{name}_model_{index}.pdb"
             if not path.is_file():
                 break
             entry = {"pdb": path.read_text(), "confidence": {}, "pae": None}
+            if affinity and index == 0:
+                entry["affinity"] = affinity
             try:
                 entry["confidence"] = json.loads(
                     (folder / f"confidence_{name}_model_{index}.json").read_text())
@@ -11787,33 +14144,43 @@ class BoltzModel:
             out.append(entry)
         return out
 
-    @staticmethod
-    def why(name: str, code, tail: list) -> str:
+    def why(self, name: str, code, tail: list) -> str:
         """The reason there is no structure, which upstream prints and then
-        exits 0 over."""
+        exits 0 over.
+
+        Named after the checkpoint that ran, not after Boltz-1: a failure
+        reported under the wrong model's name sends somebody to the wrong weights.
+        """
+        said_by = self.label
         joined = "\n".join(tail)
         skipped = re.search(re.escape(name) + r"\.yaml\. Skipping\. Error: (.+)", joined)
         if skipped:
             said = skipped.group(1).strip().rstrip(".")
-            return f"Boltz-1 would not take this input: {said}"
+            return f"{said_by} would not take this input: {said}"
         if "out of memory" in joined.lower():
-            return (OUT_OF_MEMORY + " For Boltz-1 it is the total size that matters: fewer "
+            return (OUT_OF_MEMORY + f" For {said_by} it is the total size that matters: fewer "
                     "chains, a smaller piece of the target, or fewer samples at once.")
         if code in (-9, 137):
-            return "Boltz-1 was killed, which means the machine ran out of system memory"
+            return f"{said_by} was killed, which means the machine ran out of system memory"
         fault = Rfd3Generator.fault(tail)
         spoken = [line for line in tail if line.strip()][-8:]
         if code:
-            return (f"Boltz-1 exited with {code}" + (f": {fault}" if fault else "")
+            return (f"{said_by} exited with {code}" + (f": {fault}" if fault else "")
                     + ("\n--- last output ---\n" + "\n".join(spoken) if spoken else ""))
-        return ("Boltz-1 finished and wrote no structure"
+        return (f"{said_by} finished and wrote no structure"
                 + ("\n--- last output ---\n" + "\n".join(spoken) if spoken else ""))
 
 
-def boltz_metrics(result: dict, chains: list, binder: list | None = None) -> dict:
-    """The model's own numbers, under the caller's chain names."""
+def boltz_metrics(result: dict, chains: list, binder: list | None = None,
+                  model: str = BOLTZ_MODEL) -> dict:
+    """The model's own numbers, under the caller's chain names.
+
+    `source` is the checkpoint that produced them and is the thing that stops
+    two models' numbers being read as one column. Boltz-1's and Boltz-2's are
+    not comparable; neither are either of theirs and ESMFold's.
+    """
     said = result.get("confidence") or {}
-    metrics: dict = {"source": BOLTZ_MODEL}
+    metrics: dict = {"source": model}
     for key in ("confidence_score", "ptm", "iptm", "ligand_iptm", "protein_iptm",
                 "complex_plddt", "complex_iplddt", "complex_pde", "complex_ipde"):
         value = _finite(said.get(key))
@@ -11856,7 +14223,49 @@ def boltz_metrics(result: dict, chains: list, binder: list | None = None) -> dic
              for entry in chains if entry["type"] == "protein" and not entry.get("msa")]
     if alone:
         metrics["single_sequence"] = sorted(set(alone))
+    if result.get("affinity"):
+        metrics["affinity"] = boltz_affinity(result["affinity"], model)
     return metrics
+
+
+def boltz_affinity(said: dict, model: str = "boltz2") -> dict:
+    """Boltz-2's affinity, with what it is NOT attached to it.
+
+    Kept in a block of its own rather than among the confidences, because it is a
+    different checkpoint (`boltz2_aff.ckpt`) answering a different question, and
+    because every sentence here has to travel with the number:
+
+      * `log10_ic50_um` is log10 of an IC50 in micromolar, as upstream reports
+        it: lower is tighter, 0 is 1 uM, -3 is 1 nM.
+      * It is for ONE SMALL-MOLECULE LIGAND. Upstream refuses a binder that is
+        not a ligand chain and refuses more than one; so does `boltz_problems`,
+        earlier and by name.
+      * It is NOT an interface affinity. Nothing here measures how tightly two
+        proteins hold each other, and this does not change that.
+      * It was trained on small-molecule binding data, so a bare metal ion is
+        outside it -- a log10 IC50 for a calcium would be a number with no
+        meaning attached. `boltz_problems` refuses those by code.
+    """
+    out: dict = {"source": f"{model}_aff", "units": "log10 IC50 in uM, lower is tighter"}
+    for key, into in (("affinity_pred_value", "log10_ic50_um"),
+                      ("affinity_probability_binary", "probability_binary"),
+                      ("affinity_pred_value1", "log10_ic50_um_1"),
+                      ("affinity_probability_binary1", "probability_binary_1"),
+                      ("affinity_pred_value2", "log10_ic50_um_2"),
+                      ("affinity_probability_binary2", "probability_binary_2")):
+        value = _finite(said.get(key))
+        if value is not None:
+            out[into] = round(value, 4)
+    out["not_computed"] = [
+        "Not an interface affinity: this is one small molecule against one "
+        "protein, and nothing in this build puts a number on how tightly two "
+        "proteins, or a binder and its target, hold each other.",
+        "Not a measurement: it is a prediction from a model trained on "
+        "small-molecule IC50 data, with no experiment behind it here.",
+        "Not comparable with anything else reported here, including Boltz-1's "
+        "confidences and any affinity from another tool.",
+    ]
+    return out
 
 
 def boltz_compare(lines: list, reference: list, chains: list, binder: list) -> tuple:
@@ -11905,16 +14314,26 @@ class PredictGenerator(Generator):
 
     name = "predict"
 
-    def __init__(self, model: BoltzModel):
+    def __init__(self, model: BoltzModel, others: dict | None = None):
         self.model = model
+        # The checkpoints this worker can be asked for, by name. `model` stays
+        # the default and the one everything that does not ask gets, so a spec
+        # written before there was a second one means what it always meant.
+        self.models = {model.name: model, **(others or {})}
 
     def diagnose(self) -> dict:
         problems = self.model.problems()
-        report = {"predictor": BOLTZ_MODEL, "version": BOLTZ_VERSION,
+        report = {"predictor": self.model.name, "version": BOLTZ_VERSION,
                   "interpreter": self.model.python, "versions": dict(self.model.found),
-                  "weights": [], "problems": problems}
+                  "weights": [], "problems": problems,
+                  # Every checkpoint this worker knows, and what each is missing.
+                  # One line per model rather than one answer for "Boltz", because
+                  # a deployment can have Boltz-1's weights and not Boltz-2's.
+                  "predictors": {name: {"weights": sorted(BOLTZ_WEIGHTS_BY_MODEL[name]),
+                                        "problems": one.installed()}
+                                 for name, one in sorted(self.models.items())}}
         if not problems:
-            report["weights"] = sorted(BOLTZ_WEIGHTS)
+            report["weights"] = sorted(BOLTZ_WEIGHTS_BY_MODEL[self.model.name])
         return report
 
     def generate(self, spec, job):
@@ -11923,9 +14342,15 @@ class PredictGenerator(Generator):
             job["error"] = ("this job cannot be run:\n"
                             + "\n".join("  ! " + problem for problem in wrong))
             return
-        missing = self.model.problems()
+        asked = str(spec.get("predictor") or self.model.name).strip().lower()
+        if asked not in self.models:
+            job["error"] = (f"this worker cannot run {asked!r}: it has "
+                            + ", ".join(sorted(self.models)))
+            return
+        model = self.models[asked]
+        missing = model.problems()
         if missing:
-            job["error"] = ("cannot run Boltz-1 here:\n"
+            job["error"] = (f"cannot run {model.label} here:\n"
                             + "\n".join("  ! " + problem for problem in missing))
             return
         chains, binder = spec["chains"], list(spec.get("binder") or [])
@@ -11933,11 +14358,11 @@ class PredictGenerator(Generator):
         work = Path(tempfile.mkdtemp(prefix="proteincad_boltz_"))
         try:
             try:
-                found, failed, command, seed = self.model.predict(
+                found, failed, command, seed = model.predict(
                     {"complex": spec}, spec.get("run") or {}, work,
                     note=lambda stage: job.__setitem__("stage", stage),
                     stop=lambda: bool(job.get("cancel")))
-            except SetupError as error:
+            except (SetupError, ValueError) as error:
                 if not job.get("cancel"):
                     job["error"] = str(error)
                 return
@@ -11946,7 +14371,7 @@ class PredictGenerator(Generator):
                 job["error"] = failed["complex"]
                 return
             for index, result in enumerate(found["complex"]):
-                metrics = boltz_metrics(result, chains, binder)
+                metrics = boltz_metrics(result, chains, binder, model=model.name)
                 metrics["seed"] = seed
                 lines = boltz_restore(result["pdb"], chains)
                 if reference:
@@ -11965,7 +14390,8 @@ class PredictGenerator(Generator):
 def predict_describe_options(models_dir=None) -> dict:
     """What a prediction can be asked for, and how to read one."""
     return {
-        "predictor": BOLTZ_MODEL, "label": "Boltz-1", "version": BOLTZ_VERSION,
+        "predictor": BOLTZ_MODEL, "label": BOLTZ_LABELS[BOLTZ_MODEL],
+        "version": BOLTZ_VERSION,
         "licence": BOLTZ_LICENCE, "no_msa": BOLTZ_NO_MSA,
         "kinds": ["protein", "dna", "rna", "ligand"],
         "thresholds": {"good_iptm": BOLTZ_GOOD_IPTM, "fair_iptm": BOLTZ_FAIR_IPTM,
@@ -11977,24 +14403,38 @@ def predict_describe_options(models_dir=None) -> dict:
         "limits": {"residues": BOLTZ_MAX_RESIDUES, "chains": len(BOLTZ_IDS),
                    "pockets": 1, "pocket_distance": 6.0,
                    "templates": False, "contact_constraints": False, "affinity": False},
+        # What each checkpoint can be asked for. The `limits` above stay as they
+        # are, because they are the default predictor's and a caller that reads
+        # them without knowing about this field is reading the truth about it.
+        "predictors": [
+            {"id": name, "label": BOLTZ_LABELS[name],
+             "templates": name in BOLTZ_TEMPLATES,
+             "affinity": name in BOLTZ_AFFINITY,
+             "default": name == BOLTZ_MODEL,
+             "comparable_with_the_other": False}
+            for name in BOLTZ_MODELS],
         "folders": sorted(FOLDERS),
     }
 
 
 class BoltzFolder:
-    """Boltz-1 as stage two's folding check.
+    """Boltz as stage two's folding check.
 
     Predicts every designed chain together, which ESMFold cannot: an oligomer,
     or a binder that came out as several chains, gets an answer rather than a
     note saying why there is none. With `target` it predicts the binder against
     what it was designed for.
+
+    One of these per checkpoint. `name` is that checkpoint, and it is what the
+    `source` on every design it folds is built from -- which is what keeps two
+    models' numbers out of one column.
     """
 
-    name = BOLTZ_MODEL
     assemblies = True
 
     def __init__(self, model: BoltzModel):
         self.model = model
+        self.name = model.name
 
     @property
     def found(self) -> dict:
@@ -12031,7 +14471,8 @@ class BoltzFolder:
                     if key in ("recycles", "steps", "stepScale", "potentials", "seed")}
         found, failed, _, _ = self.model.predict(specs, {**settings, "numDesigns": 1},
                                                  work / "boltz", note, stop)
-        return ([{"spec": specs[name], "result": found[name][0]} if name in found else None
+        return ([{"spec": specs[name], "result": found[name][0], "folder": self.name}
+                 if name in found else None
                  for name in specs], next(iter(failed.values()), ""))
 
 
@@ -12047,7 +14488,10 @@ def place_assembly(prediction: dict, binder: list, target: list, chains: list) -
     spec, result = prediction["spec"], prediction["result"]
     lines = boltz_restore(result["pdb"], spec["chains"])
     with_target = len(spec["chains"]) > len(chains)
-    metrics = boltz_metrics(result, spec["chains"], chains if with_target else None)
+    metrics = boltz_metrics(result, spec["chains"], chains if with_target else None,
+                            model=str(prediction.get("folder") or BOLTZ_MODEL))
+    # Which checkpoint folded it is said once, on the design's own `source`
+    # (sequencer + folder), rather than twice and possibly differently.
     metrics.pop("source", None)
     mine = [line for line in lines if line[21] in chains]
     out = {"folded": True, "placed": False, "plddt": chain_plddt(mine),
@@ -12104,16 +14548,24 @@ class FoldGenerator(Generator):
     name = "fold"
 
     def __init__(self, mpnn: ProteinMPNN | None, folder=None, placer=None, boltz=None,
-                 ligandmpnn: LigandMPNN | None = None):
-        # Either designer may be absent, and a worker with only one is a worker
+                 ligandmpnn: LigandMPNN | None = None, boltz2=None,
+                 dynamicmpnn: DynamicMPNN | None = None):
+        # Any designer may be absent, and a worker with only one is a worker
         # that runs the jobs which want it: a Mac that has LigandMPNN through
         # RFdiffusion3 has no ProteinMPNN checkout and does not need one.
         self.mpnn = mpnn
         self.ligandmpnn = ligandmpnn
+        # The third, which is the only one that is handed the protein more than
+        # once. Its jobs are a strict subset -- a spec with `stateChains` -- so
+        # nothing changes for a worker that does not have it.
+        self.dynamicmpnn = dynamicmpnn
         self.folder = folder or NoFolder()
         # The other way to check a fold, where it is installed. Which one a job
-        # uses is the job's own choice -- see `folder_for`.
+        # uses is the job's own choice -- see `folder_for`. `boltz2` is the same
+        # program over the second checkpoint, kept separate rather than swapped
+        # in: Boltz-1 stays the default and the two are never mixed in a column.
         self.boltz = boltz
+        self.boltz2 = boltz2
         # Stage three as a step inside stage two, rather than a job after it.
         # Optional, like the folder above and for the same reason: a worker
         # without PLACER still designs sequences. What it will not do is
@@ -12139,6 +14591,15 @@ class FoldGenerator(Generator):
             "ligandmpnn": ({"interpreter": self.ligandmpnn.python,
                             "weights": str(self.ligandmpnn.weights), "problems": by_ligand}
                            if self.ligandmpnn is not None else {"problems": by_ligand}),
+            # Reported the same way and never counted in `problems` below: a
+            # worker without it runs every job that does not name it, which is
+            # every job written before this model existed.
+            "dynamicmpnn": ({"interpreter": self.dynamicmpnn.python,
+                             "evaluate": self.dynamicmpnn.evaluate,
+                             "weights": str(self.dynamicmpnn.weights),
+                             "problems": self.dynamicmpnn.installed()}
+                            if self.dynamicmpnn is not None
+                            else {"problems": ["DynamicMPNN is not set up on this worker"]}),
             "folder": self.folder.name,
             "versions": getattr(self.folder, "found", {}),
             # The stage is load-bearing while either designer works. A missing
@@ -12167,6 +14628,14 @@ class FoldGenerator(Generator):
         asked = folder_of(spec)
         if asked == "boltz1":
             return self.boltz or NoFolder()
+        # Boltz-2 only when it is asked for by name, never as a substitute for
+        # Boltz-1 and never from `auto`: its numbers are not Boltz-1's, and
+        # nothing has run on a card here to say what they are.
+        if asked == "boltz2":
+            return self.boltz2 or NoFolder(
+                "this worker has no Boltz-2: it is the same program as Boltz-1 over a "
+                "second checkpoint, so the image is right and the weights are not "
+                "published here (deploy/aws/worker/build.sh weights boltz2)")
         if asked == "auto" and self.boltz is not None and not spec.get("score") \
                 and not self.boltz.problems():
             return self.boltz
@@ -12180,12 +14649,45 @@ class FoldGenerator(Generator):
         the other would put two models' numbers in one column. Not named means
         LigandMPNN where the file has a ligand, an ion or nucleic acid for it to
         see and this machine has it -- and what this stage always used otherwise.
-        The note is for the one case that is not a choice: `auto`, a structure
-        with something to see, and no LigandMPNN to see it with.
+        The note is for the cases that are not a choice: `auto`, a structure
+        with something to see, and no LigandMPNN to see it with; or a multi-state
+        job that DynamicMPNN was installed for and not asked for. When both
+        apply the ligand note wins, because a sequence chosen blind to a bound
+        ion is the more misleading of the two.
         """
         asked = sequencer_of(spec)
         run = spec.get("run") or {}
         note = ""
+        states = state_chains_of(spec)
+        # Named or not at all -- `resolve_sequencer` says why `auto` is never
+        # this one. A job that names it and has fewer than two conformations is
+        # refused here rather than on the model, because "it needs two" is an
+        # answer the worker can give in a second.
+        if asked == "dynamicmpnn":
+            if self.dynamicmpnn is None:
+                found = ["DynamicMPNN is not set up on this worker. It needs an environment "
+                         "of its own -- python 3.10, numpy 1, torch_geometric -- so unlike "
+                         "LigandMPNN it does not come with RFdiffusion3"]
+            else:
+                found = self.dynamicmpnn.problems(states, run.get("checkpoint"))
+            if found:
+                job["error"] = ("cannot design sequences with DynamicMPNN here:\n"
+                                + "\n".join("  ! " + p for p in found))
+                return None
+            if len(states) < DYNAMICMPNN_MIN_STATES:
+                job["error"] = NO_DYNAMICMPNN_ONE_STATE
+                return None
+            return "dynamicmpnn", self.dynamicmpnn, ""
+        # It was there and was not chosen. Said rather than switched to, because
+        # changing what `auto` means on a spec written before this model existed
+        # is the one thing `auto` exists not to do -- and because a reader who
+        # does not know there is a model for this question cannot ask for it.
+        if asked == "auto" and len(states) >= DYNAMICMPNN_MIN_STATES \
+                and self.dynamicmpnn is not None and not self.dynamicmpnn.problems(states):
+            note = (f"this job has {len(states)} conformations and was sequenced by tying "
+                    "their positions together, which is ProteinMPNN's approximation of the "
+                    "question; DynamicMPNN, which was trained on it, is installed here and "
+                    "was not used because `sequencer` was left open. Name it to use it")
         wants = asked == "ligandmpnn" or (
             asked == "auto" and has_ligand_context(pdb_text))
         if wants:
@@ -12282,6 +14784,16 @@ class FoldGenerator(Generator):
                 asked.update(noise=run.get("noise"), side_chains=bool(run.get("sideChains")),
                              note=lambda stage: job.__setitem__("stage", stage),
                              stop=lambda: bool(job.get("cancel")))
+            elif sequencer == "dynamicmpnn":
+                # The conformations, which is the only thing this designer needs
+                # that the other two do not. `lengths` goes too and is checked
+                # against the file, and `membrane` is passed so it can be
+                # refused by name rather than silently dropped.
+                asked.update(states=state_chains_of(spec),
+                             context=run.get("stateContextChains") or [],
+                             checkpoint=run.get("checkpoint"),
+                             note=lambda stage: job.__setitem__("stage", stage),
+                             stop=lambda: bool(job.get("cancel")))
             try:
                 sequences = designer.design(complex_pdb, chains, count, temperature, seed,
                                             work, **asked)
@@ -12291,7 +14803,9 @@ class FoldGenerator(Generator):
             wrong = [parts for parts, _ in sequences
                      if [len(p) for p in parts] != lengths]
             if not sequences or wrong:
-                job["error"] = (f"{'LigandMPNN' if sequencer == 'ligandmpnn' else 'ProteinMPNN'} "
+                label = {"ligandmpnn": "LigandMPNN", "dynamicmpnn": "DynamicMPNN"}.get(
+                    sequencer, "ProteinMPNN")
+                job["error"] = (f"{label} "
                                 f"returned {len(sequences)} sequences, "
                                 f"{len(wrong)} of them not {lengths} residues long — "
                                 "what it designed is not what was asked for")
@@ -12304,12 +14818,22 @@ class FoldGenerator(Generator):
             preference: list = []
             if run.get("stateChains"):
                 job["stage"] = "scoring each design against each state"
-                try:
-                    preference = realized_preference(
-                        self.mpnn, pdb_text, run, sequences, chains, work,
-                        seed=seed, designed_by=sequencer)
-                except SetupError as error:
-                    print(f"[proteincad] realized preference: {error}", flush=True)
+                if self.mpnn is None:
+                    # ProteinMPNN is the only thing here that can score a
+                    # sequence it was given, so a worker without it cannot
+                    # measure a preference at all -- which is a sentence on
+                    # every design and not an exception. Found by running a
+                    # two-state job on the `dynamicmpnn` runner, which has one
+                    # designer and no ProteinMPNN; the `ligandmpnn` runner had
+                    # the same hole and this closes both.
+                    preference = [{"not_computed": NO_PREFERENCE_SCORER}] * len(sequences)
+                else:
+                    try:
+                        preference = realized_preference(
+                            self.mpnn, pdb_text, run, sequences, chains, work,
+                            seed=seed, designed_by=sequencer)
+                    except SetupError as error:
+                        print(f"[proteincad] realized preference: {error}", flush=True)
 
             folded, why = [], ""
             subunit = False
@@ -12381,7 +14905,12 @@ class FoldGenerator(Generator):
                         f"+{folder.name}" if index < len(folded)
                         or (index < len(assemblies) and assemblies[index]) else ""),
                     "sequence": "/".join(parts),
-                    "mpnn_score": score,
+                    # Absent, not null and not zero, when the designer does not
+                    # score what it samples -- see `NO_DYNAMICMPNN_SCORE`. A
+                    # `mpnn_score` of 0 sorts to the top of a column of negative
+                    # log likelihoods, so a missing number must not be written
+                    # as a number.
+                    **({} if score is None else {"mpnn_score": score}),
                 }
                 # What the designer knew about this one beyond its score: for
                 # LigandMPNN its confidence, how much of that was at the ligand,
@@ -16562,6 +19091,533 @@ def setup_rpxdock(args) -> int:
     return 1 if troubles else 0
 
 
+# ------------------------------------------------- BioEmu: a sampled ensemble
+#
+# Every other model in this file answers with A structure. BioEmu answers with
+# MANY: an emulator trained to draw from an equilibrium distribution, so what
+# comes back is a pile of conformations and the question is what is in the pile.
+# That makes it the last stage of the workflow this build is being pointed at --
+# ProDiT draws a backbone, a sequence model writes the sequence, Boltz-2 folds
+# it to see whether the sequence reaches the shape, and this asks whether the
+# shape is the only one the sequence has.
+#
+# TWO MODELS, ON PURPOSE. BioEmu-2 (Oct 2026) does proteins, complexes,
+# nucleic acids, ligands and modifications; BioEmu-1 does one protein chain and
+# nothing else, is 125 MB against 1.9 GB, and the BioEmu-2 paper says in its own
+# words that "BioEmu1 is still best on single protein dynamics, likely because
+# it has been fine-tuned on experimental protein stabilities which is not yet
+# the case for the current BioEmu2 release" (arXiv:2611.27924 section 3.2). A
+# single designed chain is exactly that case and is most of what this build
+# makes, so refusing to offer v1 would mean offering the worse model for the
+# commonest job. v1's repository is archived ("no longer maintained. Please
+# check out BioEmu2") and it cannot see a ligand, which is the other half of
+# why both are here rather than one.
+#
+# NEITHER HAS RUN. Not here and not on the hosted GPU: see docs/bioemu2.md for
+# what is known and what is guessed. Everything below was written from
+# upstream's README, model card, docs/ and paper, and the first real job will
+# find what that got wrong.
+
+BIOEMU_LICENCE = (
+    "MIT, Microsoft Corporation, for BOTH the code and the weights: the repository LICENSE is "
+    "the plain MIT text and the Hugging Face card's licence field is `mit`. The card then says, "
+    "outside the licence, \"BioEmu-2 is released for research purposes.\" and \"We do not "
+    "recommend using it in commercial or real-world applications without further testing and "
+    "development.\", and lists among out-of-scope uses \"uses that violate applicable law, "
+    "export controls, or the Microsoft Acceptable Use Policy.\" Those are a recommendation and "
+    "an acceptable-use pointer, not a term of the MIT grant; docs/noncommercial.md records the "
+    "exact words and the tension between them. BioEmu-1's card is `mit` as well."
+)
+
+# Upstream, exactly as published. Nothing here is inferred.
+BIOEMU_PACKAGE = "bioemu2"
+BIOEMU_PYPI_VERSION = "0.1.0rc0"             # the only release, 20 Oct 2026, a pre-release
+BIOEMU_PYTHON_FLOOR = (3, 12)                # "Use Python 3.12, 3.13 or 3.14"
+BIOEMU1_PACKAGE = "bioemu"
+
+# The checkpoints, from the Hugging Face API on 26 Dec 2026 (sizes and sha256
+# are what HF publishes for the LFS object; NOTHING WAS DOWNLOADED, so no file
+# here has been hashed).
+BIOEMU_WEIGHTS = {
+    "bioemu2": {
+        "repo": "microsoft/bioemu2", "checkpoint": "bioemu2-preview",
+        "path": "checkpoints/bioemu2-preview/checkpoint.ckpt",
+        "bytes": 2_047_661_181,
+        "sha256": "3b4ba9236b7b458f47b40b694847b6bb4110c744becd6d2c53de7b1d04c07a81",
+        "revision": "dd4b0c1b69984b68edcb6200a544213be4d75242",
+        "params": "about 500M"},
+    "bioemu1": {
+        "repo": "microsoft/bioemu", "checkpoint": "bioemu-v1.1",
+        "path": "checkpoints/bioemu-v1.1/checkpoint.ckpt",
+        "bytes": 125_195_114,
+        "sha256": "c2fa4e3094d5db1b465024b95d87b976272a2d9b63b7bbb8e97e98a192350fa2",
+        "revision": "1fec9d4473a9da04f5e60026a70d7a93fb893e9e",
+        "params": "about 31M"},
+}
+
+# Not in `MODELS`, and not in our bucket. Both packages fetch their own
+# checkpoint from Hugging Face on first use and cache it (HF_HUB_CACHE), so
+# there is no `build.sh weights bioemu2` and publishing one would be a
+# redistribution nobody has needed yet. BioEmu-1 also pulls about 3.5 GB of
+# AlphaFold2/colabfold weights into ~/.cache/colabfold on first use, which its
+# README states and which a read-only container will have to be given a path
+# for.
+BIOEMU_CACHE_ENV = "HF_HUB_CACHE"
+
+BIOEMU_SAMPLERS = (
+    {"id": "bioemu2", "label": "BioEmu-2",
+     "package": BIOEMU_PACKAGE, "weights": BIOEMU_WEIGHTS["bioemu2"],
+     "help": "Proteins, complexes, RNA, DNA, ligands, ions and modifications, heavy-atom "
+             "resolution. The one to use for anything but a bare single chain -- and the "
+             "one that has never fitted on a card this deployment owns.",
+     "chains": 0,                       # 0 = no limit the package states
+     "ligands": True},
+    {"id": "bioemu1", "label": "BioEmu-1",
+     "package": BIOEMU1_PACKAGE, "weights": BIOEMU_WEIGHTS["bioemu1"],
+     "help": "One protein chain, backbone frames, 125 MB. The BioEmu-2 paper says this is "
+             "still the better of the two on single-protein dynamics. Its repository is "
+             "archived and it cannot see a ligand, a second chain or a nucleic acid.",
+     "chains": 1,
+     "ligands": False},
+)
+BIOEMU_SAMPLERS_BY_ID = {entry["id"]: entry for entry in BIOEMU_SAMPLERS}
+BIOEMU_DEFAULT_SAMPLER = BIOEMU_SAMPLERS[0]["id"]
+
+# How many conformations. Upstream state NO default for `num_samples`; the
+# only count in their own quick start is eight ("Sample eight equilibrium
+# conformations of adenylate kinase"), so that is the default here and it is
+# theirs rather than a guess. It is also FEW: the reader in
+# web/src/core/ensemble.js warns below ten samples, because a population from a
+# handful of draws has a wide interval on it. The cap is this build's, not
+# upstream's: the summary compares every pair with every other.
+BIOEMU_DEFAULT_SAMPLES = 8
+BIOEMU_MAX_SAMPLES = 200
+# Upstream's own default, stated in docs/speed-and-capacity.md as "the default
+# 200 steps". `batch_size` defaults to `num_samples` there, which is the shape
+# that runs out of memory first, so it is left unset unless a job asks.
+BIOEMU_DEFAULT_STEPS = 200
+
+# WHAT CARD THIS NEEDS, AND WHY THE ANSWER IS A RANGE.
+#
+# The two sources disagree and both are upstream's:
+#
+#   * the Hugging Face card: "with an 80 GB A100 being the smallest tested
+#     device";
+#   * the README's tested-hardware list, which names V100 (compute capability
+#     7.0), T4 (7.5), A100 and RTX A6000 (8.0/8.6) and B200 (10.0), with no
+#     VRAM figure against any of them.
+#
+# Neither states a minimum VRAM, and the paper's own methods say batches were
+# run on A100-80GB with out-of-memory cases retried on B200. So this build does
+# not know that BioEmu-2 fits on a 16 GB T4, and refusing on a guess is better
+# than booting a card and finding out: the floor below is the card the model
+# card calls the smallest TESTED one, and the refusal quotes both sources so
+# whoever raises it knows what they are overriding.
+#
+# It is a setting, not a constant. PROTEINCAD_BIOEMU_MIN_VRAM_GB lowers (or
+# raises) it for a deployment that has measured something -- and the moment a
+# bigger instance type is added to GPUS, the gate opens for it with no change
+# here, because it compares against the catalogue rather than naming a type.
+BIOEMU_MIN_VRAM_GB_DEFAULT = 80.0
+BIOEMU_MIN_CAPABILITY = (7, 0)               # "GPUs with compute capability below 7.0 are not supported"
+BIOEMU_CUDA_EXTRA_CAPABILITY = (7, 5)        # the `[cuda]` extra; 7.0 needs `[cuda12]`
+
+
+def bioemu_min_vram_gb() -> float:
+    """The VRAM floor in force, from the setting or the model card's number."""
+    asked = os.environ.get("PROTEINCAD_BIOEMU_MIN_VRAM_GB", "").strip()
+    try:
+        value = float(asked)
+    except ValueError:
+        return BIOEMU_MIN_VRAM_GB_DEFAULT
+    return value if value > 0 else BIOEMU_MIN_VRAM_GB_DEFAULT
+
+
+def bioemu_machine_problem(instance_type, sampler=None) -> str:
+    """Why this machine cannot be given a BioEmu job, or "".
+
+    The same shape as `engine_arch_problem`: an empty answer where the hardware
+    is unknown, because an empty answer from the metadata service is not
+    evidence that a job will fail.
+    """
+    entry = BIOEMU_SAMPLERS_BY_ID.get(str(sampler or BIOEMU_DEFAULT_SAMPLER))
+    label = (entry or {}).get("label", "BioEmu")
+    machine = machine_spec(instance_type)
+    if not machine:
+        return ""
+    if not has_gpu(instance_type):
+        return (f"{label} needs an NVIDIA GPU -- upstream say \"BioEmu2 requires Linux and an "
+                f"NVIDIA GPU; macOS and Windows are not supported\" -- and {instance_type} has "
+                "no card at all.")
+    capability = tuple(machine.get("capability") or ())
+    if capability and capability < BIOEMU_MIN_CAPABILITY:
+        have = ".".join(str(part) for part in capability)
+        return (f"{label} does not run on a card of compute capability {have}: upstream say "
+                "\"GPUs with compute capability below 7.0 are not supported\".")
+    floor = bioemu_min_vram_gb()
+    vram = float(machine.get("vram_gb") or 0)
+    if vram and vram < floor:
+        roomiest = max(GPUS, key=lambda gpu: gpu["vram_gb"])
+        return (
+            f"{label} has not been shown to fit on {instance_type} ({machine.get('gpu')}, "
+            f"{vram:g} GB). Its model card says \"with an 80 GB A100 being the smallest tested "
+            f"device\"; its README lists T4 among the cards it was tested on but gives no VRAM "
+            f"figure for any of them, and the paper's methods retried out-of-memory batches on "
+            f"a B200. Nothing in this build has run it, so the floor is the card the model card "
+            f"calls the smallest tested one, {floor:g} GB. The roomiest machine this deployment "
+            f"offers is {roomiest['id']} at {roomiest['vram_gb']} GB. To run it anyway: add a "
+            f"bigger instance type to GPUS and redeploy, or set "
+            f"PROTEINCAD_BIOEMU_MIN_VRAM_GB on the worker if you have measured that it fits "
+            f"(and write down what you measured). It is a refusal rather than a slow job "
+            f"because an out-of-memory crash costs a boot.")
+    return ""
+
+
+def bioemu_plan(spec, *, instance_type: str = "", here: bool = False) -> dict:
+    """Work out the job, or say why it cannot be one. Server and worker both run this.
+
+    Same discipline as `rfd3_plan`: one function, so what the API accepts and
+    what the worker runs cannot disagree. It resolves the sampler, the sample
+    count and the system from the spec and returns `problems` -- a list of
+    plain sentences -- alongside the resolved job. `here` asks it to also
+    refuse what this machine cannot do.
+    """
+    spec = spec or {}
+    run = spec.get("run") if isinstance(spec.get("run"), dict) else {}
+    problems: list = []
+
+    name = str(run.get("sampler") or spec.get("sampler") or BIOEMU_DEFAULT_SAMPLER).strip().lower()
+    sampler = BIOEMU_SAMPLERS_BY_ID.get(name)
+    if sampler is None:
+        problems.append(f"{name!r} is not a BioEmu model here; there are: "
+                        + ", ".join(BIOEMU_SAMPLERS_BY_ID))
+        sampler = BIOEMU_SAMPLERS_BY_ID[BIOEMU_DEFAULT_SAMPLER]
+
+    sequences = [str(s).strip().upper() for s in (run.get("sequences") or []) if str(s).strip()]
+    one = str(run.get("sequence") or "").strip().upper()
+    if one and one not in sequences:
+        sequences.insert(0, one)
+    structure = str((spec.get("target") or {}).get("pdb") or "")
+    ligands = [str(l).strip() for l in (run.get("ligands") or []) if str(l).strip()]
+
+    if not sequences and not structure:
+        problems.append("a BioEmu job needs either a sequence (`sequence`, or `sequences` for a "
+                        "complex) or a structure to read the system off. It samples "
+                        "conformations of a system; it does not invent one.")
+    for sequence in sequences:
+        bad = sorted(set(sequence) - set("ACDEFGHIKLMNPQRSTVWYX"))
+        if bad:
+            problems.append(f"the sequence has {', '.join(bad)} in it, which are not amino-acid "
+                            "letters (X is the unknown residue upstream accept).")
+            break
+    if sampler["chains"] == 1 and len(sequences) > 1:
+        problems.append(f"{sampler['label']} is a single-protein model -- upstream: \"This code "
+                        f"only supports sampling structures of monomers\" -- and this job has "
+                        f"{len(sequences)} chains in it. Use bioemu2 for a complex.")
+    if ligands and not sampler["ligands"]:
+        problems.append(f"{sampler['label']} cannot see a ligand at all, and this job names "
+                        f"{', '.join(ligands)}. Use bioemu2, which takes a CCD code, a SMILES "
+                        "or an InChI for each.")
+
+    samples = int(run.get("numSamples") or run.get("samples") or BIOEMU_DEFAULT_SAMPLES)
+    if samples < 2:
+        problems.append("an ensemble is two or more samples; one structure is a structure. "
+                        "Use Boltz-2 for one.")
+    if samples > BIOEMU_MAX_SAMPLES:
+        problems.append(f"{samples} samples is more than this build reads at once "
+                        f"({BIOEMU_MAX_SAMPLES}): the summary compares every pair with every "
+                        "other, so the work grows with the square of the count.")
+    steps = int(run.get("steps") or BIOEMU_DEFAULT_STEPS)
+    if steps < 1:
+        problems.append("`steps` is the number of denoising steps and must be at least 1; "
+                        f"upstream's default is {BIOEMU_DEFAULT_STEPS}.")
+    batch = int(run.get("batchSize") or 0)
+    if batch < 0 or batch > samples:
+        problems.append(f"`batchSize` is how many samples are denoised together and cannot be "
+                        f"more than the {samples} asked for. Upstream default it to the sample "
+                        "count, which is the shape that runs out of memory first.")
+
+    if here:
+        if sys.platform != "linux":
+            problems.append(f"BioEmu runs on Linux with an NVIDIA GPU and nothing else -- "
+                            f"upstream: \"macOS and Windows are not supported\" -- and this is "
+                            f"{sys.platform}. There is no local route, and no `setup --only "
+                            "bioemu2`, because there is nothing here it could install.")
+        if sys.version_info[:2] < BIOEMU_PYTHON_FLOOR:
+            have = ".".join(str(p) for p in sys.version_info[:2])
+            want = ".".join(str(p) for p in BIOEMU_PYTHON_FLOOR)
+            problems.append(f"{BIOEMU_PACKAGE} needs Python {want} or newer and this "
+                            f"interpreter is {have}.")
+    if instance_type:
+        trouble = bioemu_machine_problem(instance_type, sampler["id"])
+        if trouble:
+            problems.append(trouble)
+
+    return {
+        "sampler": sampler["id"],
+        "label": sampler["label"],
+        "package": sampler["package"],
+        "weights": sampler["weights"],
+        "sequences": sequences,
+        "ligands": ligands,
+        "has_structure": bool(structure),
+        "samples": samples,
+        "steps": steps,
+        "batch_size": batch or None,
+        "seed": int(run.get("seed") or 0) or None,
+        "mode": "equilibrium",
+        "problems": problems,
+        "never_run": ("No BioEmu job has ever finished in this build, on any machine. What this "
+                      "plan says the program will accept was read from upstream's documentation, "
+                      "not learned from a run."),
+    }
+
+
+# What the worker runs inside the bioemu2 environment. The API is upstream's own,
+# quoted from their README and docs/: `load_model`, `System.from_description` /
+# `System.from_cif`, `EmuSession(..., mode="equilibrium").sample(...)` and
+# `save_frames`, which writes `samples.xtc` and `topology.cif` into the output
+# directory. A trajectory is not something the rest of this project can read, so
+# the script converts it to a multi-model PDB -- and because which converter the
+# image has is NOT known, it tries each in turn and says in the result which one
+# worked. If none does, the job fails with that list and the .xtc is left where
+# it is; nothing is invented to stand in for the samples.
+BIOEMU_SCRIPT = r'''
+import json, sys
+from pathlib import Path
+
+request = json.load(open(sys.argv[1]))
+out = Path(request["out"])
+out.mkdir(parents=True, exist_ok=True)
+report = {"converter": None, "tried": []}
+
+def say(text):
+    print("BIOEMU %s" % text, flush=True)
+
+from bioemu2 import EmuSession, System, load_model, save_frames
+
+say("loading %s" % request["checkpoint"])
+model = load_model(**{k: v for k, v in request["load"].items() if v is not None})
+
+if request.get("cif"):
+    system = System.from_cif(Path(request["cif"]))
+else:
+    system = System.from_description(**request["description"])
+
+say("sampling %d" % request["num_samples"])
+session = EmuSession(system, model=model, mode=request["mode"])
+samples = session.sample(**{k: v for k, v in request["sample"].items() if v is not None})
+save_frames(samples, out)
+
+xtc, top = out / "samples.xtc", out / "topology.cif"
+if not xtc.exists():
+    raise SystemExit("save_frames wrote no samples.xtc into %s; it holds: %s"
+                     % (out, ", ".join(sorted(p.name for p in out.iterdir()))))
+
+target = out / "samples.pdb"
+for name in request["converters"]:
+    report["tried"].append(name)
+    try:
+        if name == "mdtraj":
+            import mdtraj
+            mdtraj.load(str(xtc), top=str(top)).save_pdb(str(target))
+        elif name == "mdanalysis":
+            import MDAnalysis
+            universe = MDAnalysis.Universe(str(top), str(xtc))
+            with MDAnalysis.Writer(str(target), multiframe=True,
+                                   n_atoms=universe.atoms.n_atoms) as writer:
+                for _ in universe.trajectory:
+                    writer.write(universe.atoms)
+        else:
+            continue
+    except Exception as error:                      # noqa: BLE001 - report, do not guess
+        report.setdefault("failures", {})[name] = "%s: %s" % (type(error).__name__, error)
+        continue
+    if target.exists() and target.stat().st_size:
+        report["converter"] = name
+        break
+
+if not report["converter"]:
+    raise SystemExit(
+        "the samples were written (%s) but nothing in this image could turn a trajectory into "
+        "PDB models: tried %s. %s" % (xtc, ", ".join(report["tried"]),
+                                      json.dumps(report.get("failures", {}))))
+
+physicality = out / "physicality.json"
+if physicality.exists():
+    report["physicality"] = json.loads(physicality.read_text())
+report["models"] = sum(1 for line in open(target) if line.startswith("MODEL "))
+json.dump(report, open(request["report"], "w"))
+say("done")
+'''
+
+
+class BioEmuGenerator(Generator):
+    """Sampled ensembles. Registered whether or not it is installed, like every
+    other model here, so a job that asks for it is told what is missing rather
+    than left to time out."""
+
+    name = "ensemble"
+
+    def __init__(self, python: str = "", weights: str = "", converters=None):
+        self.python = str(python or os.environ.get("PROTEINCAD_BIOEMU_PYTHON", ""))
+        self.weights = str(weights or os.environ.get("PROTEINCAD_BIOEMU_WEIGHTS", ""))
+        # Which trajectory readers to try, in order. A setting rather than a
+        # constant because nobody knows yet which one the image will have.
+        self.converters = list(converters or
+                               (os.environ.get("PROTEINCAD_BIOEMU_CONVERTERS", "")
+                                or "mdtraj,mdanalysis").split(","))
+        self._problems: list | None = None
+
+    def installed(self) -> list:
+        """The cheap half, for a server's startup."""
+        if not self.python:
+            return [f"no BioEmu interpreter is configured. {BIOEMU_PACKAGE}=={BIOEMU_PYPI_VERSION} "
+                    "installs with `python -m pip install \"bioemu2[cuda]\"` on Linux with an "
+                    "NVIDIA GPU and Python 3.12 or newer; point PROTEINCAD_BIOEMU_PYTHON at that "
+                    "interpreter. Nothing in this build has run it."]
+        if not Path(self.python).exists():
+            return [f"no BioEmu interpreter at {self.python}."]
+        return []
+
+    def problems(self) -> list:
+        if self._problems is None:
+            self._problems = self._check()
+        return self._problems
+
+    def _check(self) -> list:
+        missing = self.installed()
+        if missing:
+            return missing
+        probe = ("import importlib.metadata as m, json, sys\n"
+                 "out = {'python': '.'.join(str(p) for p in sys.version_info[:3])}\n"
+                 "for name in ('bioemu2', 'bioemu', 'mdtraj', 'MDAnalysis', 'torch'):\n"
+                 "    try:\n"
+                 "        out[name] = m.version(name)\n"
+                 "    except Exception:\n"
+                 "        out[name] = None\n"
+                 "print('BIOEMU_PROBE ' + json.dumps(out))\n")
+        try:
+            done = subprocess.run([self.python, "-c", probe], capture_output=True,
+                                  text=True, timeout=300)
+        except Exception as error:                  # noqa: BLE001
+            return [f"could not check BioEmu: {error}"]
+        for line in reversed((done.stdout or "").splitlines()):
+            if line.startswith("BIOEMU_PROBE "):
+                found = json.loads(line.split(" ", 1)[1])
+                if not found.get("bioemu2") and not found.get("bioemu"):
+                    return [f"neither {BIOEMU_PACKAGE} nor {BIOEMU1_PACKAGE} is importable in "
+                            f"{self.python}."]
+                if not any(found.get(name) for name in ("mdtraj", "MDAnalysis")):
+                    return ["BioEmu is installed but nothing in this environment can read the "
+                            "trajectory it writes (neither mdtraj nor MDAnalysis), so its "
+                            "samples could not be turned into structures. Install one."]
+                self.found = found
+                return []
+        return [f"the BioEmu probe printed nothing readable: "
+                f"{(done.stderr or done.stdout or '').strip()[-300:]}"]
+
+    def generate(self, spec, job):
+        plan = bioemu_plan(spec, here=True)
+        missing = self.problems()
+        if missing:
+            plan["problems"] = list(plan["problems"]) + missing
+        if plan["problems"]:
+            job["error"] = "this BioEmu job was not run: " + " ".join(plan["problems"])
+            return
+
+        work = Path(tempfile.mkdtemp(prefix="proteincad_bioemu_"))
+        try:
+            out = work / "out"
+            request = {
+                "out": str(out),
+                "report": str(work / "report.json"),
+                "checkpoint": plan["weights"]["checkpoint"],
+                "mode": plan["mode"],
+                "num_samples": plan["samples"],
+                "converters": [name.strip() for name in self.converters if name.strip()],
+                "load": {"device": "cuda", "checkpoint": plan["weights"]["checkpoint"],
+                         "cache_dir": self.weights or None},
+                "sample": {"num_samples": plan["samples"], "seed": plan["seed"],
+                           "batch_size": plan["batch_size"], "num_steps": plan["steps"]},
+                "description": {"proteins": [{"sequence": sequence}
+                                             for sequence in plan["sequences"]]},
+            }
+            if plan["has_structure"]:
+                cif = work / "system.cif"
+                cif.write_text(str((spec.get("target") or {}).get("pdb") or ""))
+                request["cif"] = str(cif)
+            (work / "request.json").write_text(json.dumps(request))
+            (work / "run.py").write_text(BIOEMU_SCRIPT)
+
+            job["stage"] = (f"sampling {plan['samples']} conformations with {plan['label']} "
+                            f"({plan['steps']} steps)")
+            environment = dict(os.environ)
+            environment["TMPDIR"] = str(work)
+            if self.weights:
+                environment[BIOEMU_CACHE_ENV] = self.weights
+            process = subprocess.Popen([self.python, str(work / "run.py"), str(work / "request.json")],
+                                       env=environment, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, bufsize=1)
+            tail: list = []
+            for line in process.stdout:
+                line = line.rstrip()
+                tail.append(line)
+                del tail[:-40]
+                if line.startswith("BIOEMU "):
+                    job["stage"] = line[7:]
+                print(f"    {line}", flush=True)
+                if job["cancel"]:
+                    process.terminate()
+                    return
+            if process.wait() != 0:
+                job["error"] = (f"{plan['label']} exited {process.returncode}. The last of what "
+                                "it printed: " + " | ".join(tail[-6:]))
+                return
+
+            samples = out / "samples.pdb"
+            if not samples.is_file() or not samples.stat().st_size:
+                job["error"] = (f"{plan['label']} finished and wrote no models; "
+                                + " | ".join(tail[-6:]))
+                return
+            try:
+                report = json.loads((work / "report.json").read_text())
+            except (OSError, ValueError):
+                report = {}
+            text = samples.read_text()
+            models = text.count("\nMODEL ") + (1 if text.startswith("MODEL ") else 0)
+            if models < 2:
+                job["error"] = (f"{plan['label']} came back with {models} model(s) and an "
+                                "ensemble is two or more. Nothing was summarised.")
+                return
+            metrics = {
+                "source": plan["sampler"],
+                "label": plan["label"],
+                "checkpoint": plan["weights"]["checkpoint"],
+                "samples": models,
+                "asked_for": plan["samples"],
+                "steps": plan["steps"],
+                "seed": plan["seed"],
+                "converter": report.get("converter"),
+                "not_md": ("independent samples from a learned emulator, not a trajectory: no "
+                           "time, no order of events, no rate. The populations are not "
+                           "Boltzmann weights. Read them with `ensemble_check`, which needs a "
+                           "control before anything follows from them."),
+            }
+            physicality = report.get("physicality")
+            if physicality is not None:
+                metrics["physicality"] = physicality
+            job["designs"].append({
+                "name": f"ensemble_{plan['sampler']}_{models:03d}",
+                "pdb": text,
+                "metrics": metrics,
+            })
+            job["progress"] = len(job["designs"])
+            job["stage"] = f"{models} samples, as one multi-model file"
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
 class Pipeline(Generator):
     """One worker, several stages; the spec says which one it wants.
 
@@ -16725,6 +19781,22 @@ def build_generator(args) -> Generator:
             weights=(getattr(args, "rfd3_weights", None)
                      or os.environ.get("PROTEINCAD_RFD3_WEIGHTS", "")),
         )
+    if "prodit" in names:
+        # Registered on the same terms as the engines above: whenever it is
+        # named, installed or not, so that its own `problems()` says which of
+        # the three things is missing -- the interpreter, the checkout or a
+        # checkpoint -- rather than the worker saying it cannot run a prodit
+        # backbone and explaining nothing.
+        stages["prodit"] = ProditGenerator(
+            python=(getattr(args, "prodit_python", None)
+                    or os.environ.get("PROTEINCAD_PRODIT_PYTHON", "")
+                    or PRODIT_PYTHON),
+            weights=(getattr(args, "prodit_weights", None)
+                     or os.environ.get("PROTEINCAD_PRODIT_WEIGHTS", "")),
+            home=(getattr(args, "prodit_home", None)
+                  or os.environ.get("PROTEINCAD_PRODIT_HOME", "")
+                  or PRODIT_HOME),
+        )
     # Stage two serves whichever engine drew the backbone, so it is here as soon
     # as anything is: an ESM3 design gets its sequence checked by the same two
     # models an RFdiffusion one does, which is the only way the numbers from the
@@ -16756,12 +19828,30 @@ def build_generator(args) -> Generator:
                 or os.environ.get("PROTEINCAD_BOLTZ_PYTHON", "") or BOLTZ_PYTHON),
         weights=(getattr(args, "boltz_weights", None)
                  or os.environ.get("PROTEINCAD_BOLTZ_WEIGHTS", "")))
-    stages["predict"] = PredictGenerator(boltz)
+    # The second checkpoint, in the same environment with a cache of its own.
+    # Registered whether or not its weights are published, on the same terms as
+    # everything else here: a job that asks for it is told what is missing rather
+    # than given Boltz-1's answer under Boltz-2's name.
+    boltz2 = BoltzModel(
+        python=boltz.python,
+        weights=(getattr(args, "boltz2_weights", None)
+                 or os.environ.get("PROTEINCAD_BOLTZ2_WEIGHTS", "")),
+        model="boltz2")
+    stages["predict"] = PredictGenerator(boltz, {"boltz2": boltz2})
     stages["dock"] = RpxDockGenerator(
         python=(getattr(args, "rpxdock_python", None)
                 or os.environ.get("PROTEINCAD_RPXDOCK_PYTHON", "") or RPXDOCK_PYTHON),
         tables=(getattr(args, "rpxdock_table_dir", None)
                 or os.environ.get("PROTEINCAD_RPXDOCK_TABLES", "") or RPXDOCK_TABLES_DIR))
+    # BioEmu, on the same terms as everything else here: registered whether or
+    # not it is installed, so that a job asking for an ensemble is told what is
+    # missing. It is in NEITHER image, needs its own interpreter (Python 3.12
+    # and a torch of its own) and has never run -- see docs/bioemu2.md.
+    stages["ensemble"] = BioEmuGenerator(
+        python=(getattr(args, "bioemu_python", None)
+                or os.environ.get("PROTEINCAD_BIOEMU_PYTHON", "")),
+        weights=(getattr(args, "bioemu_weights", None)
+                 or os.environ.get("PROTEINCAD_BIOEMU_WEIGHTS", "")))
     # LigandMPNN runs in RFdiffusion3's interpreter, so there is nothing to
     # install for it that is not already there for that engine but four small
     # checkpoints -- and like the other models it is registered whether or not
@@ -16773,9 +19863,20 @@ def build_generator(args) -> Generator:
                 or os.environ.get("PROTEINCAD_RFD3_PYTHON", "") or LIGANDMPNN_PYTHON),
         weights=(getattr(args, "ligandmpnn_weights", None)
                  or os.environ.get("PROTEINCAD_LIGANDMPNN_WEIGHTS", "")))
+    # DynamicMPNN cannot borrow an interpreter, so there is no default to fall
+    # back on and an unconfigured worker registers one that reports exactly
+    # that. Registered anyway, for LigandMPNN's reason: a job that asks for it
+    # should be told what is missing rather than told the sequencer is unknown.
+    dynamicmpnn = DynamicMPNN(
+        python=(getattr(args, "dynamicmpnn_python", None)
+                or os.environ.get("PROTEINCAD_DYNAMICMPNN_PYTHON", "")),
+        weights=(getattr(args, "dynamicmpnn_weights", None)
+                 or os.environ.get("PROTEINCAD_DYNAMICMPNN_WEIGHTS", "")))
     stages["fold"] = FoldGenerator(ProteinMPNN(args.proteinmpnn, python=args.python),
                                    folder, placer=stages["placer"],
-                                   boltz=BoltzFolder(boltz), ligandmpnn=ligandmpnn)
+                                   boltz=BoltzFolder(boltz), ligandmpnn=ligandmpnn,
+                                   boltz2=BoltzFolder(boltz2),
+                                   dynamicmpnn=dynamicmpnn)
     return Pipeline(stages)
 
 
@@ -16976,7 +20077,7 @@ def main(argv=None) -> int:
         parser.add_argument("--only",
                             choices=["all", "rfdiffusion", "fold", "esm3", "proteina",
                                      "placer", "rfaa", "rfd3", "boltz", "rpxdock",
-                                     "ligandmpnn"],
+                                     "ligandmpnn", "dynamicmpnn", "prodit"],
                             default="all",
                             help="rfdiffusion installs backbone generation; fold installs "
                                  "sequence design and the folding check; esm3 installs the "
@@ -16995,7 +20096,14 @@ def main(argv=None) -> int:
                                  "a minute and fetches a 365 MB score table; ligandmpnn installs "
                                  "the sequence designer that sees ligands: four 10 MB "
                                  "checkpoints, and RFdiffusion3's package if that is not there "
-                                 "already, since it runs inside it")
+                                 "already, since it runs inside it; dynamicmpnn fetches the "
+                                 "five checkpoints of the multi-state sequence designer (180 MB) "
+                                 "and prints how to build the conda environment it needs, which "
+                                 "it does not build: that one cannot share any interpreter here; "
+                                 "prodit installs the engine that writes a sequence and a shape "
+                                 "together and can be aimed at a GO term -- a pinned checkout, a "
+                                 "virtualenv of its own on torch 2.2, and one 4.8 GB checkpoint "
+                                 "(both, 14 GB, with --prodit-models all)")
         parser.add_argument("--proteina-models", default="proteina", metavar="WHICH",
                             help="which Proteina-Complexa checkpoint pairs to fetch: "
                                  + ", ".join(PROTEINA_WEIGHTS)
@@ -17060,11 +20168,35 @@ def main(argv=None) -> int:
         parser.add_argument("--rfd3-weights", default=RFD3_WEIGHTS_DIR,
                             help=f"where to put {RFD3_WEIGHTS_FILE} "
                                  f"({human(RFD3_WEIGHTS_BYTES)}), or the .ckpt itself")
+        parser.add_argument("--prodit-root", default=PRODIT_ROOT,
+                            help="where ProDiT's virtualenv is built; its interpreter ends "
+                                 "up at <root>/bin/python")
+        parser.add_argument("--prodit-home", default=PRODIT_HOME,
+                            help="where the ProDiT checkout goes. It is pinned to "
+                                 f"{PRODIT_COMMIT[:8]} and is the model code itself: "
+                                 "upstream publish no package")
+        parser.add_argument("--prodit-python", default="",
+                            help="install ProDiT into this interpreter instead of making "
+                                 "one. It wants Python 3.12 and torch 2.2.0 exactly, which "
+                                 "is nobody else's torch here")
+        parser.add_argument("--prodit-weights", default=PRODIT_WEIGHTS_DIR,
+                            help="where the ProDiT checkpoints go")
+        parser.add_argument("--prodit-models", default="321M", metavar="WHICH",
+                            help="which ProDiT checkpoints to fetch: "
+                                 + ", ".join(name[:-5] for name in PRODIT_WEIGHTS)
+                                 + ", or `all`. 321M is co-generation (4.8 GB); 576M is "
+                                   "what GO conditioning needs (8.6 GB)")
         parser.add_argument("--ligandmpnn-python", default="",
                             help="interpreter LigandMPNN runs in: RFdiffusion3's, "
                                  f"{LIGANDMPNN_PYTHON} unless this says otherwise")
         parser.add_argument("--ligandmpnn-weights", default=LIGANDMPNN_WEIGHTS_DIR,
                             help="where the four LigandMPNN checkpoints go")
+        parser.add_argument("--dynamicmpnn-python", default="",
+                            help="interpreter DynamicMPNN runs in. It has no default: the "
+                                 "environment is built by hand and cannot be shared with "
+                                 "any other model here")
+        parser.add_argument("--dynamicmpnn-weights", default=DYNAMICMPNN_WEIGHTS_DIR,
+                            help="where the five DynamicMPNN checkpoints go")
         parser.add_argument("--rfd3-python", default="",
                             help="install RFdiffusion3 into this interpreter instead of making "
                                  "one. It wants Python 3.12 and torch 2.11 or newer")
@@ -17155,6 +20287,10 @@ def main(argv=None) -> int:
     parser.add_argument("--boltz-weights",
                         default=os.environ.get("PROTEINCAD_BOLTZ_WEIGHTS", ""),
                         help="the directory holding Boltz-1's checkpoint and ccd.pkl")
+    parser.add_argument("--boltz2-weights",
+                        default=os.environ.get("PROTEINCAD_BOLTZ2_WEIGHTS", ""),
+                        help="the directory holding Boltz-2's two checkpoints, mols.tar "
+                             "and the mols/ directory it unpacks to")
     parser.add_argument("--rpxdock-python",
                         default=os.environ.get("PROTEINCAD_RPXDOCK_PYTHON", ""),
                         help=f"interpreter RPXDock was installed into. Defaults to "
@@ -17170,6 +20306,14 @@ def main(argv=None) -> int:
                         default=os.environ.get("PROTEINCAD_LIGANDMPNN_WEIGHTS", ""),
                         help="the directory holding the four LigandMPNN checkpoints. "
                              f"Defaults to {LIGANDMPNN_WEIGHTS_DIR}")
+    parser.add_argument("--dynamicmpnn-python",
+                        default=os.environ.get("PROTEINCAD_DYNAMICMPNN_PYTHON", ""),
+                        help="interpreter DynamicMPNN runs in. No default: its environment "
+                             "is python 3.10 with numpy 1 and cannot be any of the others")
+    parser.add_argument("--dynamicmpnn-weights",
+                        default=os.environ.get("PROTEINCAD_DYNAMICMPNN_WEIGHTS", ""),
+                        help="the directory holding the five DynamicMPNN checkpoints. "
+                             f"Defaults to {DYNAMICMPNN_WEIGHTS_DIR}")
     parser.add_argument("--rfd3-python",
                         default=os.environ.get("PROTEINCAD_RFD3_PYTHON", ""),
                         help=f"interpreter RFdiffusion3 was installed into. Defaults to "
@@ -17177,6 +20321,18 @@ def main(argv=None) -> int:
     parser.add_argument("--rfd3-weights",
                         default=os.environ.get("PROTEINCAD_RFD3_WEIGHTS", ""),
                         help=f"where {RFD3_WEIGHTS_FILE} is, as a directory or as the file")
+    parser.add_argument("--prodit-python",
+                        default=os.environ.get("PROTEINCAD_PRODIT_PYTHON", ""),
+                        help=f"interpreter ProDiT was installed into. Defaults to "
+                             f"{PRODIT_PYTHON}")
+    parser.add_argument("--prodit-home",
+                        default=os.environ.get("PROTEINCAD_PRODIT_HOME", ""),
+                        help=f"the ProDiT checkout, which is the model code. Defaults to "
+                             f"{PRODIT_HOME}")
+    parser.add_argument("--prodit-weights",
+                        default=os.environ.get("PROTEINCAD_PRODIT_WEIGHTS", ""),
+                        help="the directory holding the ProDiT checkpoints. Defaults to "
+                             f"{PRODIT_WEIGHTS_DIR}")
     parser.add_argument("--python", default=os.environ.get("RFDIFFUSION_PYTHON", sys.executable),
                         help="interpreter to run the models with. Defaults to this one; point it "
                              "at another environment if they were installed elsewhere. Pass "

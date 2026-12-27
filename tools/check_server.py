@@ -744,7 +744,8 @@ both = describe_options()
 # missing: the Design panel has nothing to select and the agent's
 # design_catalogue never mentions it, with nothing failing anywhere.
 check("every engine is served", [e["id"] for e in both["engines"]]
-      == ["rfdiffusion", "esm3", "proteina", "rfdiffusion_aa", "rfdiffusion3"],
+      == ["rfdiffusion", "esm3", "proteina", "rfdiffusion_aa", "rfdiffusion3",
+          "prodit"],
       ", ".join(e["id"] for e in both["engines"]))
 check("and the list is the catalogue's, not a hand-written copy of it",
       {e["id"] for e in both["engines"]} == {e["id"] for e in cw.ENGINES},

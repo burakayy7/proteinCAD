@@ -43,11 +43,14 @@ Nothing else read so far restricts commercial use.
 | RFdiffusion3 ("foundry") | `RFD3_LICENCE` | BSD 3-Clause, Institute for Protein Design: covers code and weights | read |
 | PLACER | `PLACER_LICENCE` | BSD 3-Clause, University of Washington: covers code and weights | read |
 | Boltz-1 | `BOLTZ_LICENCE` | MIT code; the Boltz-1 card says "freely used for both academic and commercial purposes", weights included | read |
-| Boltz-2 weights | `BOLTZ_LICENCE` | Licence tag MIT, but the model card is **empty**: the tag is all there is | card |
+| Boltz-2 weights | `BOLTZ_LICENCE`; the files are `BOLTZ2_WEIGHTS` in `proteincad/colab_worker.py` | Licence tag MIT, but the model card is **empty**: the tag is all there is. Re-read 26 Dec 2026, when the checkpoints were wired up: the hub API still reports `license: mit` and the tag `license:mit`, and `README.md` on `boltz-community/boltz-2` is 24 bytes. Three files are pinned at revision `6fdef46`: `boltz2_conf.ckpt`, `boltz2_aff.ckpt` (the affinity head) and `mols.tar`. The code is the same `jwohlwend/boltz` MIT package as Boltz-1 | card (tag only, 26 Dec 2026) |
 | LigandMPNN | `LIGANDMPNN_LICENCE` | MIT; the README says "the code and model parameters are available under the MIT license". Its side-chain packing uses OpenFold helper functions: **their licence was not checked** | read |
+| DynamicMPNN | `DYNAMICMPNN_LICENCE` in `proteincad/colab_worker.py`; `sequencer: dynamicmpnn` | MIT. The `LICENSE` file is the MIT text, "Copyright (c) 2026 DynamicMPNN contributors", and `pyproject.toml` declares `license = { text = "MIT" }`; GitHub's API agrees (`spdx_id: MIT`). **The weights are a separate question and it is not answered.** The five `.ckpt` files are committed into that repository, so the repository licence is the only one attached to them, and — unlike LigandMPNN, whose README says in words that it covers "the code and model parameters" — nothing upstream says the MIT grant extends to the parameters. Treat the code as MIT and the weights as unstated. Its own dependencies were not checked: `graphein==1.7.6`, `pyg`, `pytorch-scatter`, `pytorch-cluster`, `pytorch-lightning`, `wandb` | read (LICENSE and pyproject.toml, 26 Dec 2026) |
+| ProDiT (the code only) | `PRODIT_LICENCE` in `proteincad/colab_worker.py`; `docs/prodit.md` | MIT, "Copyright (c) 2026 Bowen Jing, Anna Sappington, Mihir Bafna, Ravi Shah, Adrina Tang, Rohith Krishna, Adam Klivans, Daniel J. Diaz, and Bonnie Berger". The grant covers "the Software and associated documentation files" and **never uses the word weights**. The checkout is the model code: upstream publish no package, so the `LICENSE` file in the repository is what covers everything installed. **See section 4 for the weights**, which are a separate and unanswered question (`PRODIT_WEIGHTS_LICENCE` is deliberately the empty string). Its dependencies were not checked: `torch==2.2.0`, `pytorch-lightning==2.4.0`, `fair-esm`, `modelcif`, `neptune`, `networkx`, `biopandas` | read (`LICENSE` at commit `2de7036`, 26 Dec 2026) |
 | ProteinMPNN | `PROTEINMPNN_GIT` | MIT code. The weights are not named in what was read | read (code only) |
 | ESMFold weights | `ESMFOLD_MODEL` | Licence tag MIT on the model card, nothing more | card |
 | RPXDock | `RPXDOCK_LICENCE` | Apache 2.0, Will Sheffler. **But see section 4: willutil** | read |
+| **BioEmu-2 and BioEmu-1** (the ensemble sampler) | `BIOEMU_LICENCE` in `proteincad/colab_worker.py`; `docs/bioemu2.md` | MIT for the code **and** the weights: the repository `LICENSE` is the plain MIT text ("Copyright (c) Microsoft Corporation"), the README says "BioEmu2 is released under the MIT License", and both Hugging Face cards' licence field is `mit`. **But see section 4**: the card adds, outside the licence, "BioEmu-2 is released for research purposes." | read (the LICENSE file and both model cards, 26 Dec 2026; `NOTICES.md`, which lists adapted third-party code, was **not** read) |
 
 ## 4. Not settled, and worth a decision before anything is shared
 
@@ -55,10 +58,40 @@ Nothing else read so far restricts commercial use.
   its API says `license: null`. With no licence the author keeps all rights, so **the worker
   image that contains it should not be given to anyone**, and commercial use is not covered.
   Ask the author in writing, or stop using it. (`docs/rpxdock.md`)
+- **BioEmu says MIT and then says research.** The grant is MIT, for the code and the weights, and
+  nothing in the MIT text limits use. The model card then says, in its own words and not as a
+  licence condition: **"BioEmu-2 is released for research purposes."** and **"We do not recommend
+  using it in commercial or real-world applications without further testing and development."**,
+  and lists among out-of-scope uses **"uses that violate applicable law, export controls, or the
+  Microsoft Acceptable Use Policy."** Read literally that is a recommendation plus a pointer at
+  Microsoft's acceptable-use terms, not a restriction on the grant — but it is Microsoft saying
+  it about Microsoft's own weights, so **do not read "MIT" as settling it**: before anything
+  built on BioEmu is sold or offered as a service, read the Acceptable Use Policy and decide, and
+  record the decision here. Nothing turns on this yet: neither model has ever run
+  (`docs/bioemu2.md`), and the weights are fetched from Hugging Face rather than redistributed
+  from our bucket.
 - **The Top8000 reference data** (`rotarama_data` and the rest of `chem_data`, used for the
   Ramachandran and rotamer percentages): **no licence file ships with it** in the installed
   copy and the project page could not be read. An earlier note here said CC-BY-4.0; that was an
   agent's report and is **not confirmed**. Check before publishing anything built on it.
+- **DynamicMPNN's weights have no licence statement of their own.** The checkpoints are
+  committed into an MIT-licensed repository and nothing says the MIT grant covers model
+  parameters. That is probably fine and it is not what was read. Settle it before publishing
+  these five files to the bucket, which is a redistribution — and note that nothing here has
+  downloaded one of them yet, so there is time. (`docs/dynamicmpnn.md`)
+- **ProDiT's weights have no licence at all, and that is not the same as permissive.** The two
+  checkpoints are objects in a public Google Cloud Storage bucket --
+  `storage.googleapis.com/prodit/321M.ckpt` and `576M.ckpt` -- with no licence file beside them
+  and no sentence about them in the README, the repository or the paper. The code's MIT notice
+  does not mention weights. So what may be done with them is **unstated**: not granted, not
+  refused, not written down anywhere that was read. This is a weaker position than DynamicMPNN's
+  above, where the files are at least committed into a repository that has a licence; these are
+  loose objects in a bucket. Consequences: **do not publish them to this project's own bucket**,
+  which is a redistribution (`build.sh weights prodit` refuses without
+  `--i-have-checked-the-licence`), and do not treat a ProDiT design as commercially usable. Ask
+  the authors in writing. Nothing turns on it yet: the model has never been installed or run and
+  neither file has been downloaded (`docs/prodit.md`). There is also **no published sha256** for
+  either -- only the byte count and the bucket's CRC32C, both recorded in `PRODIT_WEIGHTS`.
 - **Transitive dependencies were not audited**: PyTorch and friends, DGL, the SE(3)-Transformer
   that RFdiffusion pulls in, OpenFold code, the CUDA base images and their EULA. Each engine's own
   licence is above; what that engine installs is not.
@@ -78,6 +111,9 @@ Nothing else read so far restricts commercial use.
 5. **A notices file** for everything in sections 2 and 3 (BSD and MIT notices, the NVIDIA line,
    the LGPL source offer for `mon_lib`), shipped with any image or download.
 6. **The Top8000 data:** settle its licence first.
+7. **ProDiT's weights:** get a written answer from the authors, or remove the engine. The code is
+   MIT and the weights are unstated, and an engine whose weights have no terms cannot be part of
+   something sold.
 
 ## Where each row was read (20 Dec 2026)
 
@@ -85,7 +121,11 @@ The licence files themselves, from their repositories: RosettaCommons/foundry (`
 baker-laboratory/rf_diffusion_all_atom, baker-laboratory/PLACER, RosettaCommons/RFdiffusion,
 willsheffler/rpxdock, jwohlwend/boltz, dauparas/LigandMPNN, dauparas/ProteinMPNN,
 cctbx/cctbx_project, phenix-project/geostd, openmm/openmm (`Licenses.txt`), openmm/pdbfixer,
-mrdoob/three.js, evolutionaryscale/esm (`LICENSE.md`); `reduce` at tag v4.7 and the header of
+mrdoob/three.js, evolutionaryscale/esm (`LICENSE.md`); Alex-Abrudan/DynamicMPNN (`LICENSE` and
+`pyproject.toml`, on 26 Dec 2026, with its `checkpoints/` listing from the contents API);
+bjing2016/ProDiT (`LICENSE` at commit `2de7036`, on 26 Dec 2026, with the README, the repository
+tree and a HEAD request on each checkpoint URL -- which returned a size and a CRC32C and no
+licence header); `reduce` at tag v4.7 and the header of
 `probe.c` at tag 02.26 (the files `setup` actually builds); the NVIDIA Open Model License
 Agreement (June 2024 PDF) as extracted text. Model cards: boltz-community/boltz-1 and boltz-2,
 biohub/esm3-sm-open-v1, esmfold_v1, and NVIDIA's Proteina-Complexa card. The willutil row is

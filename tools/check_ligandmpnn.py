@@ -524,8 +524,8 @@ check("`auto` is left out, as `folder: auto` is",
       "sequencer" not in design.build_fold_spec_for_text(HOLDING, "x.pdb", None, {"sequencer": "auto"})["run"])
 check("noise with auto is kept, for the day auto picks LigandMPNN",
       design.build_fold_spec_for_text(HOLDING, "x.pdb", None, {"noise": 0.3})["run"]["noise"] == 0.3)
-check("an unknown designer is refused",
-      "proteinmpnn, ligandmpnn or auto" in refusal(
+check("an unknown designer is refused, naming every designer there is",
+      "proteinmpnn, ligandmpnn, dynamicmpnn or auto" in refusal(
           design.build_fold_spec_for_text, HOLDING, "x.pdb", None, {"sequencer": "alphafold"}))
 check("an unknown noise level is refused with the ones there are",
       "0.05, 0.1, 0.2, 0.3" in refusal(design.build_fold_spec_for_text, HOLDING, "x.pdb", None, {"noise": 0.4}))

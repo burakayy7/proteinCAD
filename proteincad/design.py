@@ -59,6 +59,7 @@ from .colab_worker import (
     placer_option_problems, placer_prepare, placer_site_problems, PLACER_DEFAULT_MODE,
     PLACER_KEEP, PLACER_MODES_BY_ID, PLACER_SAMPLES,
     infer_site, ligand_residues, site_absences, site_name,
+    bioemu_plan, BIOEMU_SAMPLERS_BY_ID,
     PLACER_INLINE_SAMPLES, PLACER_SAMPLES_MAX,
     DEFAULT_STEPS, designs_that_fit, estimate_seconds, minutes, residues_that_fit,
     RFAA_DEFAULT_MODE, RFAA_MODES_BY_ID, RFAA_SEQUENCE_NOTE, RFAA_STEPS_LIGAND,
@@ -66,12 +67,18 @@ from .colab_worker import (
     RFD3_DEFAULT_MODE, RFD3_MODES_BY_ID, Rfd3Generator,
     marked_positions, position_table, protein_chains, rfd3_mode_spec, rfd3_plan,
     designed_sources,
-    BOLTZ_IDS, BOLTZ_MODEL, BOLTZ_RECYCLES, BOLTZ_SAMPLES, BOLTZ_STEPS,
-    BOLTZ_STEP_SCALE, FOLDERS, boltz_chains, boltz_problems, folder_of,
+    ca_only_problem, ProditGenerator, PRODIT_DEFAULT_MODE, PRODIT_MAX_LENGTH,
+    PRODIT_MODES_BY_ID, prodit_mode_spec, prodit_plan,
+    BOLTZ_IDS, BOLTZ_MODEL, BOLTZ_MODELS, BOLTZ_RECYCLES, BOLTZ_SAMPLES, BOLTZ_STEPS,
+    BOLTZ_STEP_SCALE, BOLTZ_LABELS, FOLDERS, boltz_chains, boltz_problems, folder_of,
     predict_describe_options, stack_pdb,
     RpxDockGenerator, dock_architecture, dock_describe_options, dock_mode_spec, dock_plan,
     dock_run,
     FoldGenerator, LigandMPNN, NoFolder, LIGANDMPNN_NOISE, SEQUENCERS, sequencer_of,
+    DynamicMPNN, DYNAMICMPNN_CHECKPOINTS, DYNAMICMPNN_MAX_STATES, DYNAMICMPNN_MIN_STATES,
+    DYNAMICMPNN_WEIGHTS, NO_DYNAMICMPNN_HOLD, NO_DYNAMICMPNN_ONE_STATE,
+    NO_DYNAMICMPNN_WEIGHTS, NO_DYNAMICMPNN_MANY_CHAINS, TOO_MANY_DYNAMICMPNN_STATES,
+    state_chains_of,
 )
 from .structure import parse
 
@@ -133,6 +140,17 @@ class MockRunner(Runner):
             return self.predict(spec, job)
         if kind == "dock":
             return self.dock(spec, job)
+        if kind == "ensemble":
+            # Deliberately NOT mocked. Every other kind here has a placeholder
+            # because a placeholder of a backbone is obviously not a design;
+            # a placeholder ENSEMBLE is a pile of structures with a spread and
+            # clusters in it, which is indistinguishable from a result and
+            # would be read as one. So the mock refuses by name.
+            raise RunnerError(
+                "the mock runner cannot stand in for a sampled ensemble. A made-up pile of "
+                "structures has a spread and clusters in it like a real one, so there would be "
+                "no way to tell it from a result. Nothing was generated. BioEmu has never run "
+                "in this build -- see docs/bioemu2.md.")
 
         target = spec.get("target", {})
         volume = spec.get("volume")
@@ -946,6 +964,55 @@ class Rfd3Runner(Runner):
             nothing="RFdiffusion3 returned no designs and said nothing.")
 
 
+class ProditRunner(Runner):
+    """ProDiT, on this machine.
+
+    `Rfd3Runner`'s terms exactly: offered when its interpreter, its checkout and
+    a checkpoint are there, absent when they are not, one engine, and no second
+    stage. Unlike RFdiffusion3's it is **not** in `REAL_RUNNERS`, so a
+    deployment that happens to have ProDiT installed does not start sending
+    every design job to it: the engine has never been run here, and a default
+    that quietly changed which model draws a backbone is the one thing a
+    default must not do. Ask for it by name.
+
+    A design from it carries its own sequence and a C-alpha trace. There is no
+    stage two to send that to -- see `ca_only_problem` -- so what follows a
+    ProDiT design is a fold or a prediction from its sequence.
+    """
+
+    name = "prodit"
+    engines = ("prodit",)
+    does_fold = False
+    does_placer = False
+    does_predict = False
+    does_dock = False
+
+    def __init__(self, python: str = "", weights: str = "", home: str = ""):
+        self.generator = ProditGenerator(python=python, weights=weights, home=home)
+
+    def problems(self) -> list:
+        return self.generator.installed()
+
+    def run(self, spec: dict, job) -> None:
+        kind = (spec.get("kind") or "binder").lower()
+        if kind != "binder":
+            raise RunnerError(
+                f"the `prodit` runner draws a design and nothing else; it cannot run the "
+                f"{kind} stage. ProteinMPNN, ESMFold and PLACER are separate models -- "
+                "send this job to a runner that has them.")
+        if engine_of(spec) != "prodit":
+            raise RunnerError(
+                f"the `prodit` runner is ProDiT only: it cannot run {engine_of(spec)}. "
+                "Either set the engine to prodit, or send this job to a runner with "
+                "a GPU.")
+        problems = self.problems()
+        if problems:
+            raise RunnerError("; ".join(problems))
+        drive_generator(
+            self.generator, spec, job,
+            nothing="ProDiT returned no designs and said nothing.")
+
+
 class RpxDockRunner(Runner):
     """RPXDock, on this machine.
 
@@ -1036,6 +1103,69 @@ class LigandMpnnRunner(Runner):
         drive_generator(
             self.generator, spec, job,
             nothing="LigandMPNN returned no sequences and said nothing.")
+
+
+class DynamicMpnnRunner(Runner):
+    """DynamicMPNN, on this machine: one sequence for a protein shown twice.
+
+    `LigandMpnnRunner`'s terms -- one step, no card needed, offered when its
+    environment is there -- for a narrower job: it runs only a `fold` whose spec
+    carries two conformations. A single structure is refused by name rather than
+    sequenced, because with one set of coordinates this model has nothing the
+    other two do not do better.
+
+    It chooses a sequence, does not fold it, and **does not score it**. So a
+    design from here comes back `folded: false` with the reason AND without an
+    `mpnn_score`, and both of those are facts about the model rather than
+    failures of the run. See `NO_DYNAMICMPNN_SCORE`.
+
+    Not in REAL_RUNNERS, for `placer`'s and `ligandmpnn`'s reason: a design job
+    asks for a backbone, and this does not draw one.
+    """
+
+    name = "dynamicmpnn"
+    engines = ("none",)
+    does_fold = False
+    does_sequence = True
+    does_placer = False
+    does_predict = False
+    does_dock = False
+
+    def __init__(self, python: str = "", weights: str = ""):
+        self.model = DynamicMPNN(python=python, weights=weights)
+        self.generator = FoldGenerator(None, NoFolder(), dynamicmpnn=self.model)
+
+    def problems(self) -> list:
+        return self.model.installed()
+
+    def run(self, spec: dict, job) -> None:
+        kind = (spec.get("kind") or "binder").lower()
+        if kind != "fold":
+            raise RunnerError(
+                f"the `dynamicmpnn` runner chooses a sequence and nothing else; it cannot run "
+                f"the {kind} stage. It does not draw a backbone, and it does not fold anything. "
+                "Send this job to a runner that has that model.")
+        named = sequencer_of(spec)
+        labels = {"proteinmpnn": "ProteinMPNN", "ligandmpnn": "LigandMPNN"}
+        if named in labels:
+            raise RunnerError(
+                f"the `dynamicmpnn` runner designs with DynamicMPNN, and this job names "
+                f"{labels[named]}. Leave `sequencer` out, or send the job to a runner that "
+                f"has {labels[named]}.")
+        if len(state_chains_of(spec)) < DYNAMICMPNN_MIN_STATES:
+            raise RunnerError(NO_DYNAMICMPNN_ONE_STATE)
+        # This runner has one designer, so `auto` is settled here: asking for it
+        # is asking for the one it has. That is NOT what `auto` means anywhere
+        # else -- see `resolve_sequencer` -- and it is safe only because a job
+        # reached this runner by naming it.
+        spec = {**spec, "run": {**(spec.get("run") or {}), "sequencer": "dynamicmpnn"}}
+        problems = self.model.problems(state_chains_of(spec),
+                                       (spec["run"] or {}).get("checkpoint"))
+        if problems:
+            raise RunnerError("; ".join(problems))
+        drive_generator(
+            self.generator, spec, job,
+            nothing="DynamicMPNN returned no sequences and said nothing.")
 
 
 class CloudRunner(Runner):
@@ -1242,6 +1372,14 @@ def build_runners(config, session=None) -> dict:
                       weights=str(getattr(config, "rfd3_weights", "") or ""))
     if not rfd3.problems():
         runners["rfd3"] = rfd3
+    # ProDiT, on the same terms and looked for the same way. Offered when it is
+    # installed and left out when it is not; never preferred, because no job has
+    # ever run on it (see ProditRunner).
+    prodit = ProditRunner(python=str(getattr(config, "prodit_python", "") or ""),
+                          weights=str(getattr(config, "prodit_weights", "") or ""),
+                          home=str(getattr(config, "prodit_home", "") or ""))
+    if not prodit.problems():
+        runners["prodit"] = prodit
     rpxdock = RpxDockRunner(python=str(getattr(config, "rpxdock_python", "") or ""),
                             tables=str(getattr(config, "rpxdock_tables", "") or ""))
     if not rpxdock.problems():
@@ -1254,6 +1392,14 @@ def build_runners(config, session=None) -> dict:
         weights=str(getattr(config, "ligandmpnn_weights", "") or ""))
     if not ligandmpnn.problems():
         runners["ligandmpnn"] = ligandmpnn
+    # DynamicMPNN, which cannot borrow anybody's interpreter, so an unset config
+    # means `problems()` is non-empty and it simply does not appear. Looked for
+    # the same way, and never registered on a hope.
+    dynamicmpnn = DynamicMpnnRunner(
+        python=str(getattr(config, "dynamicmpnn_python", "") or ""),
+        weights=str(getattr(config, "dynamicmpnn_weights", "") or ""))
+    if not dynamicmpnn.problems():
+        runners["dynamicmpnn"] = dynamicmpnn
     machine = ec2.from_config(config)
     if machine is not None:
         runners["ec2"] = Ec2Runner(machine, token=config.ec2_token,
@@ -1648,8 +1794,9 @@ def fold_check(settings: dict) -> dict:
             raise ValueError("ESMFold predicts one chain, so it cannot fold a design against "
                              "its target. Use folder `boltz1`")
         out["foldWith"] = "complex"
-        # Saying it is asking for the model that can do it.
-        out["folder"] = "boltz1"
+        # Saying it is asking for the model that can do it -- either Boltz, and
+        # the one that was named if one was.
+        out["folder"] = folder if folder in BOLTZ_MODELS else "boltz1"
     for key in ("recycles", "steps", "stepScale"):
         if settings.get(key) not in (None, ""):
             out[key] = settings[key]
@@ -1667,9 +1814,12 @@ def sequencer_check(settings: dict) -> dict:
     there is a ligand, an ion or nucleic acid for it to see, and ProteinMPNN --
     what this stage always used -- everywhere else. See `resolve_sequencer`.
 
-    `noise` and `sideChains` are LigandMPNN's own, and saying either while
-    naming ProteinMPNN is a request that cannot mean anything, so it is refused
-    rather than ignored.
+    `noise` and `sideChains` are LigandMPNN's own, and `checkpoint` is
+    DynamicMPNN's; saying one while naming a model it does not belong to is a
+    request that cannot mean anything, so it is refused rather than ignored.
+
+    DynamicMPNN is never what `auto` settles on, including on a multi-state job
+    -- `resolve_sequencer` says why. It is named or it does not run.
     """
     out: dict = {}
     asked = str(settings.get("sequencer") or "auto").strip().lower()
@@ -1693,6 +1843,24 @@ def sequencer_check(settings: dict) -> dict:
     if asked == "proteinmpnn" and ("noise" in out or "sideChains" in out):
         raise ValueError("noise and side-chain context are settings of LigandMPNN, and this "
                          "job names ProteinMPNN. Name `ligandmpnn`, or leave them out")
+    # DynamicMPNN's own. The name of a checkpoint file or one of the short keys;
+    # which conformations it reads is not a setting, it is the job.
+    wanted = str(settings.get("checkpoint") or "").strip()
+    if wanted:
+        if wanted.lower() not in DYNAMICMPNN_CHECKPOINTS and wanted not in DYNAMICMPNN_WEIGHTS:
+            raise ValueError(
+                "checkpoint is a DynamicMPNN checkpoint: "
+                + ", ".join(DYNAMICMPNN_WEIGHTS) + ", or the short names "
+                + ", ".join(DYNAMICMPNN_CHECKPOINTS) + f"; `{wanted}` is not one of them")
+        out["checkpoint"] = DYNAMICMPNN_CHECKPOINTS.get(wanted.lower(), wanted)
+    if asked == "dynamicmpnn" and ("noise" in out or "sideChains" in out):
+        raise ValueError("noise and side-chain context are settings of LigandMPNN, and this "
+                         "job names DynamicMPNN, which has neither: its checkpoints are "
+                         "named for how many conformations they were trained on, not for "
+                         "coordinate noise, and it is given no side chains. Use `checkpoint`")
+    if "checkpoint" in out and asked not in ("auto", "dynamicmpnn"):
+        raise ValueError(f"checkpoint is a setting of DynamicMPNN, and this job names "
+                         f"{asked}. Name `dynamicmpnn`, or leave it out")
     return out
 
 
@@ -1980,6 +2148,16 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
     if len(prepared) < 2:
         raise ValueError("multi-state design needs at least two states; for one "
                          "structure use `file` instead")
+    # Named-designer refusals, up here where they cost nothing. The same
+    # sentences `dynamicmpnn_plan` raises on the machine: refused twice because
+    # the second one is a GPU and a queue slot away, and the first is free.
+    if str((run or {}).get("sequencer") or "").strip().lower() == "dynamicmpnn":
+        if len(prepared) > DYNAMICMPNN_MAX_STATES:
+            raise ValueError(TOO_MANY_DYNAMICMPNN_STATES.format(n=len(prepared)))
+        if any(len(state["chains"]) > 1 for state in prepared):
+            raise ValueError(NO_DYNAMICMPNN_MANY_CHAINS)
+        if any(state["weight"] != 1 for state in prepared):
+            raise ValueError(NO_DYNAMICMPNN_WEIGHTS)
     shapes = {len(state["chains"]) for state in prepared}
     if len(shapes) != 1:
         counts = ", ".join(f"{s['name']} has {len(s['chains'])}" for s in prepared)
@@ -2088,6 +2266,17 @@ def build_multistate_fold_spec(states: list, run: dict | None = None) -> dict:
             # score a sequence against separately.
             "stateChains": [[mapping[c] for c in state["chains"]]
                             for state, mapping in zip(prepared, renamed)],
+            # And which of the joined file's OTHER chains are which state's.
+            # `stateChains` names only the designed ones, which is all ProteinMPNN
+            # needs -- it reads the whole file at once -- and not enough for a
+            # designer that is handed one file per conformation. Without this,
+            # DynamicMPNN cannot tell whose context an undesignated chain is and
+            # refuses the job rather than guessing (`NO_DYNAMICMPNN_CONTEXT`).
+            # Written on every multi-state spec, empty lists included, so that
+            # "no context" and "not recorded" are different answers.
+            "stateContextChains": [
+                [mapping[c] for c in sorted(mapping) if c not in state["chains"]]
+                for state, mapping in zip(prepared, renamed)],
             **({"membrane": settings["membrane"]} if settings.get("membrane") else {}),
             **fold_check(settings),
         },
@@ -2341,6 +2530,22 @@ def validate_fold_spec(spec: dict) -> dict:
     problem = pdb_columns_problem(subject["pdb"])
     if problem:
         raise ValueError(f"spec.complex.pdb: {problem}")
+    # A C-alpha trace is not a backbone either designer can read, and neither
+    # says so: LigandMPNN drops a residue missing N, CA, C or O and reports a
+    # confidence for whatever is left. Added with ProDiT, which writes exactly
+    # such a trace, but checked on the file rather than on the engine -- any
+    # CA-only generator lands here. It fires only when a designed chain has no
+    # backbone atom anywhere in it, so a partial model is left alone.
+    #
+    # NOT for a `mock` job. This project's own placeholder geometry
+    # (`mock_design`) is a C-alpha trace by construction, and the mock pipeline
+    # has sequenced it with a stand-in since before any of this: refusing it
+    # here would turn a placeholder into an error, which is the opposite of what
+    # a placeholder is for. A mock sequence was never a claim about a protein.
+    if str(spec.get("model") or "").strip().lower() != "mock":
+        problem = ca_only_problem(subject["pdb"], chains)
+        if problem:
+            raise ValueError(f"spec.complex.pdb: {problem}")
     run = spec.setdefault("run", {})
     run["numDesigns"] = max(1, min(int(run.get("numDesigns", 8) or 8), 64))
     run["foldTop"] = max(1, min(int(run.get("foldTop", 2) or 2), run["numDesigns"]))
@@ -2419,9 +2624,24 @@ def validate_fold_spec(spec: dict) -> dict:
         run.pop("folder", None)
     if sequencer_of(spec) == "auto":
         run.pop("sequencer", None)
-    for key in ("noise", "sideChains"):
+    for key in ("noise", "sideChains", "checkpoint"):
         run.pop(key, None)
     run.update(checked)
+    # DynamicMPNN, asked here as well as in the builders, because a spec reaches
+    # the worker through a queue from a caller this process never saw -- and
+    # because every one of these is something upstream's pipeline would drop in
+    # silence rather than fail on. `dynamicmpnn_plan` refuses them again on the
+    # machine; this is the half that keeps a job off the queue.
+    if sequencer_of(spec) == "dynamicmpnn":
+        states = state_chains_of(spec)
+        if len(states) < DYNAMICMPNN_MIN_STATES:
+            raise ValueError(NO_DYNAMICMPNN_ONE_STATE)
+        if len(states) > DYNAMICMPNN_MAX_STATES:
+            raise ValueError(TOO_MANY_DYNAMICMPNN_STATES.format(n=len(states)))
+        if run.get("fixedPositions"):
+            raise ValueError(NO_DYNAMICMPNN_HOLD)
+        if any(value != 1 for row in (run.get("tiedWeights") or []) for value in row):
+            raise ValueError(NO_DYNAMICMPNN_WEIGHTS)
     # Asked again here because a spec reaches the worker through a queue, from
     # a caller this process never saw. The same three checks the builder made:
     # a protocol that exists, a site PLACER can read, a sample count that is a
@@ -2692,6 +2912,56 @@ def validate_rfd3_spec(spec: dict) -> dict:
     return spec
 
 
+def validate_prodit_spec(spec: dict) -> dict:
+    """The same job, checked by working it out.
+
+    `validate_rfd3_spec`'s arrangement and for its reason: `prodit_plan` is the
+    one function that decides what a job is, the worker runs the same one, and
+    so a job this accepts is a job the worker builds identically. There is
+    nothing to restate here beyond the envelope.
+
+    `preview` carries the eval block the model's own config will be given and
+    the keys set around it, which is the whole of what this job changes about
+    the file upstream shipped. The worker works it out again and never reads
+    this copy, so a job cannot say one thing and run another.
+    """
+    name = spec.get("mode") or PRODIT_DEFAULT_MODE
+    if name not in PRODIT_MODES_BY_ID:
+        raise ValueError(f"spec.mode '{name}' is not a ProDiT protocol: "
+                         f"{', '.join(PRODIT_MODES_BY_ID)}")
+    mode = prodit_mode_spec(name)
+    spec["mode"] = mode["id"]
+    # ProDiT conditions on nothing in the scene, so a structure is never
+    # required and never read. It is left on the spec rather than stripped:
+    # a job built by the panel carries the view it was built from, and
+    # dropping it would make the spec unreadable beside its neighbours.
+    binder = spec.setdefault("binder", {})
+    run = spec.setdefault("run", {})
+    run.setdefault("numDesigns", 4)
+    if run.get("length") in (None, "") and not (binder.get("lengthMax")
+                                                or binder.get("lengthMin")):
+        binder.setdefault("lengthMin", (mode.get("defaults") or {}).get("length", 100))
+        binder.setdefault("lengthMax", (mode.get("defaults") or {}).get("length", 100))
+    plan = prodit_plan(spec)
+    if plan["problems"]:
+        raise ValueError("; ".join(plan["problems"]))
+    spec["preview"] = {
+        "eval": plan["document"], "settings": plan["settings"], "notes": plan["notes"],
+        "config": plan["config"], "checkpoint": plan["checkpoint"],
+        "designs_expected": plan["expected"],
+        # Said on every single job, because it is the thing that most easily
+        # goes unnoticed: what comes back cannot go into stage two.
+        "backbone": "ca_only",
+        "backbone_note": "the structure is a C-alpha trace -- one atom a residue. "
+                         "ProteinMPNN and LigandMPNN need N, CA, C and O, so a design "
+                         "from this engine cannot be sequenced by either. The sequence "
+                         "ProDiT writes beside it is the design; fold or predict from "
+                         "that.",
+    }
+    spec.setdefault("model", "mock")
+    return spec
+
+
 def validate_esm3_spec(spec: dict) -> dict:
     """The same job, checked against ESM3's idea of an input.
 
@@ -2780,6 +3050,8 @@ def validate_spec(spec) -> dict:
         return validate_predict_spec(spec)
     if kind == "dock":
         return validate_dock_spec(spec)
+    if kind == "ensemble":
+        return validate_ensemble_spec(spec)
 
     asked = str(spec.get("engine") or "").strip().lower()
     if asked and asked not in ENGINES_BY_ID:
@@ -2794,6 +3066,8 @@ def validate_spec(spec) -> dict:
         return validate_rfaa_spec(spec)
     if spec["engine"] == "rfdiffusion3":
         return validate_rfd3_spec(spec)
+    if spec["engine"] == "prodit":
+        return validate_prodit_spec(spec)
 
     name = spec.get("mode") or DEFAULT_MODE
     if name not in MODES_BY_ID:
@@ -3152,6 +3426,76 @@ def predict_run(settings: dict) -> dict:
     }
 
 
+def predict_predictor(settings: dict) -> str:
+    """Which checkpoint a prediction asks for.
+
+    `boltz1` unless somebody said otherwise. Never inferred from the other
+    settings -- a job that sends a template and forgets to name Boltz-2 is
+    refused by name rather than silently upgraded, because the two models'
+    numbers are not comparable and a quiet upgrade would put them in one column.
+    """
+    asked = str(settings.get("predictor") or settings.get("model_name")
+                or BOLTZ_MODEL).strip().lower()
+    if asked not in BOLTZ_MODELS:
+        raise ValueError(f"predictor is {', '.join(BOLTZ_MODELS)}; `{asked}` is not")
+    return asked
+
+
+def predict_templates(settings: dict, by_name: dict | None = None) -> dict:
+    """The `templates` and `affinity` blocks, or nothing at all.
+
+    Only what was asked for: a prediction that mentions neither is byte for byte
+    the job it was before either existed, which is what lets an older worker keep
+    meaning what it meant. `chains` on a template names chains of THIS job, in
+    the ids of the file they came from, and is translated the way everything else
+    here is; `templateChains` names chains inside the template file and is not.
+    """
+    out: dict = {}
+    given = settings.get("templates")
+    if given in (None, "", []):
+        given = []
+    if not isinstance(given, list):
+        raise ValueError("`templates` is a list of {pdb, chains, templateChains}")
+    templates = []
+    for index, entry in enumerate(given):
+        if not isinstance(entry, dict):
+            raise ValueError("every template is an object with the structure as `pdb`")
+        text = str(entry.get("pdb") or "")
+        if not text.strip():
+            raise ValueError(f"template {index + 1} has no structure in it, as `pdb`")
+        body: dict = {"pdb": text, "name": str(entry.get("name") or f"template_{index + 1}")}
+        mine = _letters(entry.get("chains"))
+        if mine:
+            found = []
+            for one in mine:
+                if by_name is not None and one not in by_name:
+                    raise ValueError(f"template {index + 1} names chain {one}, and the chains "
+                                     "here are " + ", ".join(sorted(by_name)))
+                found += ([c["id"] for c in by_name[one]] if by_name is not None else [one])
+            body["chains"] = found
+        if _letters(entry.get("templateChains")):
+            body["templateChains"] = _letters(entry.get("templateChains"))
+        if entry.get("force"):
+            if entry.get("threshold") in (None, ""):
+                raise ValueError(f"template {index + 1}: `force` steers the prediction towards "
+                                 "the template, and upstream requires a `threshold` with it")
+            body["force"] = True
+            body["threshold"] = float(entry["threshold"])
+        templates.append(body)
+    if templates:
+        out["templates"] = templates
+    binder = settings.get("affinity") or settings.get("affinity_binder")
+    if isinstance(binder, dict):
+        binder = binder.get("binder")
+    if str(binder or "").strip():
+        one = str(binder).strip()[:1]
+        if by_name is not None and one not in by_name:
+            raise ValueError(f"`affinity` names chain {one}, and the chains here are "
+                             + ", ".join(sorted(by_name)))
+        out["affinity"] = {"binder": (by_name[one][0]["id"] if by_name is not None else one)}
+    return out
+
+
 def _letters(value) -> list:
     items = re.split(r"[,\s]+", value) if isinstance(value, str) else list(value or [])
     return [str(item).strip()[:1] for item in items if str(item).strip()]
@@ -3242,11 +3586,13 @@ def build_predict_spec_for_entities(entities, name: str = "complex", options: di
                              "takes one pocket for one chain")
         pocket = {"binder": goes_in[0]["id"], "contacts": [str(c) for c in contacts]}
     spec = {
-        "version": 1, "kind": "predict", "predictor": BOLTZ_MODEL, "mode": "structure",
+        "version": 1, "kind": "predict", "predictor": predict_predictor(settings),
+        "mode": "structure",
         "model": settings.get("model") or "mock",
         "name": str(name or "complex")[:120],
         "chains": here,
         "binder": sides,
+        **predict_templates(settings, by_name),
         **({"pocket": pocket} if pocket else {}),
         **({"reference": {"pdb": reference}} if reference else {}),
         **({"notes": list(notes)} if notes else {}),
@@ -3356,9 +3702,9 @@ def build_predict_spec(job, index: int, options: dict | None = None) -> dict:
 def validate_predict_spec(spec: dict) -> dict:
     """Asked again on the far side of a queue, like every other validator."""
     predictor = str(spec.get("predictor") or BOLTZ_MODEL).lower()
-    if predictor != BOLTZ_MODEL:
+    if predictor not in BOLTZ_MODELS:
         raise ValueError(f"spec.predictor '{predictor}' is not a model this build has: "
-                         f"{BOLTZ_MODEL}")
+                         + ", ".join(BOLTZ_MODELS))
     spec["predictor"] = predictor
     spec["mode"] = "structure"
     for entry in spec.get("chains") or []:
@@ -3370,6 +3716,13 @@ def validate_predict_spec(spec: dict) -> dict:
     reference = (spec.get("reference") or {}).get("pdb") or ""
     if len(reference) > 40_000_000:
         raise ValueError("that structure is too large; choose the chains to predict")
+    # A template is a whole structure each and travels with the job, so the same
+    # bound applies to it. Checked here rather than on the way in, because this
+    # is the validator a spec from anywhere goes through.
+    for index, template in enumerate(spec.get("templates") or []):
+        if len(str((template or {}).get("pdb") or "")) > 40_000_000:
+            raise ValueError(f"template {index + 1} is too large; send the chains it is a "
+                             "template for")
     # A spec that says it is a mutant has to be one, and a hand-edited one must not
     # carry provenance that lies.
     wrong = point_mutations.source_problems(spec.get("source"), spec.get("chains"), reference)
@@ -3445,6 +3798,33 @@ def build_dock_spec(architecture, bodies, options: dict | None = None, design=No
         "components": source,
         "run": settings,
     }
+
+
+def validate_ensemble_spec(spec: dict) -> dict:
+    """A BioEmu job, checked by working it out.
+
+    Nothing to restate: `bioemu_plan` in `colab_worker.py` is the function the
+    worker itself runs, so a job this accepts is a job the worker plans
+    identically. The resolved plan is left on the spec as `preview`, for
+    reading -- the worker works it out again and never reads this copy.
+
+    The machine is NOT checked here. Which card a job will land on is not known
+    at submission (one may not even be running), so the VRAM gate belongs where
+    the machine is known: the hosted API passes `instance_type`, and the worker
+    asks again with `here=True`. See docs/bioemu2.md.
+    """
+    plan = bioemu_plan(spec)
+    if plan["problems"]:
+        raise ValueError("; ".join(plan["problems"]))
+    run = spec.setdefault("run", {})
+    run["sampler"] = plan["sampler"]
+    run["numSamples"] = plan["samples"]
+    run["steps"] = plan["steps"]
+    spec["preview"] = {key: plan[key] for key in
+                       ("sampler", "label", "samples", "steps", "batch_size", "seed",
+                        "sequences", "ligands", "has_structure", "mode", "never_run")}
+    spec.setdefault("model", "cloud")
+    return spec
 
 
 def validate_dock_spec(spec: dict) -> dict:

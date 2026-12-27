@@ -39,7 +39,16 @@ WHAT GOES WHERE
     weights/proteina_ligand/*.ckpt the same model against a ligand (5.9 GB)
     weights/proteina_ame/*.ckpt    the motif-scaffolding checkpoint (5.9 GB)
     weights/boltz1/*               Boltz-1 and its component dictionary (3.9 GB)
+    weights/boltz2/*               Boltz-2, its affinity head and mols.tar (6.2 GB; the
+                                   machine unpacks the archive to another 1.9 GB on its
+                                   own disk, not in the bucket)
     weights/ligandmpnn/*           LigandMPNN's four checkpoints, one per training noise (42 MB)
+    weights/dynamicmpnn/*          DynamicMPNN's five checkpoints (180 MB). NOT ENOUGH ON ITS
+                                   OWN: no image here has an environment that can load them,
+                                   and the weights carry no licence statement of their own
+    weights/prodit/*               ProDiT's two checkpoints (4.8 and 8.6 GB). REFUSED BY
+                                   DEFAULT: they have no licence at all, and copying them
+                                   here is a redistribution. See collect_prodit
     weights/rpxdock_ilv_h/*        RPXDock's score tables, I L V (0.4 GB)
     weights/rpxdock_ailv_h/*       the same with alanine (0.5 GB)
 
@@ -374,6 +383,35 @@ def collect_boltz(into: Path) -> None:
                 "this again. Not published.")
 
 
+def collect_boltz2(into: Path) -> None:
+    """Boltz-2's two checkpoints and its chemical dictionary, as an archive.
+
+    Three files and not four: `mols.tar` is published, and the `mols/` directory
+    it unpacks to is NOT. Unpacking it here would put tens of thousands of tiny
+    files in the bucket and the same number of rows in the manifest, for a tree
+    the machine can make for itself in a few seconds -- so the worker unpacks it
+    after the download, on the writable side of the mount
+    (`sqs_worker._unpack_mols`). The archive stays because upstream's downloader
+    looks for it before it looks for the directory.
+
+    `boltz2_aff.ckpt` is the affinity head and is NOT optional: `download_boltz2`
+    checks for it on every run, whatever the job asked for, and a cache without
+    it tries to fetch 2 GB from a container that has no network.
+
+    Hashes are the hub's own at the pinned revision, like Boltz-1's. MIT, code
+    and weights.
+    """
+    into.mkdir(parents=True, exist_ok=True)
+    for name, entry in colab_worker.BOLTZ2_WEIGHTS.items():
+        fetch_url(entry["url"], into / name, expect=entry["bytes"])
+        landed = (into / name).stat().st_size
+        if landed != entry["bytes"] or sha256_of(into / name) != entry["sha256"]:
+            raise SystemExit(
+                f"{name} is not the file BOLTZ2_WEIGHTS describes ({human(landed)}, expected "
+                f"{human(entry['bytes'])}, or the hash differs). Delete it from the staging "
+                "directory and run this again. Not published.")
+
+
 def collect_ligandmpnn(into: Path) -> None:
     """LigandMPNN's four checkpoints, which differ in the coordinate noise each
     was trained with.
@@ -398,6 +436,101 @@ def collect_ligandmpnn(into: Path) -> None:
                 "Not published.")
 
 
+def collect_dynamicmpnn(into: Path) -> None:
+    """DynamicMPNN's five checkpoints, the multi-state sequence designer's.
+
+    Two things differ from every other collector here, and both are stated on
+    the way past rather than buried:
+
+    **There is no sha256 to check against.** The files are committed into
+    upstream's repository rather than published to a weights host, so what the
+    GitHub contents API gives is the git object id --
+    `sha1("blob <length>\\0" + the bytes)` -- and that is what is compared. It is
+    weaker than a sha256 and it is a real hash: a file that changed under the
+    address fails it. It is also the pin, since the address is a raw file on
+    `main` and a branch is not a revision.
+
+    **The weights have no licence of their own.** The repository is MIT and
+    nothing upstream says the grant covers model parameters, which this does not
+    settle and will not: publishing them to the bucket is a redistribution. See
+    the DynamicMPNN rows in docs/noncommercial.md and docs/dynamicmpnn.md.
+
+    Publishing these is also not enough to run anything: the model needs an
+    environment that is in neither image (python 3.10, numpy 1, pyg), so a
+    machine with these files and no code to read them is not a DynamicMPNN.
+    """
+    print("  ! DynamicMPNN's weights carry no licence statement of their own: they are "
+          "committed into an MIT repository and nothing says MIT covers the parameters. "
+          "This is a redistribution. See docs/noncommercial.md.")
+    print("  ! and the image has no environment for them, so this alone runs nothing.")
+    into.mkdir(parents=True, exist_ok=True)
+    for name, entry in colab_worker.DYNAMICMPNN_WEIGHTS.items():
+        fetch_url(entry["url"], into / name, expect=entry["bytes"])
+        landed = (into / name).stat().st_size
+        got = colab_worker.git_blob_sha1(into / name)
+        if landed != entry["bytes"] or got != entry["blob"]:
+            raise SystemExit(
+                f"{name} is not the file DYNAMICMPNN_WEIGHTS describes ({human(landed)}, "
+                f"expected {human(entry['bytes'])}; git object id {got}, expected "
+                f"{entry['blob']}). The address is a raw file on a branch, so the branch has "
+                "probably moved -- in which case read what changed before updating "
+                "DYNAMICMPNN_WEIGHTS, because nothing in this project has ever loaded one of "
+                "these files -- or the download did not finish; delete it from the staging "
+                "directory and run this again. Not published.")
+
+
+def collect_prodit(into: Path) -> None:
+    """ProDiT's checkpoints -- and this one REFUSES, on purpose.
+
+    Every other collector here publishes weights whose licence allows it: a BSD
+    or MIT notice that names the weights, or (DynamicMPNN) files committed into
+    a licensed repository. ProDiT's are neither. They are two loose objects in a
+    public Google Cloud Storage bucket with **no licence file beside them and no
+    sentence about them anywhere upstream** -- the repository's MIT notice
+    covers "the Software and associated documentation files" and never says
+    weights. So what may be done with them is not permitted, not forbidden, and
+    not written down. Copying them into this project's own bucket is a
+    redistribution, and this project is public.
+
+    That is a decision for the owner and not for a build script, so the refusal
+    is the default and the override is an environment variable somebody has to
+    type having read the row in docs/noncommercial.md.
+
+    There is also no sha256 to check against -- the bucket serves a CRC32C,
+    which is recorded in PRODIT_WEIGHTS and is not verified here -- so the only
+    check is the byte count.
+    """
+    if os.environ.get("PROTEINCAD_PRODIT_WEIGHTS_LICENCE_CHECKED", "").strip().lower() \
+            not in ("yes", "1", "true"):
+        raise SystemExit(
+            "ProDiT's checkpoints have NO LICENCE. They are loose objects in a public bucket; "
+            "the repository's MIT notice covers the code and never mentions weights, and "
+            "nothing in the README or the paper says what may be done with them. Publishing "
+            "them to this project's bucket is a redistribution of files whose terms are "
+            "unstated, from a public repository.\n"
+            "Read the ProDiT rows in docs/noncommercial.md, get an answer from the authors, "
+            "and then, if the answer is yes, re-run with\n"
+            "  PROTEINCAD_PRODIT_WEIGHTS_LICENCE_CHECKED=yes\n"
+            "Nothing was published. Note that nothing in this project has ever run ProDiT or "
+            "downloaded either file, so there is no hurry.")
+    print("  ! publishing weights whose licence is unstated, because "
+          "PROTEINCAD_PRODIT_WEIGHTS_LICENCE_CHECKED says somebody settled it. "
+          "Record the answer in docs/noncommercial.md.")
+    print("  ! there is no published sha256 for these: the only check is the byte count.")
+    into.mkdir(parents=True, exist_ok=True)
+    wanted = colab_worker.prodit_models_wanted(os.environ.get("PROTEINCAD_PRODIT_MODELS"))
+    for name in wanted:
+        entry = colab_worker.PRODIT_WEIGHTS[name]
+        fetch_url(entry["url"], into / name, expect=entry["bytes"])
+        landed = (into / name).stat().st_size
+        if landed != entry["bytes"]:
+            raise SystemExit(
+                f"{name} is {human(landed)} and PRODIT_WEIGHTS says {human(entry['bytes'])}. "
+                "Either the download did not finish -- delete it from the staging directory "
+                "and run this again -- or upstream replaced the file, in which case read what "
+                "changed before updating PRODIT_WEIGHTS. Not published.")
+
+
 def collect_rpxdock(table: str):
     """One of RPXDock's score tables, out of the IPD's archive.
 
@@ -416,10 +549,13 @@ def collect_rpxdock(table: str):
 
 COLLECTORS = {
     "boltz1": collect_boltz,
+    "boltz2": collect_boltz2,
     "ligandmpnn": collect_ligandmpnn,
+    "dynamicmpnn": collect_dynamicmpnn,
     "rfdiffusion": collect_rfdiffusion,
     "rfdiffusion_aa": collect_rfaa,
     "rfdiffusion3": collect_rfd3,
+    "prodit": collect_prodit,
     "proteinmpnn": collect_proteinmpnn,
     "esmfold": collect_esmfold,
     "esm3": collect_esm3,

@@ -153,7 +153,8 @@ from datetime import datetime, timedelta, timezone
 
 from . import __version__
 from .api import ApiError, Request, Router
-from .colab_worker import (PLACER_INLINE_SAMPLES, RPXDOCK_MODELS, RPXDOCK_TABLES,
+from .colab_worker import (BIOEMU_DEFAULT_SAMPLES, BIOEMU_MAX_SAMPLES, PLACER_INLINE_SAMPLES,
+                           RPXDOCK_MODELS, RPXDOCK_TABLES,
                            SEQUENCERS, sequencer_of, worker_mismatch)
 from .design import (build_fold_spec, build_fold_spec_for_text,
                      build_dock_spec, build_multistate_fold_spec, build_placer_spec,
@@ -1031,6 +1032,11 @@ def clean_spec(spec, tier: str = GUEST) -> dict:
     reference = spec.get("reference") if isinstance(spec.get("reference"), dict) else {}
     if reference.get("pdb"):
         check_structure(str(reference["pdb"]), "the structure to compare with")
+    # A Boltz-2 template is a whole structure the job carries, so it gets the
+    # same file-type and size check as every other structure that comes in here.
+    for position, template in enumerate(spec.get("templates") or [], start=1):
+        if isinstance(template, dict) and template.get("pdb"):
+            check_structure(str(template["pdb"]), f"template {position}")
 
     for position, part in enumerate(spec.get("bodies") or [], start=1):
         if isinstance(part, dict) and part.get("pdb"):
@@ -1106,6 +1112,15 @@ def clean_spec(spec, tier: str = GUEST) -> dict:
         why = ligandmpnn_missing()
         if why:
             raise ApiError(why, 409)
+    # DynamicMPNN is refused here WITHOUT asking the machine, because the answer
+    # does not depend on which machine: no image this deployment can build
+    # carries an environment that could load it, so there is nothing a newer
+    # machine or a weights publish would change. Said up front rather than left
+    # to the worker, which would be a queue slot and a boot wait for a sentence
+    # that was knowable before either. `auto` is never DynamicMPNN, so a job
+    # that did not name it is untouched.
+    if (spec.get("kind") or "binder") == "fold" and sequencer_of(spec) == "dynamicmpnn":
+        raise ApiError(DYNAMICMPNN_IMAGE_WHY, 409)
     if (spec.get("kind") or "binder") == "dock":
         table = spec["run"]["table"]
         if table not in RPXDOCK_MODELS:
@@ -1127,6 +1142,25 @@ def clean_spec(spec, tier: str = GUEST) -> dict:
             1, min(int(spec["run"].get("samples", 1) or 1), samples))
         spec["run"]["keep"] = min(spec["run"]["numDesigns"], spec["run"]["samples"])
         spec["run"]["numDesigns"] = spec["run"]["keep"]
+    if (spec.get("kind") or "binder") == "ensemble":
+        # Refused here rather than after a card has been started to find out.
+        # Asked of the CATALOGUE, not of a named type: if no machine this
+        # deployment can start clears the gate, nothing will, and the reason is
+        # the same whichever one would have been picked. A deployment that adds
+        # a bigger type to GPUS passes this with no change here.
+        from .colab_worker import GPUS, bioemu_machine_problem
+        sampler = (spec.get("run") or {}).get("sampler")
+        why = [bioemu_machine_problem(gpu["id"], sampler) for gpu in GPUS]
+        if all(why):
+            raise ApiError(
+                why[0] + " No machine this deployment can start clears that, so the job was not "
+                "accepted and nothing was charged for it.", 409)
+        # One ensemble is one result, whatever it is made of: the sample count
+        # is the work, so it is capped on its own rather than by MAX_DESIGNS.
+        spec["run"]["numDesigns"] = 1
+        spec["run"]["numSamples"] = max(
+            2, min(int(spec["run"].get("numSamples") or BIOEMU_DEFAULT_SAMPLES),
+                   number("MAX_BIOEMU_SAMPLES", BIOEMU_MAX_SAMPLES)))
     return spec
 
 
@@ -1491,6 +1525,16 @@ LIGANDMPNN_IMAGE_WHY = (
     "`deploy/aws/worker/build.sh core` (or `image`, on the classic boot) builds one that "
     "can, and the next machine uses it: a running one keeps the image it booted with. "
     "Leave `sequencer` out to have ProteinMPNN choose the sequence meanwhile.")
+
+DYNAMICMPNN_IMAGE_WHY = (
+    "DynamicMPNN is not on the hosted machine and no image here can run it. Unlike "
+    "LigandMPNN, which ships inside RFdiffusion3's package, it needs an environment of its "
+    "own -- python 3.10 with numpy 1 and compiled graph extensions -- and neither worker "
+    "Dockerfile builds one, so this is not a machine that is out of date and not weights "
+    "that are unpublished: the layer has never been written. See docs/dynamicmpnn.md, "
+    "\"Going hosted\". Leave `sequencer` out for a multi-state job here: ProteinMPNN's tied "
+    "decoding is what this deployment can run, it takes the per-state weights DynamicMPNN "
+    "cannot, and its designs come back with a score on them.")
 
 
 def ligandmpnn_status(models: list, state: dict, here: bool) -> dict:
@@ -2218,7 +2262,7 @@ def machine_view(user_id: str = "", of: str = GPU_FLEET) -> dict:
     and the agent decide whether to mention one at all.
     """
     from .colab_worker import (
-        ENGINES, FOLD_MODELS, FOLDERS, MODELS, MODELS_BY_ID, RFDIFFUSION_MODES,
+        BOLTZ_MODELS, ENGINES, FOLD_MODELS, FOLDERS, MODELS, MODELS_BY_ID, RFDIFFUSION_MODES,
         machine_engine_problems, modes_for_engine,
     )
 
@@ -2381,6 +2425,11 @@ def machine_view(user_id: str = "", of: str = GPU_FLEET) -> dict:
         "fold_needs": list(FOLDERS["boltz1"] if boot["mode"] == "split" and boot["core"]
                            else FOLD_MODELS),
         "predict_needs": ["boltz1"],
+        # Which weights each checkpoint is, so the panel can grey out Boltz-2
+        # from the same models table the worker fetches by rather than from a
+        # second idea of what is published.
+        "predictor_needs": {name: [name] for name in BOLTZ_MODELS},
+        "fold_needs_by_folder": {name: list(FOLDERS[name]) for name in sorted(FOLDERS)},
         "predict_why": predictor_missing(),
         # Which weights a dock needs, by the table it asks for.
         "dock_needs": dict(RPXDOCK_MODELS),
@@ -2388,7 +2437,10 @@ def machine_view(user_id: str = "", of: str = GPU_FLEET) -> dict:
         # Which weights each sequence designer is, by name, so that the panel draws
         # "needs LigandMPNN" from the same table the worker fetches by. The
         # sentence is why a job that names it would be refused on this machine.
-        "sequencer_needs": {name: [name] for name in SEQUENCERS},
+        # DynamicMPNN is the one that is not just itself: its designs carry no
+        # score, so ProteinMPNN comes too and `models_for` says the same.
+        "sequencer_needs": {name: ([name, "proteinmpnn"] if name == "dynamicmpnn"
+                                   else [name]) for name in SEQUENCERS},
         "ligandmpnn_why": ligandmpnn_missing(),
         # The same question with the weights in it. `ligandmpnn_why` is the
         # image alone and is left as it was for the panel; this is the answer

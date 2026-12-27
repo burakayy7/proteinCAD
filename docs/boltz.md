@@ -83,7 +83,58 @@ None of it is an affinity.
 - **No alignments are fetched.** The container has no network, and the public
   server upstream uses would be sent the sequence. An `a3m` file can be given.
 - **No local runner** on a Mac.
-- **Boltz-2** is in the same package and needs different weights. It is also what
-  template input would come with, and the published way to screen a two-state
-  design predicts the sequence against each endpoint as a template. `switch_evidence`
-  says so in every reply, under `not_computed`.
+
+# Boltz-2
+
+The same package, the same interpreter, the same image layer: `boltz==2.2.1` is
+Boltz-2's own code, and `--model` picks the checkpoint. Wired up on 26 December
+2026 and **not run on any hardware** — not on a card, not on this Mac. Nothing
+below has produced a number.
+
+`predictor: boltz2` on a prediction, `folder: boltz2` on a fold check. Never what
+`auto` settles on, and never substituted for Boltz-1: `source` on every metric
+says which checkpoint ran, and the two models' numbers are not comparable.
+
+## What it adds, and what it does not
+
+**Templates.** `templates: [{pdb: <path>, chain_id: [...], template_id: [...]}]`
+— field names read from `boltz/data/parse/schema.py`, not guessed. `chain_id` is
+the chains of *this* job, `template_id` the chains inside the template file, and
+`force` steers towards it but upstream refuses `force` without a `threshold`.
+This is what the published two-state screen needs: predict the designed sequence
+against each endpoint as a template and measure the drift from each.
+`switch_evidence` takes `templated_on` per prediction, reports
+`drift_from_template`, and refuses a templated design against an untemplated
+decoy — that is not a control.
+
+**An affinity, for one small molecule.** `properties: [{affinity: {binder: B}}]`
+gives `affinity_pred_value` (log10 IC50 in µM, lower is tighter) and
+`affinity_probability_binary`, from a second checkpoint (`boltz2_aff.ckpt`), for
+the top-ranked structure only. Refused by name for a protein chain, for a bare
+ion (the head was trained on small-molecule IC50 data), and where there is more
+than one ligand. **It is not an interface affinity**: nothing here puts a number
+on how tightly two proteins, or a binder and its target, hold each other, and
+every `not_computed` that says so stays exactly as it is.
+
+## The cache, which is not Boltz-1's
+
+Read from upstream's `main.py`, and all three facts cost something:
+
+| | |
+|---|---|
+| Boltz-1 reads `ccd.pkl`; Boltz-2 reads a `mols/` **directory** | nothing is shared, so the mount is `/models/boltz2` beside `/models/boltz1` |
+| `download_boltz2` checks `mols.tar` **before** `mols/` | the archive is published too, or an offline container tries to fetch 1.9 GB |
+| It checks `boltz2_aff.ckpt` on **every** run, affinity or not | the affinity checkpoint is not optional; a cache without it dies downloading |
+
+So: 6.2 GB in the bucket (2.29 + 2.06 + 1.86), pinned at revision `6fdef46` with
+the hub's own SHA-256s, and the machine unpacks the archive once after the
+download (`sqs_worker._unpack_mols`) because the mount is read-only. That is
+another 1.9 GB of the weights volume — check its free space before publishing:
+`deploy/aws/worker/build.sh weights boltz2`. **No image rebuild.**
+
+## What is still not known
+
+Nothing has run, so: no memory figure, no time, and no answer to whether a T4
+can do it at all — upstream runs Boltz-2 at `bf16-mixed` precision
+(`main.py`), and a T4 is compute 7.5, which has no bfloat16. The L4 (8.9) does.
+That is read from the source and has not been tested either way.

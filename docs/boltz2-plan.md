@@ -1,6 +1,31 @@
-# Boltz-2 alongside Boltz-1 — the plan, not the change
+# Boltz-2 alongside Boltz-1 — the plan, and what was done to it
 
-**Nothing here is implemented.** The change request said to stop and write the
+**Superseded on 26 December 2026: the code is written. See `docs/boltz.md`.**
+This page is kept for the reasoning, and for the three places the plan was
+wrong. Nothing has run on hardware; the weights have not been published, and
+publishing them is `deploy/aws/worker/build.sh weights boltz2` (6.2 GB, no image
+rebuild), which is the owner's to run.
+
+**Where the plan was wrong**, all three read from boltz 2.2.1's own `main.py`:
+
+1. *"`ccd.pkl` is shared."* It is not. Boltz-2 reads a `mols/` directory that
+   `mols.tar` unpacks to, and never opens `ccd.pkl`. Separate caches.
+2. The archive and the directory are **both** needed: `download_boltz2` tests
+   for `mols.tar` before it tests for `mols/`, so a cache holding only the
+   unpacked tree tries to download 1.9 GB from a container with no network. The
+   machine unpacks it on the host side, because the mount is read-only.
+3. `boltz2_aff.ckpt` is checked on **every** Boltz-2 run, whatever the job asked
+   for. The affinity checkpoint is not optional, so this is 6.2 GB rather than
+   "roughly the size of Boltz-1's 3.6 GB".
+
+One thing the plan did not raise: upstream runs Boltz-2 at `bf16-mixed`, and the
+T4 everything here has run on has no bfloat16. Untested either way.
+
+The original text follows.
+
+---
+
+The change request said to stop and write the
 plan if the model image cannot be rebuilt from here, and it cannot: the image
 is built by CodeBuild inside AWS (`deploy/aws/worker/build.sh image`, ~35 min)
 and the weights are published by a second job (`build.sh weights`). Both cost

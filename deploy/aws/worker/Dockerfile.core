@@ -142,7 +142,7 @@ print('rpxdock:', cw.RPXDOCK_COMMIT[:12], engine.found)" \
 # ProteinMPNN's own imports, under the interpreter a job will use.
 RUN cd "$PROTEINMPNN_DIR" && python3 -c "import torch, numpy, protein_mpnn_utils"
 
-RUN mkdir -p /models/rfdiffusion3 /models/boltz1 /work \
+RUN mkdir -p /models/rfdiffusion3 /models/boltz1 /models/boltz2 /work \
              /models/rpxdock/ilv_h /models/rpxdock/ailv_h \
     && useradd --uid 1000 --create-home --shell /usr/sbin/nologin model \
     && chown -R model:model /work
@@ -158,6 +158,7 @@ ENV HOME=/work/home \
     PROTEINCAD_RFD3_WEIGHTS=/models/rfdiffusion3 \
     PROTEINCAD_BOLTZ_PYTHON=/opt/boltz/bin/python \
     PROTEINCAD_BOLTZ_WEIGHTS=/models/boltz1 \
+    PROTEINCAD_BOLTZ2_WEIGHTS=/models/boltz2 \
     PROTEINCAD_RPXDOCK_PYTHON=/opt/rpxdock/env/bin/python \
     PROTEINCAD_RPXDOCK_TABLES=/models/rpxdock \
     HF_HUB_OFFLINE=1 \
@@ -167,7 +168,8 @@ ENV HOME=/work/home \
 # before it accepts a job.
 RUN python3 /app/model_runner.py --report | python3 -c "\
 import json, sys; said = json.load(sys.stdin); print(said); \
-assert said['engines'] == ['rfdiffusion3'] and said['predictors'] == ['boltz1'] \
+assert said['engines'] == ['rfdiffusion3'] \
+    and said['predictors'] == ['boltz1', 'boltz2'] \
     and 'rpxdock' in said['tools'], said"
 
 USER 1000

@@ -63,8 +63,9 @@ class Arguments:
     launched for the other engine.
     """
 
-    generator = os.environ.get("PROTEINCAD_GENERATOR",
-                               "rfdiffusion,esm3,proteina,rfdiffusion_aa,rfdiffusion3")
+    generator = os.environ.get(
+        "PROTEINCAD_GENERATOR",
+        "rfdiffusion,esm3,proteina,rfdiffusion_aa,rfdiffusion3,prodit")
     folder = os.environ.get("PROTEINCAD_FOLDER", "esmfold")
     python = sys.executable
     esmfold_model = os.environ.get("PROTEINCAD_ESMFOLD_MODEL", colab_worker.ESMFOLD_MODEL)
@@ -121,6 +122,9 @@ class Arguments:
     # Boltz-1: the same arrangement again, two files on a mount.
     boltz_python = os.environ.get("PROTEINCAD_BOLTZ_PYTHON", "")
     boltz_weights = os.environ.get("PROTEINCAD_BOLTZ_WEIGHTS", "")
+    # Boltz-2: the same interpreter, a second mount. One package runs both; what
+    # differs is the cache, and the two share no file in it.
+    boltz2_weights = os.environ.get("PROTEINCAD_BOLTZ2_WEIGHTS", "")
     # RPXDock: an interpreter of its own with no torch in it, and one folder of
     # score tables per mount. The one thing in here that has no use for a card.
     rpxdock_python = os.environ.get("PROTEINCAD_RPXDOCK_PYTHON", "")
@@ -132,6 +136,34 @@ class Arguments:
     # built-in paths" -- /opt/rfd3/bin/python and /models/ligandmpnn.
     ligandmpnn_python = os.environ.get("PROTEINCAD_LIGANDMPNN_PYTHON", "")
     ligandmpnn_weights = os.environ.get("PROTEINCAD_LIGANDMPNN_WEIGHTS", "")
+    # DynamicMPNN: the opposite of LigandMPNN above. It cannot borrow any
+    # interpreter here -- its environment is python 3.10 with `numpy<2` and
+    # compiled graph extensions, against rc-foundry's numpy 2 on 3.12 -- so there
+    # is no default to fall back on and NO IMAGE CARRIES ONE YET. On every
+    # container built so far both of these are empty and the designer's own
+    # `installed()` says so, which is better than a job queued on a machine that
+    # could never have run it. Publishing the 180 MB of checkpoints would not
+    # change that: weights with no code to read them are not a DynamicMPNN.
+    dynamicmpnn_python = os.environ.get("PROTEINCAD_DYNAMICMPNN_PYTHON", "")
+    dynamicmpnn_weights = os.environ.get("PROTEINCAD_DYNAMICMPNN_WEIGHTS", "")
+    # ProDiT: three paths rather than two, because upstream publish no package
+    # -- the checkout IS the model code and reaches the interpreter through
+    # PYTHONPATH. NO IMAGE CARRIES IT YET: the Dockerfile layer has not been
+    # written (a third torch, 2.2.0 on cu121, beside RFdiffusion's and
+    # RFdiffusion3's), so on every container built so far these three are empty
+    # and the engine's own `installed()` says which part is missing. It is
+    # registered anyway, for the reason Proteina above is: "this worker cannot
+    # run a backbone from prodit" explains nothing, and the engine's own answer
+    # names the interpreter, the checkout and the checkpoint separately.
+    prodit_python = os.environ.get("PROTEINCAD_PRODIT_PYTHON", "")
+    prodit_home = os.environ.get("PROTEINCAD_PRODIT_HOME", "")
+    prodit_weights = os.environ.get("PROTEINCAD_PRODIT_WEIGHTS", "")
+    # BioEmu: an interpreter of its own and one checkpoint on a mount. NEITHER
+    # IMAGE CARRIES IT, so both stay empty and the stage's own `installed()` says
+    # what is missing. Declared here so that what `build_generator` reads and what
+    # this shim carries cannot drift apart (check_cloud.py derives the list).
+    bioemu_python = os.environ.get("PROTEINCAD_BIOEMU_PYTHON", "")
+    bioemu_weights = os.environ.get("PROTEINCAD_BIOEMU_WEIGHTS", "")
     rfdiffusion = colab_worker.DEFAULT_RFDIFFUSION
     proteinmpnn = colab_worker.DEFAULT_PROTEINMPNN
     extra: list = []
@@ -185,6 +217,17 @@ def check_weights(spec: dict) -> str:
             python=Arguments.ligandmpnn_python or Arguments.rfd3_python,
             weights=Arguments.ligandmpnn_weights).installed(
                 (spec.get("run") or {}).get("noise"))
+        return "; ".join(found)
+
+    # The same, for the designer that has no environment on any image yet. Asked
+    # only when it is NAMED, for the reason above: `auto` never settles on it, so
+    # a job that did not ask for it is unaffected by its absence.
+    if ((spec.get("kind") or "binder") == "fold"
+            and colab_worker.sequencer_of(spec) == "dynamicmpnn"):
+        found = colab_worker.DynamicMPNN(
+            python=Arguments.dynamicmpnn_python,
+            weights=Arguments.dynamicmpnn_weights).installed(
+                (spec.get("run") or {}).get("checkpoint"))
         return "; ".join(found)
 
     # Only a backbone job has a checkpoint on a mount to be missing. Stage two
@@ -428,6 +471,13 @@ def in_image(name: str) -> bool:
         "rfdiffusion3": Path(Arguments.rfd3_python or "/nowhere"),
         "placer": Path(Arguments.placer_python or "/nowhere"),
         "boltz1": Path(Arguments.boltz_python or "/nowhere"),
+        # The same interpreter and the same package: `boltz==2.2.1` IS Boltz-2's
+        # code and `--model` picks the checkpoint. So what an image can be
+        # missing here is not the program but the model code that knows how to
+        # ask for the second one, which is the LigandMPNN question again and is
+        # asked the same way.
+        "boltz2": (Path(Arguments.boltz_python or "/nowhere")
+                   if "boltz2" in getattr(colab_worker, "BOLTZ_MODELS", ()) else None),
         "rpxdock": Path(Arguments.rpxdock_python or "/nowhere"),
         # Its own interpreter is RFdiffusion3's, so the question is whether that
         # one is here -- the Dockerfile has asserted that `mpnn` imports and that
@@ -435,6 +485,12 @@ def in_image(name: str) -> bool:
         # was built from knows how to run it, which an older copy does not.
         "ligandmpnn": (Path(Arguments.ligandmpnn_python or Arguments.rfd3_python or "/nowhere")
                        if hasattr(colab_worker, "LigandMPNN") else None),
+        # No fallback interpreter on purpose: unset means no environment, which
+        # is true of every image built so far. `None` where the model code is
+        # absent, `/nowhere` where it is present and unconfigured -- the same two
+        # answers LigandMPNN gives, and they mean the same two things.
+        "dynamicmpnn": (Path(Arguments.dynamicmpnn_python or "/nowhere")
+                        if hasattr(colab_worker, "DynamicMPNN") else None),
     }.get(name)
     # ESM3 with a token reaches the model over HTTP and needs no environment
     # here at all, which is the point of configuring one.
@@ -466,8 +522,8 @@ def report() -> dict:
     return {"worker": colab_worker.code_version(),
             "engines": [name for name in colab_worker.ENGINES_BY_ID if in_image(name)],
             "placer": in_image("placer"),
-            "predictors": [name for name in ("boltz1",) if in_image(name)],
-            "tools": [name for name in ("placer", "boltz1", "rpxdock", "ligandmpnn")
+            "predictors": [name for name in ("boltz1", "boltz2") if in_image(name)],
+            "tools": [name for name in ("placer", "boltz1", "boltz2", "rpxdock", "ligandmpnn")
                       if in_image(name)]}
 
 

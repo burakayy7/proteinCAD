@@ -399,3 +399,35 @@ def shift_frame(from_text: str, to_text: str, *, fraction: float, from_name: str
         if value not in (None, ""):
             request[key] = value
     return call("shift_frame", **request)
+
+
+def ensemble_summary(samples: list, *, reference=None, control=None, control_reference=None,
+                     control_is: str = "", cluster_rmsd=None, near_rmsd=None) -> dict:
+    """A sampled ensemble: its spread, its clusters, the distance to a reference.
+
+    `samples` is a list of `{"name", "text"}`; a single entry whose text holds
+    MODEL records is read as the whole ensemble, which is what one BioEmu run
+    comes back as. `control` is the same for the run that should NOT hold a
+    shape, and without it the reply says that nothing has been shown. See
+    docs/bioemu2.md.
+    """
+    def structures(given) -> list:
+        return [{"name": entry.get("name") or f"sample-{index + 1}",
+                 "structure": {"text": entry.get("text") or "",
+                               "name": entry.get("name") or f"sample-{index + 1}.pdb"}}
+                for index, entry in enumerate(given or []) if isinstance(entry, dict)]
+
+    request: dict = {"samples": structures(samples)}
+    if control:
+        request["control"] = structures(control)
+    for key, value in (("reference", reference), ("control_reference", control_reference)):
+        if isinstance(value, dict) and value.get("text"):
+            request[key] = {"name": value.get("name") or key,
+                            "structure": {"text": value["text"], "name": value.get("name") or key}}
+            if value.get("what"):
+                request[key]["what"] = value["what"]
+    for key, value in (("control_is", control_is), ("cluster_rmsd", cluster_rmsd),
+                       ("near_rmsd", near_rmsd)):
+        if value not in (None, ""):
+            request[key] = value
+    return call("ensemble_summary", **request)

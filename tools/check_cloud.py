@@ -476,9 +476,14 @@ with World(PROTEINCAD_CONCURRENT_JOBS="9") as world:
 section("the second stage")
 with World(PROTEINCAD_CONCURRENT_JOBS="9") as world:
     job_id = world.call("POST", "/design", spec())["json"]["id"]
+    # A whole backbone, not a C-alpha trace: what stage two is given is what a
+    # diffusion model drew, which has N, CA, C and O on every residue. A trace
+    # is refused by `ca_only_problem` now, because no sequence designer can read
+    # one -- so a trace here would be testing a job the app does not accept.
     backbone = "\n".join(
-        "ATOM  %5d  CA  GLY A%4d    %8.3f%8.3f%8.3f  1.00  0.00           C"
-        % (i + 1, i + 1, i * 3.8, 0.0, 0.0) for i in range(24))
+        "ATOM  %5d  %-3s GLY A%4d    %8.3f%8.3f%8.3f  1.00  0.00           %s"
+        % (i * 4 + n + 1, name, i + 1, i * 3.8 + n * 0.5, 0.0, 0.0, name[0])
+        for i in range(24) for n, name in enumerate(("N", "CA", "C", "O")))
     world.s3.objects[("proteincad-data", f"results/{job_id}/design_000.pdb")] = \
         (backbone + "\nEND\n").encode()
     world.dynamo.update_item(
@@ -2760,9 +2765,10 @@ try:
 
     shim = model_runner.Arguments()
     built = cw.build_generator(shim)
-    check("the image serves all five backbone engines and stages two and three",
-          sorted(built.stages) == ["binder", "dock", "esm3", "fold", "placer", "predict",
-                                   "proteina", "rfdiffusion3", "rfdiffusion_aa"],
+    check("the image serves every backbone engine and stages two and three",
+          sorted(built.stages) == ["binder", "dock", "ensemble", "esm3", "fold", "placer",
+                                   "predict", "prodit", "proteina", "rfdiffusion3",
+                                   "rfdiffusion_aa"],
           str(sorted(built.stages)))
     check("and ESM3 is run with its own interpreter, not the container's",
           built.stages["esm3"].python == "/opt/esm3/bin/python",
@@ -3856,7 +3862,7 @@ with World(**CPU_FLEET) as world:
     check("it has no model weights at all, because PLACER's are in the image",
           cpu["models"] == [])
     check("and it says plainly that no engine will run on it",
-          sorted(cpu["cannot_run"]) == ["esm3", "proteina", "rfdiffusion",
+          sorted(cpu["cannot_run"]) == ["esm3", "prodit", "proteina", "rfdiffusion",
                                         "rfdiffusion3", "rfdiffusion_aa"]
           and "no GPU" in cpu["cannot_run"]["rfdiffusion"],
           str(sorted(cpu["cannot_run"])))
@@ -4851,8 +4857,12 @@ with World() as world:
     view = world.call("GET", "/machine", function="api")["json"]
     check("the panel is told why, and which weights each designer is",
           "build.sh" in view["ligandmpnn_why"]
-          and view["sequencer_needs"] == {"proteinmpnn": ["proteinmpnn"],
-                                          "ligandmpnn": ["ligandmpnn"]}, str(view)[:60])
+          and view["sequencer_needs"] == {
+              "proteinmpnn": ["proteinmpnn"],
+              "ligandmpnn": ["ligandmpnn"],
+              # Two, because a DynamicMPNN design has no score of its own and
+              # ProteinMPNN is what scores it against each state.
+              "dynamicmpnn": ["dynamicmpnn", "proteinmpnn"]}, str(view)[:60])
     check("and the model is one the machine can be asked to download",
           "ligandmpnn" in view["known"]
           and "ligandmpnn" in [m["id"] for m in view["models"]])

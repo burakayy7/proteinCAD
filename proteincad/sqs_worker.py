@@ -123,8 +123,9 @@ from .cloud_api import (
     model_key, number, queue_url, read_machine, set_fields, setting,
 )
 from . import colab_worker
-from .colab_worker import (BOOT_MODES, DEFAULT_BOOT_MODE, MODELS_BY_ID,
-                            RFAA_CACHE_DIRS, RPXDOCK_MODELS, folder_of, kind_of, models_for,
+from .colab_worker import (BOLTZ2_MOLS_DIR, BOOT_MODES, DEFAULT_BOOT_MODE, MODELS_BY_ID,
+                            RFAA_CACHE_DIRS, RPXDOCK_MODELS, boltz_model_of, folder_of,
+                            kind_of, models_for,
                             needs_gpu, pack_for, resolve_folder, resolve_sequencer,
                             sequencer_of)
 from .design import count_atoms
@@ -985,6 +986,7 @@ class Worker:
             part.replace(target)
 
         self._alias_cache(name, where)
+        self._unpack_mols(name, where)
         (where / ".complete").write_text(json.dumps({"at": self._clock(), "bytes": total}))
         self.model_state(name, READY, bytes=total, total=total, error="")
         say(f"{label} ready")
@@ -1022,6 +1024,47 @@ class Worker:
                 # Not fatal: the name that was published still works, and this
                 # only ever helps a build that wanted the other one.
                 say(f"  could not link {alias}: {error}")
+
+    def _unpack_mols(self, name: str, where: Path) -> None:
+        """Unpack Boltz-2's chemical dictionary, once, beside the archive.
+
+        Boltz-2 reads `mols/` as a directory of components, and upstream unpacks
+        `mols.tar` into the cache itself the first time it runs. It cannot here:
+        the weights are bind-mounted READ-ONLY and the container cannot write
+        anywhere but its own job directory. So it happens on this side, on the
+        host, where the weights volume is writable -- once per machine, after the
+        download and before `.complete` is written, so a half-unpacked tree is
+        never taken for a finished one.
+
+        The archive is kept as well as the tree, and that is not a mistake:
+        `download_boltz2` tests for `mols.tar` BEFORE it tests for `mols/`, and
+        with no tar and no network it dies trying to fetch 1.9 GB.
+
+        `filter="data"` where the interpreter has it, so a member cannot be
+        written outside this directory.
+        """
+        if name != "boltz2":
+            return
+        archive = where / "mols.tar"
+        if not archive.is_file() or (where / BOLTZ2_MOLS_DIR).is_dir():
+            return
+        import tarfile
+
+        kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        say(f"unpacking {archive.name} ({archive.stat().st_size // 1_000_000} MB)")
+        try:
+            with tarfile.open(str(archive), "r") as tar:
+                tar.extractall(str(where), **kwargs)
+        except Exception as error:
+            # Left for the model's own check to report by name: `BoltzModel
+            # .installed` looks for the directory and says what to do about it.
+            # Failing here would mark the weights absent, which is wrong -- they
+            # arrived, and what did not happen is this.
+            say(f"could not unpack {archive.name}: {error}")
+            return
+        if not (where / BOLTZ2_MOLS_DIR).is_dir():
+            say(f"{archive.name} unpacked without a {BOLTZ2_MOLS_DIR}/ directory in it; "
+                "Boltz-2 will refuse the job and say so")
 
     def _s3_download(self, key: str, path: Path, progress) -> None:  # pragma: no cover
         from boto3.s3.transfer import TransferConfig
@@ -1382,12 +1425,23 @@ class Worker:
         """
         pack = self.pack(spec)
         if kind_of(spec) == "predict" or (kind_of(spec) == "fold"
-                                          and folder_of(spec) == "boltz1"):
+                                          and folder_of(spec) in ("boltz1", "boltz2")):
             if not self.split:
                 return (FAILED, [], (
                     "Boltz-1 is in the core image, and this machine booted the classic way, "
                     "with the one image that does not have it. `deploy/aws/boot-mode.sh split` "
                     "changes that for the next machine."))
+        # Boltz-2 is the same package and the same layer as Boltz-1, so what an
+        # image can be missing is not the program but the model code that knows
+        # how to ask for the second checkpoint. Refused by name here, before the
+        # weights are fetched and before a card is paid for.
+        if boltz_model_of(spec) == "boltz2" and self.tools and "boltz2" not in self.tools:
+            return (FAILED, [], (
+                "this machine was started from a model image that predates Boltz-2: it has the "
+                "program but not the code that selects the second checkpoint. "
+                f"`deploy/aws/worker/build.sh {'core' if self.split else 'image'}` builds one, "
+                "and the next machine uses it. Boltz-1 meanwhile: leave `predictor` out, or "
+                "ask for folder `boltz1`."))
         if kind_of(spec) == "dock" and self.tools and "rpxdock" not in self.tools:
             return (FAILED, [], (
                 "this machine was started from a model image without RPXDock in it. "
@@ -1499,6 +1553,13 @@ class Worker:
                   f"/opt/models/ProteinMPNN/vanilla_model_weights:ro",
             "-v", f"{self.model_dir('rfdiffusion3')}:/models/rfdiffusion3:ro",
             "-v", f"{self.model_dir('boltz1')}:/models/boltz1:ro",
+            # Boltz-2's cache, beside Boltz-1's rather than merged with it: the
+            # two share no file (Boltz-1 reads ccd.pkl, Boltz-2 a mols/ tree) and
+            # a separate mount leaves Boltz-1's directory exactly as it was.
+            # Mounted whether or not it has been published -- `ensure_mount_dirs`
+            # makes every model's directory as this user first, so an empty one
+            # is an empty one and the model says by name what is missing.
+            "-v", f"{self.model_dir('boltz2')}:/models/boltz2:ro",
             "-e", "HOME=/work/home",
             "-e", "TMPDIR=/work/tmp",
             "-e", "USER=proteincad",
@@ -1511,6 +1572,7 @@ class Worker:
             "-e", "PROTEINCAD_RFD3_WEIGHTS=/models/rfdiffusion3",
             "-e", "PROTEINCAD_BOLTZ_PYTHON=/opt/boltz/bin/python",
             "-e", "PROTEINCAD_BOLTZ_WEIGHTS=/models/boltz1",
+            "-e", "PROTEINCAD_BOLTZ2_WEIGHTS=/models/boltz2",
             "-e", "HF_HUB_OFFLINE=1",
             self.core_image,
             "/work/spec.json",

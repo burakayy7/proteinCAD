@@ -11,8 +11,22 @@
 #     deploy/aws/worker/build.sh weights rfdiffusion_aa  the all-atom one, 1.3 GB
 #     deploy/aws/worker/build.sh weights rfdiffusion3    the broadest one, 2.7 GB
 #     deploy/aws/worker/build.sh weights boltz1          the predictor, 3.9 GB
+#     deploy/aws/worker/build.sh weights boltz2          the same program's newer
+#                                                        checkpoint, 6.2 GB: structure
+#                                                        plus the affinity head plus a
+#                                                        1.9 GB dictionary archive. No
+#                                                        image rebuild -- `boltz==2.2.1`
+#                                                        in the core image is Boltz-2's
+#                                                        own code and already runs both.
+#                                                        The machine unpacks the archive
+#                                                        to another 1.9 GB of its disk.
 #     deploy/aws/worker/build.sh weights rpxdock_ilv_h   docking's tables, 0.4 GB
 #     deploy/aws/worker/build.sh weights ligandmpnn      the sequence designer that sees ligands, 42 MB
+#     deploy/aws/worker/build.sh weights dynamicmpnn     the multi-state sequence designer, 180 MB.
+#                                                        Publishes files NO IMAGE HERE CAN LOAD:
+#                                                        it needs an environment of its own that
+#                                                        neither Dockerfile builds. See
+#                                                        docs/dynamicmpnn.md, "Going hosted".
 #
 # `weights` with no model named fetches what every deployment needs and leaves
 # out the engines a deployment may not be using -- so ask for those by name.

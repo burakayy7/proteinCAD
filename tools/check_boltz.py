@@ -152,7 +152,9 @@ entries = [next(iter(e.items())) for e in body["sequences"]]
 check("a protein with no alignment says so, or upstream drops it",
       entries[0][1]["msa"] == "empty")
 check("one with an alignment names its file",
-      entries[1][1]["msa"] == "/m/" + next(iter(files)) and list(files.values()) == [">x\nACD\n"])
+      entries[1][1]["msa"] == str(next(iter(files)))
+      and str(next(iter(files))).startswith("/m/")
+      and list(files.values()) == [">x\nACD\n"])
 check("a cyclic chain is marked", entries[0][1]["cyclic"] is True)
 check("a ligand code is in capitals", entries[2] == ("ligand", {"id": "C", "ccd": "ATP"}))
 check("the pocket has no distance, because this model has only one",
@@ -199,7 +201,7 @@ if sys.argv[1] == "-c":
 args = sys.argv[1:]
 assert args[:3] == ["-m", "boltz.main", "predict"], args
 def opt(name): return args[args.index(name) + 1]
-assert opt("--model") == "boltz1"
+assert opt("--model") in ("boltz1", "boltz2"), opt("--model")
 mode = os.environ.get("FAKE_BOLTZ", "")
 Path(os.environ["FAKE_LOG"]).write_text(json.dumps(args))
 inputs, out = Path(args[3]), Path(opt("--out_dir"))
@@ -209,11 +211,26 @@ if mode == "crash":
 geometry = json.loads(Path(os.environ["FAKE_GEOMETRY"]).read_text())
 for path in sorted(inputs.glob("*.yaml")):
     doc = json.loads(path.read_text())
+    # The document as upstream actually received it, kept where the test can
+    # read it: the work directory is deleted as soon as the job finishes.
+    if os.environ.get("FAKE_DOC"):
+        Path(os.environ["FAKE_DOC"]).write_text(json.dumps(doc))
     if mode == "skip":
         print("Failed to process %s. Skipping. Error: CCD component QQQ not found!." % path); continue
     if mode == "oom":
         print("| WARNING: ran out of memory, skipping batch"); continue
     folder = results / path.stem; folder.mkdir(parents=True)
+    # Boltz-2's affinity: one file per input, not one per sample, written from
+    # the top-ranked structure alone -- which is what upstream does.
+    if doc.get("properties") and opt("--model") == "boltz2":
+        (folder / ("affinity_%s.json" % path.stem)).write_text(json.dumps({
+            "affinity_pred_value": -1.5, "affinity_probability_binary": 0.77,
+            "affinity_pred_value1": -1.4, "affinity_probability_binary1": 0.75,
+            "affinity_pred_value2": -1.6, "affinity_probability_binary2": 0.79}))
+    # Every template the document names has to be on disk by now, because
+    # upstream parses each one before it predicts anything.
+    for template in doc.get("templates") or []:
+        assert Path(template["pdb"]).is_file(), template
     for k in range(int(opt("--diffusion_samples"))):
         lines, serial, tokens = [], 0, []
         for item in doc["sequences"]:
@@ -249,8 +266,18 @@ PYTHON = TEMP / "python"
 PYTHON.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
 PYTHON.chmod(0o755)
 os.environ.update(FAKE_LOG=str(TEMP / "args.json"), FAKE_GEOMETRY=str(TEMP / "geometry.json"),
-                  PROTEINCAD_BOLTZ_DEVICE="gpu")
+                  FAKE_DOC=str(TEMP / "document.json"), PROTEINCAD_BOLTZ_DEVICE="gpu")
 MODEL = cw.BoltzModel(python=str(PYTHON), weights=str(TEMP / "weights"))
+
+# The second checkpoint, with its own cache: two ckpts, the archive, and the
+# directory the archive is unpacked to on the machine (`sqs_worker._unpack_mols`),
+# which `installed` looks for separately because a read-only mount cannot be
+# unpacked into.
+(TEMP / "weights2" / cw.BOLTZ2_MOLS_DIR).mkdir(parents=True)
+for name in cw.BOLTZ2_WEIGHTS:
+    (TEMP / "weights2" / name).write_bytes(b"x" * 10)
+    cw.BOLTZ2_WEIGHTS[name] = {**cw.BOLTZ2_WEIGHTS[name], "bytes": 10}
+MODEL2 = cw.BoltzModel(python=str(PYTHON), weights=str(TEMP / "weights2"), model="boltz2")
 
 
 def geometry(chains):
@@ -265,7 +292,7 @@ def job():
 def run(spec, mode=""):
     os.environ["FAKE_BOLTZ"] = mode
     out = job()
-    cw.PredictGenerator(MODEL).generate(spec, out)
+    cw.PredictGenerator(MODEL, {"boltz2": MODEL2}).generate(spec, out)
     return out
 
 
@@ -508,6 +535,39 @@ check("named, a runner without it is refused by name",
       "not Boltz-1" in str(ask(Queue("rfd3"), "rfd3", entities=TYPED, runner="rfd3")))
 check("and nothing to predict is a sentence",
       "say what to predict" in str(ask(queue, "remote")))
+
+# The tool's Boltz-2 arguments, with a workspace file standing in for every
+# structure (`_text` is stubbed below for the mutation section; here it is not
+# yet, so the template goes in as typed chains plus a file the stub answers for).
+_text_was = agent_tools._text
+agent_tools._text = lambda context, name: TWO
+try:
+    queue2 = Queue("mock", "remote", "rfd3")
+    said = ask(queue2, "remote", file="two.pdb", predictor="boltz2",
+               templates=[{"file": "shut.pdb", "chains": "A"}])
+    sent = queue2.sent[0] if queue2.sent else {}
+    check("the tool asks for the second checkpoint, and the job carries it",
+          isinstance(said, dict) and sent.get("predictor") == "boltz2", str(said)[:90])
+    check("a template reaches the job as coordinates, not as a file name",
+          sent.get("templates") and sent["templates"][0]["pdb"].startswith("ATOM"),
+          str(sent.get("templates"))[:90])
+    check("and the reply says what a template does and does not prove",
+          isinstance(said, dict) and "templated on the other state" in
+          said.get("how_to_read_templates", "") and said.get("model") == "Boltz-2")
+    check("it also says Boltz-2 has not run here, since no reply may imply it has",
+          isinstance(said, dict) and "not run on hardware" in said.get("unverified", ""))
+    check("a template without Boltz-2 is the tool's refusal, with the way out",
+          "`predictor` `boltz2`" in str(ask(queue2, "remote", file="two.pdb",
+                                            templates=[{"file": "shut.pdb"}])))
+    check("and a template with no file is refused before anything is read",
+          "needs a workspace `file`" in str(ask(queue2, "remote", file="two.pdb",
+                                                predictor="boltz2", templates=[{}])))
+    check("the approval names the checkpoint being paid for",
+          "Boltz-2" in agent_tools._why_approval(
+              "predict_structure", {"predictor": "boltz2", "samples": 1},
+              context(queue2, "remote")))
+finally:
+    agent_tools._text = _text_was
 agent_tools._goal_of = _goal
 
 # ----------------------------------------------------------- point mutations
@@ -994,6 +1054,133 @@ try:
 finally:
     agent_tools._text, agent_tools._refuse_placeholder_input = _text, _placeholder
     agent_tools._goal_of = _goal
+
+# --------------------------------------------------------------- Boltz-2
+#
+# The second checkpoint of the same program. NOTHING BELOW HAS RUN ON A GPU: the
+# stand-in writes the files boltz 2.2.1 writes, and the field names in the
+# document are the ones read from its own `parse_boltz_schema`. What this proves
+# is that our side asks for the right thing and reads the answer; it does not
+# prove the model does anything with it.
+
+section("Boltz-2: the document, from its own schema")
+geometry({})
+two_state = design.validate_spec(design.build_predict_spec_for_text(
+    TWO, "two.pdb", {"predictor": "boltz2", "binder": "B",
+                     "templates": [{"pdb": TWO, "name": "shut", "chains": "A"}]}))
+done = run(two_state)
+doc = json.loads((TEMP / "document.json").read_text())
+check("a template is `pdb` with a path upstream can open, under `templates`",
+      isinstance(doc.get("templates"), list) and len(doc["templates"]) == 1
+      and doc["templates"][0]["pdb"].endswith("shut.pdb"), str(doc.get("templates"))[:120])
+check("the chains it applies to are `chain_id`, which is upstream's name for them",
+      doc["templates"][0].get("chain_id") == ["A"], str(doc["templates"][0]))
+check("and it was written to disk before the model was started, as upstream needs",
+      done["designs"] and not done["error"], done["error"])
+said = json.loads((TEMP / "args.json").read_text())
+check("the second checkpoint is asked for by name",
+      said[said.index("--model") + 1] == "boltz2")
+check("against its own cache, not Boltz-1's",
+      said[said.index("--cache") + 1].endswith("weights2"))
+check("and the designs say which checkpoint made them, so no column mixes the two",
+      done["designs"][0]["metrics"]["source"] == "boltz2")
+
+section("Boltz-2: the affinity head, and what it is not")
+with_ligand = design.validate_spec(design.build_predict_spec_for_entities(
+    [{"type": "protein", "sequence": "ACDEFGHIKL", "id": "A"},
+     {"type": "ligand", "smiles": "CCO", "id": "B"}], "ligand",
+    {"predictor": "boltz2", "affinity": "B"}))
+done = run(with_ligand)
+doc = json.loads((TEMP / "document.json").read_text())
+check("it is asked for as upstream spells it: properties, affinity, binder",
+      doc.get("properties") == [{"affinity": {"binder": "B"}}], str(doc.get("properties")))
+affinity = (done["designs"][0]["metrics"].get("affinity") or {}) if done["designs"] else {}
+check("the number comes back under its own key, in the units upstream reports",
+      affinity.get("log10_ic50_um") == -1.5 and "log10 IC50" in affinity.get("units", ""),
+      str(affinity)[:120])
+check("from the affinity checkpoint, which is not the one that made the structure",
+      affinity.get("source") == "boltz2_aff")
+check("and it says it is not an interface affinity",
+      any("interface" in line for line in affinity.get("not_computed") or []))
+check("only the top-ranked sample carries it, because only that one was computed",
+      len(done["designs"]) == 1 or "affinity" not in done["designs"][1]["metrics"])
+check("a protein binder is refused: there is no protein-protein affinity here",
+      "SMALL-MOLECULE" in refusal(
+          design.build_predict_spec_for_entities,
+          [{"type": "protein", "sequence": "ACDEFGHIKL", "id": "A"}], "x",
+          {"predictor": "boltz2", "affinity": "A"}))
+check("and a bare ion is refused by name, trained on no such thing",
+      "bare ion" in refusal(
+          design.build_predict_spec_for_entities,
+          [{"type": "protein", "sequence": "ACDEFGHIKL", "id": "A"},
+           {"type": "ligand", "ccd": "CA", "id": "B"}], "x",
+          {"predictor": "boltz2", "affinity": "B"}))
+check("two ligands are refused: the head answers for one",
+      "one at a time" in refusal(
+          design.build_predict_spec_for_entities,
+          [{"type": "protein", "sequence": "ACDEFGHIKL", "id": "A"},
+           {"type": "ligand", "smiles": "CCO", "id": "B"},
+           {"type": "ligand", "ccd": "ATP", "id": "C"}], "x",
+          {"predictor": "boltz2", "affinity": "B"}))
+
+section("Boltz-2: neither half is offered to Boltz-1")
+check("a template against Boltz-1 is refused rather than dropped",
+      "takes none" in refusal(
+          design.build_predict_spec_for_text, TWO, "t", {"templates": [{"pdb": TWO}]}))
+check("an affinity against Boltz-1 too",
+      "has none" in refusal(
+          design.build_predict_spec_for_entities,
+          [{"type": "protein", "sequence": "ACDEFGHIKL", "id": "A"},
+           {"type": "ligand", "smiles": "CCO", "id": "B"}], "x", {"affinity": "B"}))
+check("and the worker refuses the same document, in case a spec reached it another way",
+      "takes no templates" in refusal(
+          cw.boltz_document, {"chains": [{"id": "A", "type": "protein", "sequence": "ACD"}],
+                              "templates": [{"pdb": TWO}]}, "/m", "/t"))
+check("a predictor this build does not have is refused by name",
+      "is not" in refusal(design.validate_predict_spec,
+                          {**json.loads(json.dumps(two_state)), "predictor": "boltz3"}))
+
+section("Boltz-2: what is missing says what to publish")
+nothing = cw.BoltzModel(python=str(PYTHON), weights=str(TEMP / "nowhere2"), model="boltz2")
+check("unpublished weights name the command, and the right model's",
+      any("build.sh weights boltz2" in line for line in nothing.installed()),
+      str(nothing.installed())[:120])
+flat = TEMP / "weights2-flat"
+flat.mkdir()
+for name in cw.BOLTZ2_WEIGHTS:
+    (flat / name).write_bytes(b"x" * 10)
+check("and the archive left unpacked is its own fault, with its own sentence",
+      any("mols" in line and "unpacked" in line
+          for line in cw.BoltzModel(python=str(PYTHON), weights=str(flat),
+                                    model="boltz2").installed()),
+      str(cw.BoltzModel(python=str(PYTHON), weights=str(flat), model="boltz2").installed()))
+refused = job()
+cw.PredictGenerator(MODEL, {"boltz2": nothing}).generate(two_state, refused)
+check("a job that asks for it on a worker without it is refused, not quietly downgraded",
+      "Boltz-2" in refused["error"] and not refused["designs"], refused["error"][:90])
+
+section("Boltz-2: as the folding check")
+picked = cw.FoldGenerator(Mpnn([]), cw.NoFolder(), boltz=cw.BoltzFolder(MODEL),
+                          boltz2=cw.BoltzFolder(MODEL2))
+check("named, it is the folder", picked.folder_for({"run": {"folder": "boltz2"}}).name == "boltz2")
+check("but `auto` never settles on it: its numbers are not Boltz-1's",
+      picked.folder_for({"run": {}}).name == "boltz1")
+check("a worker without it says so rather than folding with the other one",
+      "no Boltz-2" in cw.FoldGenerator(Mpnn([]), cw.NoFolder(), boltz=cw.BoltzFolder(MODEL))
+      .folder_for({"run": {"folder": "boltz2"}}).problems()[0])
+geometry({c: [list(p) for p in points] for c, points in cw.traces(cw.atom_lines(TWO)).items()})
+out = job()
+cw.FoldGenerator(Mpnn([([sequence(N["B"], 4)], 0.9)]), cw.NoFolder(),
+                 boltz=cw.BoltzFolder(MODEL), boltz2=cw.BoltzFolder(MODEL2)).generate(
+    {"kind": "fold", "complex": {"pdb": TWO, "binderChains": ["B"]},
+     "run": {"numDesigns": 1, "foldTop": 1, "folder": "boltz2"}}, out)
+check("and a design it folded is named for it",
+      out["designs"] and out["designs"][0]["metrics"]["source"] == "proteinmpnn+boltz2",
+      out["error"] or str(out["designs"][0]["metrics"].get("source")))
+check("which weights such a job needs is the one answer, and it names boltz2",
+      cw.models_for({"kind": "fold", "run": {"folder": "boltz2"}}) == ["proteinmpnn", "boltz2"])
+check("and it runs in the core image, because it is the same program as Boltz-1",
+      cw.pack_for({"kind": "fold", "run": {"folder": "boltz2"}}) == "core")
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
