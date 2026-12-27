@@ -1,0 +1,196 @@
+{
+ "run": "run_0098_1cll_minimize",
+ "directory": "<simulations>/data/runs/run_0098_1cll_minimize",
+ "label": "1cll",
+ "input": "<input>/1cll.pdb",
+ "protocol": "openmm.minimize",
+ "ran": true,
+ "status": "done",
+ "state": "pass",
+ "error": null,
+ "verdict": {
+  "state": "pass",
+  "failed": [],
+  "missing": [],
+  "note": "every check met",
+  "checks": [
+   {
+    "metric": "rmsd_after_minimization",
+    "op": "max",
+    "limit": 1.5,
+    "value": 0.2264,
+    "ok": true,
+    "why": "Heavy atoms should settle, not rearrange. Crambin moves 0.34 A; two components built through each other move 5.8. More than this and the model was not at a minimum of any force field."
+   },
+   {
+    "metric": "strained_residues",
+    "op": "max",
+    "limit": 5,
+    "value": 0,
+    "ok": true,
+    "why": "Residues that moved more than 1.5 A on their own. A clean structure has none; a pair of clashing components had 85. A handful is a local defect worth looking at rather than a broken model."
+   },
+   {
+    "metric": "clashes_after",
+    "op": "max",
+    "limit": 0,
+    "value": 0,
+    "ok": true,
+    "why": "An overlap that survives minimisation is one the force field could not resolve, which usually means two atoms are bonded in the topology to things they should not be."
+   }
+  ]
+ },
+ "metrics": {
+  "energy_before": -19334.01,
+  "energy_after": -26084.47,
+  "energy_drop": 6750.46,
+  "rmsd_after_minimization": 0.2264,
+  "ca_rmsd_after_minimization": 0.1329,
+  "max_force": 965.49,
+  "rms_force": 117.751,
+  "clashes_after": 0,
+  "strained_residues": 0,
+  "atoms_simulated": 2201,
+  "wall_seconds": 70.93,
+  "energy_bond": 291.49,
+  "energy_torsion": 7188.48,
+  "energy_vdw": -2717.61,
+  "energy_coulomb": -2660.33,
+  "energy_angle": 1133.55,
+  "energy_solvation": -29320.05,
+  "restraint_energy": 581.897,
+  "restrained_atoms": 1135
+ },
+ "energy": {
+  "terms": {
+   "energy_before": {
+    "kj_mol": -19334.01,
+    "kcal_mol": -4620.939
+   },
+   "energy_after": {
+    "kj_mol": -26084.47,
+    "kcal_mol": -6234.338
+   },
+   "energy_drop": {
+    "kj_mol": 6750.46,
+    "kcal_mol": 1613.399
+   },
+   "energy_bond": {
+    "kj_mol": 291.49,
+    "kcal_mol": 69.668
+   },
+   "energy_torsion": {
+    "kj_mol": 7188.48,
+    "kcal_mol": 1718.088
+   },
+   "energy_vdw": {
+    "kj_mol": -2717.61,
+    "kcal_mol": -649.524
+   },
+   "energy_coulomb": {
+    "kj_mol": -2660.33,
+    "kcal_mol": -635.834
+   },
+   "energy_angle": {
+    "kj_mol": 1133.55,
+    "kcal_mol": 270.925
+   },
+   "energy_solvation": {
+    "kj_mol": -29320.05,
+    "kcal_mol": -7007.66
+   },
+   "restraint_energy": {
+    "kj_mol": 581.897,
+    "kcal_mol": 139.077
+   }
+  },
+  "kcal_per_kj": 0.239006,
+  "force_field_files": [
+   "amber14-all.xml",
+   "implicit/gbn2.xml"
+  ],
+  "implicit_model": "gbn2",
+  "restraint": {
+   "atoms": "heavy",
+   "k_kj_mol_nm2": 1000.0,
+   "k_kcal_mol_a2": 2.3901,
+   "form": "k * d^2"
+  },
+  "comparable_when": "Energies from two runs can be compared only when protocol, every setting but `seed`, code_rev, engine_version and platform are the same, and then only as a difference. An absolute energy depends on the force field, the solvent model and the preparation (which hydrogens, which atoms PDBFixer added, which heteroatoms were dropped). These are OpenMM force-field energies, not Rosetta energy units, and a different `seed` places hydrogens differently: docs/criteria.md has how much that moves them."
+ },
+ "structure": "<simulations>/data/runs/run_0098_1cll_minimize/out/minimised.pdb",
+ "outputs": [
+  {
+   "file": "<simulations>/data/runs/run_0098_1cll_minimize/out/minimised.pdb",
+   "note": "the minimised structure",
+   "bytes": 178433
+  }
+ ],
+ "findings": [
+  {
+   "level": "note",
+   "text": "4 missing residues at chain ends were left out rather than invented."
+  },
+  {
+   "level": "note",
+   "text": "rebuilt missing heavy atoms in 1 residues: LEU 4 in chain A (CB, CG, CD1, CD2)."
+  },
+  {
+   "level": "note",
+   "text": "1 residues have alternate conformations in the file. OpenMM uses the first location listed for each atom and ignores the others, so this is one conformer of a structure the crystallographer modelled as several."
+  },
+  {
+   "level": "note",
+   "text": "dropped 144 residues before building: CA, EOH, HOH. Set keep_waters or keep_hetero to keep them, and give the force field parameters for anything it does not know."
+  },
+  {
+   "level": "check",
+   "text": "dropped 4 metal ions (4 calcium) with the other heteroatoms. Everything after this is of the protein without them: any site they filled is empty and the side chains that held them are unscreened, so an energy or a relaxed structure from this run is the apo protein in the holo conformation. The force-field files loaded for implicit solvent have no template for an ion; `openmm.hinge_ion` puts one back, in explicit water."
+  },
+  {
+   "level": "note",
+   "text": "salt_molar does not apply to implicit solvent in this adapter: the GBn2 model here carries no Debye screening. Use explicit water for anything where ionic strength matters."
+  },
+  {
+   "level": "check",
+   "text": "restrain = heavy: 1135 atoms were held where they started by k = 1000 kJ/mol/nm^2 (2.39 kcal/mol/A^2, energy k * d^2) while minimising, and their spring is left out of every energy here (it is `restraint_energy`, 581.9 kJ/mol). The movement and strain checks were calibrated without a restraint, and a restraint keeps a strained model near where it was: that is the point of a relax, and it makes the checks weaker. docs/criteria.md has what they still separate."
+  },
+  {
+   "level": "note",
+   "text": "energies are OpenMM potential energies in kJ/mol (kcal/mol is kJ/mol divided by 4.184), from amber14-all.xml, implicit/gbn2.xml with gbn2 implicit solvent, on the CPU platform, of the structure as this run prepared it: hydrogens added at pH 7, bonds to hydrogen held as constraints and so not in the bond term. They are not Rosetta energy units. An absolute value depends on the force field, the solvent model and the preparation; only the difference between two structures prepared and scored with the same settings, code and OpenMM version means anything."
+  }
+ ],
+ "settings": {
+  "temperature": 310.0,
+  "water": "implicit",
+  "forcefield": "amber14",
+  "timestep_fs": 2.0,
+  "implicit_model": "gbn2",
+  "salt_molar": 0.15,
+  "ph": 7.0,
+  "platform": "CPU",
+  "chains": [],
+  "keep_waters": false,
+  "keep_hetero": false,
+  "tolerance": 10.0,
+  "max_iterations": 0,
+  "restrain": "heavy",
+  "restraint_k": 1000.0,
+  "hydrogens": "rebuild",
+  "seed": 1
+ },
+ "seed": 1,
+ "spec_hash": "9e7cd1ce231c85e4fdb51b29c2e7d2a1215f387e52e94138a198eb57b5ed411b",
+ "code_rev": "4a25171+dirty",
+ "engine_version": "OpenMM 8.6.1.dev-b399af4, pdbfixer, numpy 2.4.6",
+ "worker": "Mac",
+ "where": "local",
+ "platform": "CPU",
+ "precision": null,
+ "force_field_files": [
+  "amber14-all.xml",
+  "implicit/gbn2.xml"
+ ],
+ "seconds": 75.87,
+ "finished": 1797834729.88691
+}

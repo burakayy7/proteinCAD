@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "proteincad": {
+      "command": "python3",
+      "args": ["-m", "proteincad.mcp"]
+    }
+  }
+}

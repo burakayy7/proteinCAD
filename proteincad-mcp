@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""./proteincad-mcp -- proteinCAD's tools and playbooks as an MCP server, over stdio.
+
+Works from any directory, so a client's config can name it by absolute path:
+
+    "proteincad": {"command": "/path/to/proteinCAD/proteincad-mcp"}
+
+See proteincad/mcp.py and docs/skills-and-mcp.md.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from proteincad.mcp import main  # noqa: E402
+
+sys.exit(main())

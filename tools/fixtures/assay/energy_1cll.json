@@ -1,0 +1,140 @@
+{
+ "run": "run_0099_1cll_energy",
+ "directory": "<simulations>/data/runs/run_0099_1cll_energy",
+ "label": "1cll",
+ "input": "<input>/1cll.pdb",
+ "protocol": "openmm.energy",
+ "ran": true,
+ "status": "done",
+ "state": "pass",
+ "error": null,
+ "verdict": {
+  "state": "pass",
+  "failed": [],
+  "missing": [],
+  "note": "every check met",
+  "checks": [
+   {
+    "metric": "clashes",
+    "op": "max",
+    "limit": 0,
+    "value": 0,
+    "ok": true,
+    "why": "Two heavy atoms in the same place make the energy a number about that overlap and nothing else: compare it with nothing. Minimise first, or fix the placement."
+   }
+  ]
+ },
+ "metrics": {
+  "energy_total": -19334.01,
+  "max_force": 24138.05,
+  "clashes": 0,
+  "atoms_simulated": 2201,
+  "wall_seconds": 5.02,
+  "energy_bond": 660.02,
+  "energy_torsion": 7858.22,
+  "energy_vdw": 137.15,
+  "energy_coulomb": -1277.99,
+  "energy_angle": 2847.2,
+  "energy_solvation": -29558.6
+ },
+ "energy": {
+  "terms": {
+   "energy_total": {
+    "kj_mol": -19334.01,
+    "kcal_mol": -4620.939
+   },
+   "energy_bond": {
+    "kj_mol": 660.02,
+    "kcal_mol": 157.749
+   },
+   "energy_torsion": {
+    "kj_mol": 7858.22,
+    "kcal_mol": 1878.16
+   },
+   "energy_vdw": {
+    "kj_mol": 137.15,
+    "kcal_mol": 32.78
+   },
+   "energy_coulomb": {
+    "kj_mol": -1277.99,
+    "kcal_mol": -305.447
+   },
+   "energy_angle": {
+    "kj_mol": 2847.2,
+    "kcal_mol": 680.497
+   },
+   "energy_solvation": {
+    "kj_mol": -29558.6,
+    "kcal_mol": -7064.675
+   }
+  },
+  "kcal_per_kj": 0.239006,
+  "force_field_files": [
+   "amber14-all.xml",
+   "implicit/gbn2.xml"
+  ],
+  "implicit_model": "gbn2",
+  "restraint": null,
+  "comparable_when": "Energies from two runs can be compared only when protocol, every setting but `seed`, code_rev, engine_version and platform are the same, and then only as a difference. An absolute energy depends on the force field, the solvent model and the preparation (which hydrogens, which atoms PDBFixer added, which heteroatoms were dropped). These are OpenMM force-field energies, not Rosetta energy units, and a different `seed` places hydrogens differently: docs/criteria.md has how much that moves them."
+ },
+ "structure": "<simulations>/data/runs/run_0099_1cll_energy/out/prepared.pdb",
+ "outputs": [
+  {
+   "file": "<simulations>/data/runs/run_0099_1cll_energy/out/prepared.pdb",
+   "note": "the structure as scored: the input as prepared, with its hydrogens",
+   "bytes": 178433
+  }
+ ],
+ "findings": [
+  {
+   "level": "note",
+   "text": "4 missing residues at chain ends were left out rather than invented."
+  },
+  {
+   "level": "note",
+   "text": "rebuilt missing heavy atoms in 1 residues: LEU 4 in chain A (CB, CG, CD1, CD2)."
+  },
+  {
+   "level": "note",
+   "text": "1 residues have alternate conformations in the file. OpenMM uses the first location listed for each atom and ignores the others, so this is one conformer of a structure the crystallographer modelled as several."
+  },
+  {
+   "level": "note",
+   "text": "dropped 144 residues before building: CA, EOH, HOH. Set keep_waters or keep_hetero to keep them, and give the force field parameters for anything it does not know."
+  },
+  {
+   "level": "check",
+   "text": "dropped 4 metal ions (4 calcium) with the other heteroatoms. Everything after this is of the protein without them: any site they filled is empty and the side chains that held them are unscreened, so an energy or a relaxed structure from this run is the apo protein in the holo conformation. The force-field files loaded for implicit solvent have no template for an ion; `openmm.hinge_ion` puts one back, in explicit water."
+  },
+  {
+   "level": "note",
+   "text": "energies are OpenMM potential energies in kJ/mol (kcal/mol is kJ/mol divided by 4.184), from amber14-all.xml, implicit/gbn2.xml with gbn2 implicit solvent, on the CPU platform, of the structure as this run prepared it: hydrogens added at pH 7, bonds to hydrogen held as constraints and so not in the bond term. They are not Rosetta energy units. An absolute value depends on the force field, the solvent model and the preparation; only the difference between two structures prepared and scored with the same settings, code and OpenMM version means anything."
+  }
+ ],
+ "settings": {
+  "water": "implicit",
+  "forcefield": "amber14",
+  "implicit_model": "gbn2",
+  "ph": 7.0,
+  "platform": "CPU",
+  "chains": [],
+  "keep_waters": false,
+  "keep_hetero": false,
+  "hydrogens": "rebuild",
+  "seed": 1
+ },
+ "seed": 1,
+ "spec_hash": "7c796d796f1a81d9899d51a6d8a9be1463ad959faf2292bf263e53ee1845968f",
+ "code_rev": "4a25171+dirty",
+ "engine_version": "OpenMM 8.6.1.dev-b399af4, pdbfixer, numpy 2.4.6",
+ "worker": "Mac",
+ "where": "local",
+ "platform": "CPU",
+ "precision": null,
+ "force_field_files": [
+  "amber14-all.xml",
+  "implicit/gbn2.xml"
+ ],
+ "seconds": 5.86,
+ "finished": 1797834735.95808
+}
