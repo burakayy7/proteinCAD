@@ -1,0 +1,1315 @@
+{
+  "note": "Generated from web/skills/*/SKILL.md by `python3 tools/export_skills.py`. Do not edit.",
+  "skills": [
+    {
+      "name": "bend-and-joint-check",
+      "description": "Does it bend where it should? `normal_modes` (free, no GPU): the pivot of a scaffold before a GPU, a named hinge between two lobes, whether a built part slides or turns, and how to read each number.",
+      "triggers": [
+        "normal modes",
+        "normal_modes",
+        "hinge",
+        "bend",
+        "pivot",
+        "joint",
+        "slide or turn",
+        "prismatic",
+        "revolute",
+        "collective motion",
+        "soft mode",
+        "does it move"
+      ],
+      "tools": [
+        "normal_modes",
+        "scan_landscape",
+        "measure_structure",
+        "compare_states",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "campaigns/rotary-motor brief (calmodulin 0.991 against 0.992)",
+        "docs/status.md normal_modes"
+      ],
+      "min_hits": 1,
+      "chars": 4316,
+      "listed": true
+    },
+    {
+      "name": "bend-and-joint-check-reference",
+      "description": "The long form of bend-and-joint-check: normal_modes in full -- collectivity, hinges, the hinge block, joint, converged, and what the controls say.",
+      "triggers": [],
+      "tools": [
+        "normal_modes",
+        "scan_landscape"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "campaigns/rotary-motor brief (calmodulin 0.991 against 0.992)"
+      ],
+      "min_hits": 1,
+      "chars": 8498,
+      "listed": false
+    },
+    {
+      "name": "build-by-construction",
+      "description": "When hit-rate arithmetic says the gates are a hopeless conjunction (0 of 52): make lobes apart, arrange them with your own criteria, join with a linker, sequence the one chain, test that it bends.",
+      "triggers": [
+        "by construction",
+        "build each half",
+        "two lobes",
+        "two compact lobes",
+        "lobe",
+        "lobes",
+        "lobe test",
+        "join the lobes",
+        "link lobes",
+        "linker between",
+        "de novo hinge",
+        "hinge protein",
+        "conjunction",
+        "flexible joint",
+        "joined by a linker",
+        "join two domains",
+        "two existing domains",
+        "stitch domains",
+        "linker joining"
+      ],
+      "tools": [
+        "load_skill",
+        "read_record",
+        "record_note",
+        "design_catalogue",
+        "submit_design",
+        "wait_for",
+        "fold_design",
+        "compare_states",
+        "merge_structures",
+        "find_placement",
+        "measure_structure",
+        "link_lobes",
+        "assemble_complex",
+        "normal_modes",
+        "save_result"
+      ],
+      "evidence": [
+        "docs/prompting-bob.md 3.1 3.3 3.6 6.3",
+        "owner chat 2026-11-30",
+        "owner chat 2026-12-02",
+        "campaigns/rotary-motor brief",
+        "docs/status.md link_lobes section"
+      ],
+      "min_hits": 1,
+      "chars": 4348,
+      "listed": true
+    },
+    {
+      "name": "campaign-memory-and-reuse",
+      "description": "Reuse earlier campaigns: find them, read their notes and dead ends, open their files under the author's own label, never repeat a dead end, say which campaign and file you built on.",
+      "triggers": [
+        "previous campaign",
+        "earlier campaign",
+        "last time",
+        "previous run",
+        "earlier run",
+        "earlier work",
+        "previous work",
+        "what worked",
+        "where we left off",
+        "left off",
+        "resume",
+        "reuse",
+        "yesterday",
+        "continue from"
+      ],
+      "tools": [
+        "list_campaigns",
+        "read_record",
+        "list_library",
+        "current_scene",
+        "open_structure",
+        "job_status",
+        "list_jobs",
+        "save_result",
+        "record_note",
+        "cancel_job",
+        "load_skill"
+      ],
+      "evidence": [
+        "owner chat 2026-10-16",
+        "owner chat 2026-12-17",
+        "rotary-motor brief",
+        "docs/prompting-bob.md section 5",
+        "web/agent-instructions.md EARLIER WORK"
+      ],
+      "min_hits": 1,
+      "chars": 3543,
+      "listed": true
+    },
+    {
+      "name": "capacity-and-cost",
+      "description": "The GPU without waste: read gpu_status first, never start a second machine, CPU-only work on the cardless one, count jobs not designs, read a refusal that names a limit instead of resending the call.",
+      "triggers": [
+        "start a machine",
+        "start the gpu",
+        "stuck booting",
+        "daily limit",
+        "jobs for today",
+        "quota",
+        "gpu budget",
+        "gpu minutes",
+        "cardless machine",
+        "idle shut off",
+        "cost of this run",
+        "how many jobs",
+        "save money",
+        "cheapest",
+        "frugal",
+        "spend",
+        "unlimited"
+      ],
+      "tools": [
+        "gpu_status",
+        "gpu_start",
+        "cpu_start",
+        "gpu_stop",
+        "wait_for",
+        "list_jobs",
+        "cancel_job",
+        "build_spec",
+        "submit_design",
+        "score_site",
+        "record_note",
+        "inspect_site",
+        "measure_structure",
+        "read_record"
+      ],
+      "evidence": [
+        "docs/boot-modes.md",
+        "docs/ai-agent.md Money",
+        "docs/status.md hosted deployment",
+        "docs/prompting-bob.md 3.7 and section 4",
+        "owner chat 2026-10-05",
+        "owner chat 2026-10-18",
+        "owner chat 2026-11-28",
+        "campaign 30 Nov",
+        "owner chat 2026-12-20 (no per-person GPU cap on the owner account: the agent is the cap)"
+      ],
+      "min_hits": 1,
+      "chars": 6078,
+      "listed": true
+    },
+    {
+      "name": "choose-the-engine",
+      "description": "Which engine for which question (RFdiffusion, RFdiffusion3, RFdiffusionAA, Proteina-Complexa, ESM3), the costly facts of each, and what no-GPU still lets you run (forge/ESM3).",
+      "triggers": [
+        "which engine",
+        "rfdiffusion3",
+        "rfd3",
+        "rfdiffusionaa",
+        "rfdiffusion all-atom",
+        "proteina",
+        "complexa",
+        "esm3",
+        "forge",
+        "no gpu",
+        "binder",
+        "ligand pocket",
+        "enzyme",
+        "nucleic",
+        "dna",
+        "macrocycle",
+        "design around a ligand"
+      ],
+      "tools": [
+        "design_catalogue",
+        "rfd3_guide",
+        "build_spec",
+        "submit_design",
+        "inspect_site",
+        "open_structure",
+        "fold_design",
+        "score_site",
+        "gpu_status",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "owner chat 2026-11-30",
+        "docs/status.md engines"
+      ],
+      "min_hits": 1,
+      "chars": 6653,
+      "listed": true
+    },
+    {
+      "name": "choose-the-engine-reference",
+      "description": "The long form of choose-the-engine: the five engines, RFdiffusion3's eight costly facts, RFdiffusionAA, Proteina-Complexa, ESM3 and the forge runner.",
+      "triggers": [],
+      "tools": [
+        "build_spec",
+        "design_catalogue",
+        "fold_design",
+        "gpu_status",
+        "inspect_site",
+        "open_structure",
+        "rfd3_guide",
+        "score_site"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "owner chat 2026-11-30",
+        "docs/status.md engines"
+      ],
+      "min_hits": 1,
+      "chars": 9356,
+      "listed": false
+    },
+    {
+      "name": "goal-to-protocol-brief",
+      "description": "Turn a loose goal into a pre-registered protocol in your first turns: words defined by tests, banned inputs, positive control, hit-rate arithmetic, budget in units, a numeric route-change trigger.",
+      "triggers": [
+        "write a prompt",
+        "write a goal",
+        "prompt for bob",
+        "prompt for the agent",
+        "make sure it works",
+        "make sure it actually works",
+        "mechanical output",
+        "pre-registered",
+        "positive control",
+        "hit rate",
+        "route change",
+        "gates first"
+      ],
+      "tools": [
+        "record_note",
+        "list_skills",
+        "load_skill",
+        "design_catalogue",
+        "build_spec",
+        "fold_design",
+        "compare_states",
+        "normal_modes",
+        "metal_site",
+        "find_placement",
+        "link_lobes",
+        "wait_for",
+        "job_status",
+        "gpu_status"
+      ],
+      "evidence": [
+        "docs/prompting-bob.md sections 3-7",
+        "owner chat 2026-11-29",
+        "owner chat 2026-12-01",
+        "owner chat 2026-12-02",
+        "rotary-motor brief",
+        "owner chat 2026-12-20 (no per-person GPU cap on the owner account: the agent is the cap)"
+      ],
+      "min_hits": 1,
+      "chars": 4291,
+      "listed": true
+    },
+    {
+      "name": "ion-gated-hinge-two-state",
+      "description": "One chain held closed by an ion bridging its lobes and open without it (Ca/Zn-gated hinge, any two-state switch): backbone round the ion, a SAMPLED second state, one sequence, the gates in the order that cannot fool you.",
+      "triggers": [
+        "ion gated",
+        "calcium gated",
+        "zinc gated",
+        "ca gated",
+        "zn gated",
+        "gated hinge",
+        "calcium hinge",
+        "zinc hinge",
+        "two state",
+        "apo holo",
+        "apo and holo",
+        "apo",
+        "holo",
+        "conformational switch",
+        "second state",
+        "closes around",
+        "clamps shut",
+        "clamp shut",
+        "snaps shut",
+        "closes when",
+        "closes on",
+        "locks shut",
+        "domain closure",
+        "ion triggered",
+        "triggered by an ion",
+        "triggered by a metal",
+        "metal dependent",
+        "ion dependent",
+        "metal switch",
+        "ion switch",
+        "calcium sensor",
+        "zinc sensor",
+        "tweezer"
+      ],
+      "tools": [
+        "gpu_status",
+        "build_spec",
+        "rfd3_guide",
+        "design_catalogue",
+        "submit_design",
+        "place_ion",
+        "metal_site",
+        "strip_ligand",
+        "crop_structure",
+        "measure_structure",
+        "normal_modes",
+        "compare_states",
+        "fold_design",
+        "predict_structure",
+        "switch_evidence",
+        "stereochemistry",
+        "coupling_plan",
+        "load_skill",
+        "record_note"
+      ],
+      "evidence": [
+        "owner chat 2026-11-29",
+        "owner chat 2026-11-30",
+        "owner chat 2026-12-02",
+        "docs/prompting-bob.md 3.3-3.6",
+        "campaigns/rotary-motor brief",
+        "docs/status.md ion-gated sections",
+        "RCSB 1CLL (Ca-bound X-ray) and 1CFD (Ca-free NMR): a natural apo/holo pair of one chain"
+      ],
+      "min_hits": 1,
+      "chars": 4998,
+      "listed": true
+    },
+    {
+      "name": "ion-gated-hinge-two-state-reference",
+      "description": "The long form of ion-gated-hinge-two-state: the ion as a staple, three consequences, and the order to build one in.",
+      "triggers": [],
+      "tools": [
+        "coupling_plan",
+        "fold_design",
+        "metal_site",
+        "normal_modes",
+        "place_ion",
+        "switch_evidence"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "owner chat 2026-11-30",
+        "owner chat 2026-12-02"
+      ],
+      "min_hits": 1,
+      "chars": 4344,
+      "listed": false
+    },
+    {
+      "name": "ion-site-tools",
+      "description": "An ion or metal site: `place_ion` (at = coordinating ATOMS), `strip_ligand` for an exact apo copy, `metal_site` across one lobe, `sequence_identity`; a filter on fixed atoms measures your input.",
+      "triggers": [
+        "place ion",
+        "place_ion",
+        "metal site",
+        "metal_site",
+        "strip ligand",
+        "strip_ligand",
+        "sequence identity",
+        "bond valence",
+        "coordination number",
+        "coordinating",
+        "calcium site",
+        "zinc site",
+        "ion site",
+        "fixedatoms",
+        "motifatoms",
+        "apo copy",
+        "holo apo"
+      ],
+      "tools": [
+        "place_ion",
+        "metal_site",
+        "strip_ligand",
+        "sequence_identity",
+        "crop_structure",
+        "place",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "owner chat 2026-11-29",
+        "docs/status.md ion-gated sections",
+        "calcium campaign 28-29 Nov: five pinned Ca-O distances identical across nine designs"
+      ],
+      "min_hits": 1,
+      "chars": 5038,
+      "listed": true
+    },
+    {
+      "name": "ion-site-tools-reference",
+      "description": "The long form of ion-site-tools: why a filter on fixed atoms measures your input, place_ion, strip_ligand, sequence_identity, metal_site.",
+      "triggers": [],
+      "tools": [
+        "crop_structure",
+        "metal_site",
+        "place",
+        "place_ion",
+        "sequence_identity",
+        "strip_ligand"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "owner chat 2026-11-29",
+        "docs/status.md ion-gated sections"
+      ],
+      "min_hits": 1,
+      "chars": 7239,
+      "listed": false
+    },
+    {
+      "name": "known-conformational-shift",
+      "description": "Two deposited states of one protein: find the other, pair by sequence, find the rigid parts, report the angle -- never as a trajectory.",
+      "triggers": [
+        "conformational shift",
+        "conformational change",
+        "conformational states",
+        "other state",
+        "other conformation",
+        "second state",
+        "two conformations",
+        "open and closed",
+        "open state",
+        "closed state",
+        "apo and holo",
+        "hinge motion",
+        "domain motion",
+        "domain movement",
+        "which domain moves",
+        "what moves",
+        "hinge axis",
+        "screw axis",
+        "animate",
+        "morph",
+        "interpolate between",
+        "adenylate kinase",
+        "4ake",
+        "1ank",
+        "lid closes",
+        "lid opens"
+      ],
+      "tools": [
+        "other_states",
+        "conformational_shift",
+        "shift_frame",
+        "open_structure",
+        "measure_structure",
+        "stereochemistry",
+        "structure_energy",
+        "compare_states",
+        "record_note"
+      ],
+      "evidence": [
+        "docs/conformational-shift.md -- what the feature is and the four things it is not (no trajectory, no free energy, no order of events, no timescale)",
+        "tools/check_known_shifts.mjs runs all 20 curated pairs through the pipeline; adenylate kinase 4AKE/1ANK is 214 residues paired at 100% identity, 3 domains, LID 54.53 deg, NMP 49.68 deg",
+        "tools/check_agent.py (test_conformational_shift) and tools/check_agent.mjs: the round trip other_states -> conformational_shift -> shift_frame -> an existing tool, on both agents, with the refusals compared word for word",
+        "NOT measured: no third, partially-shifted structure has been run through the path-accuracy test in this build, so the screw path is only shown to strain the chain less than the straight line -- not to pass nearer a real intermediate"
+      ],
+      "min_hits": 1,
+      "chars": 5276,
+      "listed": true
+    },
+    {
+      "name": "latch-key-switch",
+      "description": "A switch that does not turn (LOCKR: core, caged latch helix, key peptide): selections not chains, the order of checks, showing the motion, and the free-energy comparison you must say you could not settle.",
+      "triggers": [
+        "lockr",
+        "latch",
+        "key peptide",
+        "caged helix",
+        "latch and key",
+        "switch not a motor",
+        "cage and key",
+        "compare states",
+        "two states viewer",
+        "show the motion",
+        "hides a peptide",
+        "caged",
+        "key is added",
+        "latch helix",
+        "opens when a peptide binds"
+      ],
+      "tools": [
+        "measure_interface",
+        "normal_modes",
+        "site_competition",
+        "fold_design",
+        "switch_evidence",
+        "compare_states",
+        "landscape_backends",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "docs/status.md site_competition",
+        "docs/status.md compare_states"
+      ],
+      "min_hits": 1,
+      "chars": 4498,
+      "listed": true
+    },
+    {
+      "name": "latch-key-switch-reference",
+      "description": "The long form of latch-key-switch: a LOCKR-style switch, showing the motion, and what cannot be settled about a switch here.",
+      "triggers": [],
+      "tools": [
+        "compare_states",
+        "fold_design",
+        "landscape_backends",
+        "measure_interface",
+        "normal_modes",
+        "site_competition",
+        "switch_evidence"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/status.md site_competition"
+      ],
+      "min_hits": 1,
+      "chars": 6600,
+      "listed": false
+    },
+    {
+      "name": "place-and-assemble-parts",
+      "description": "Parts exist and the design is where they sit: `place`, a sweep against YOUR criterion (`find_placement` require), `merge_structures`, and joining two lobes into one chain (`link_lobes`).",
+      "triggers": [
+        "find placement",
+        "merge structures",
+        "link lobes",
+        "two lobes",
+        "one chain",
+        "linker between",
+        "stator",
+        "arrange the parts",
+        "assemble the parts",
+        "assembly from parts",
+        "place the",
+        "rotor and stator"
+      ],
+      "tools": [
+        "place",
+        "find_placement",
+        "merge_structures",
+        "link_lobes",
+        "measure_interface",
+        "measure_structure",
+        "assembly_axis",
+        "crop_structure",
+        "strip_ligand",
+        "assemble_complex",
+        "fold_design",
+        "score_site",
+        "submit_design",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "docs/status.md link_lobes",
+        "owner chat 2026-12-02",
+        "owner chat 2026-11-30"
+      ],
+      "min_hits": 1,
+      "chars": 6254,
+      "listed": true
+    },
+    {
+      "name": "place-and-assemble-parts-reference",
+      "description": "The long form of place-and-assemble-parts: merge_structures, two lobes in one chain, link_lobes, place, find_placement and its require criteria.",
+      "triggers": [],
+      "tools": [
+        "assemble_complex",
+        "assembly_axis",
+        "crop_structure",
+        "find_placement",
+        "fold_design",
+        "link_lobes",
+        "measure_interface",
+        "measure_structure",
+        "merge_structures",
+        "place",
+        "score_site",
+        "strip_ligand",
+        "submit_design"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/status.md link_lobes",
+        "owner chat 2026-12-02"
+      ],
+      "min_hits": 1,
+      "chars": 11008,
+      "listed": false
+    },
+    {
+      "name": "point-mutation",
+      "description": "Point mutation: scan a residue's alternatives free, predict mutant and wild type as a pair, compare; a shift is not stability.",
+      "triggers": [
+        "point mutation",
+        "point mutations",
+        "point mutant",
+        "mutate",
+        "mutates",
+        "mutated",
+        "mutant",
+        "mutants",
+        "mutation",
+        "mutations",
+        "substitute",
+        "substitution",
+        "substitutions",
+        "swap a residue",
+        "swap residue",
+        "change a residue",
+        "change residue",
+        "replace a residue",
+        "replace residue",
+        "alanine scan",
+        "single residue",
+        "one residue",
+        "one amino acid",
+        "single amino acid",
+        "amino acid change",
+        "change the amino acid",
+        "to alanine",
+        "to ala",
+        "with alanine",
+        "to tryptophan",
+        "to trp"
+      ],
+      "tools": [
+        "mutate_residue",
+        "predict_structure",
+        "compare_mutant",
+        "wait_for",
+        "inspect_site",
+        "residue_geometry",
+        "measure_structure",
+        "score_site",
+        "record_note",
+        "open_structure"
+      ],
+      "evidence": [
+        "docs/point-mutation.md (rotamer recovery measured by `node tools/check_mutate.mjs` on deposited crystal side chains, 22 Dec 2026)",
+        "tools/check_agent.py test_point_mutation and tools/check_agent.mjs (pair, budget, refusals, same answers on both agents, stand-in predictions only)",
+        "docs/point-mutation.md: Boltz-1 has never been run on a mutant pair here, so no real noise floor is known"
+      ],
+      "min_hits": 1,
+      "chars": 5029,
+      "listed": true
+    },
+    {
+      "name": "preflight-and-triage",
+      "description": "Before the first paid job on an engine, and when a job dies before sampling: read for free what the machine can run, classify the fault, never pay twice for one blocker, hand over ONE ordered block.",
+      "triggers": [
+        "preflight",
+        "before sampling",
+        "read only file system",
+        "no module named",
+        "stale image",
+        "worker mismatch",
+        "missing weights",
+        "not published",
+        "smoke test",
+        "pilot job",
+        "older than the server",
+        "first gpu job",
+        "rfdiffusionaa",
+        "checkpoint missing"
+      ],
+      "tools": [
+        "gpu_status",
+        "design_catalogue",
+        "rfd3_guide",
+        "build_spec",
+        "submit_design",
+        "wait_for",
+        "find_placement",
+        "load_skill",
+        "record_note"
+      ],
+      "evidence": [
+        "docs/prompting-bob.md section 4",
+        "docs/status.md design engines",
+        "deploy/aws/SERVERLESS-DEPLOY.md troubleshooting",
+        "owner chat 2026-11-28",
+        "owner chat 2026-12-01",
+        "campaigns 27-28 Nov",
+        "owner chat 2026-12-20 (no per-person GPU cap on the owner account: the agent is the cap)"
+      ],
+      "min_hits": 1,
+      "chars": 4391,
+      "listed": true
+    },
+    {
+      "name": "preflight-and-triage-reference",
+      "description": "The long form of preflight-and-triage: a job that fails for a reason that sounds wrong (worker_mismatch, gpu_cannot_run, card against image).",
+      "triggers": [],
+      "tools": [
+        "gpu_status"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/status.md worker_mismatch"
+      ],
+      "min_hits": 1,
+      "chars": 1905,
+      "listed": false
+    },
+    {
+      "name": "reading-switch-evidence",
+      "description": "The last gates before reporting a two-state design: `switch_evidence` (the WORSE state, a decoy), `stereochemistry`, `coupling_plan`; what the report may and may not say.",
+      "triggers": [
+        "switch evidence",
+        "switch_evidence",
+        "sc_rmsd_switch",
+        "stereochemistry",
+        "clash",
+        "clashscore",
+        "ramachandran",
+        "rotamer",
+        "molprobity",
+        "rmsz",
+        "c-beta",
+        "buried unsatisfied",
+        "coupling plan",
+        "coupling_plan",
+        "fret",
+        "decoy",
+        "worse state",
+        "does it switch",
+        "did it switch"
+      ],
+      "tools": [
+        "switch_evidence",
+        "predict_structure",
+        "compare_states",
+        "stereochemistry",
+        "coupling_plan",
+        "measure_interface",
+        "metal_site",
+        "fold_design",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "docs/status.md switch_evidence",
+        "docs/status.md coupling_plan",
+        "docs/molprobity.md: clashscore vs wwPDB on 37 entries, 29 exact, worst 4.5%, ten blind all exact",
+        "docs/molprobity.md: cctbx Ramachandran/rotamer vs wwPDB on 18 entries, identical on 18 and 17",
+        "29 Nov calcium hinge: pLDDT 87.6 vs 71.4 reported as encouraging; the open state was 7.5 A"
+      ],
+      "min_hits": 1,
+      "chars": 6903,
+      "listed": true
+    },
+    {
+      "name": "reading-switch-evidence-reference",
+      "description": "The long form of reading-switch-evidence: switch_evidence, stereochemistry and coupling_plan in full.",
+      "triggers": [],
+      "tools": [
+        "compare_states",
+        "coupling_plan",
+        "fold_design",
+        "measure_interface",
+        "metal_site",
+        "predict_structure",
+        "stereochemistry",
+        "switch_evidence"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/status.md switch_evidence",
+        "docs/status.md coupling_plan"
+      ],
+      "min_hits": 1,
+      "chars": 12283,
+      "listed": false
+    },
+    {
+      "name": "real-design-contract",
+      "description": "Any goal asking for a new or de novo protein: each word defined by a test, banned inputs, real engine only, every deliverable fold-checked by a second model, n and hit rates, \"verified by X; not verified: Z\" first.",
+      "triggers": [
+        "de novo",
+        "new protein",
+        "new proteins",
+        "novel protein",
+        "newly designed",
+        "newly generated",
+        "nanomachine",
+        "nanomachines",
+        "from scratch",
+        "mechanical output",
+        "real design",
+        "real protein",
+        "not a mock",
+        "no mock"
+      ],
+      "tools": [
+        "record_note",
+        "design_catalogue",
+        "build_spec",
+        "submit_design",
+        "make_backbone",
+        "fold_design",
+        "predict_structure",
+        "sequence_identity",
+        "compare_states",
+        "save_result"
+      ],
+      "evidence": [
+        "report/README.md",
+        "docs/prompting-bob.md 3.1 and 5",
+        "owner chat 2026-10-18",
+        "owner chat 2026-11-29",
+        "rotary-motor brief",
+        "owner chat 2026-12-20 (no per-person GPU cap on the owner account: the agent is the cap)"
+      ],
+      "min_hits": 1,
+      "chars": 4403,
+      "listed": true
+    },
+    {
+      "name": "relax-and-energy",
+      "description": "Relax a structure or score it with OpenMM (`relax_structure`, `structure_energy`): what the numbers are not, what is always dropped, the ten-minute request, and that the hosted site's agent cannot run them.",
+      "triggers": [
+        "relax",
+        "relaxed",
+        "minimize",
+        "minimise",
+        "minimization",
+        "minimisation",
+        "openmm",
+        "single-point energy",
+        "energy minim",
+        "remove clashes",
+        "remove the clashes",
+        "fastrelax"
+      ],
+      "tools": [
+        "relax_structure",
+        "structure_energy",
+        "stereochemistry",
+        "fold_design",
+        "score_site",
+        "record_note",
+        "load_skill"
+      ],
+      "evidence": [
+        "docs/relax.md",
+        "simulations docs/status.md openmm.minimize and openmm.energy, 20 Dec 2026",
+        "owner chat 2026-12-20 (the ten-minute request)"
+      ],
+      "min_hits": 1,
+      "chars": 1863,
+      "listed": true
+    },
+    {
+      "name": "report-a-tool-gap",
+      "description": "A step needs a tool, argument or behaviour you cannot find: prove it absent, keep working with the best workaround, file one structured gap note and repeat the block in the final report.",
+      "triggers": [
+        "tool gap",
+        "missing tool",
+        "no tool for",
+        "capability audit",
+        "has no tool",
+        "not exposed",
+        "feature request",
+        "gap report",
+        "needs a new tool",
+        "do you have the tools"
+      ],
+      "tools": [
+        "record_note",
+        "read_record",
+        "list_skills",
+        "load_skill",
+        "design_catalogue",
+        "rfd3_guide",
+        "find_placement",
+        "place_ion",
+        "link_lobes",
+        "normal_modes",
+        "strip_ligand",
+        "score_site"
+      ],
+      "evidence": [
+        "owner chat 2026-10-19",
+        "owner chat 2026-12-01",
+        "owner chat 2026-12-02",
+        "docs/prompting-bob.md 3.2",
+        "web/agent-instructions.md WORKING A PROBLEM"
+      ],
+      "min_hits": 1,
+      "chars": 3230,
+      "listed": true
+    },
+    {
+      "name": "rotary-motor-axle-ring",
+      "description": "A rotary motor is a ring of n copies on an axle, not a binder: size every run so it finishes, build axle, subunit and ring in steps, tie the sequence, read the landscape by period and barrier. Long form also covers density maps, membranes.",
+      "triggers": [
+        "rotary",
+        "protein motor",
+        "molecular motor",
+        "rotor",
+        "axle",
+        "stator",
+        "c ring",
+        "c4 rotor",
+        "flagellar",
+        "courbet",
+        "make ring",
+        "ring of copies",
+        "ring around an axle",
+        "turbine",
+        "rotates",
+        "rotating",
+        "rotation around",
+        "central rod",
+        "ring of identical",
+        "rotor and stator",
+        "turns on an axle"
+      ],
+      "tools": [
+        "open_map",
+        "current_scene",
+        "build_spec",
+        "submit_design",
+        "wait_for",
+        "cancel_job",
+        "assemble_complex",
+        "make_ring",
+        "symmetry_axis",
+        "pore_profile",
+        "measure_interface",
+        "assembly_axis",
+        "find_placement",
+        "merge_structures",
+        "fold_design",
+        "landscape_backends",
+        "scan_landscape",
+        "scan_status",
+        "make_backbone",
+        "save_result",
+        "record_note",
+        "load_skill"
+      ],
+      "evidence": [
+        "owner chat 2026-10-16",
+        "owner chat 2026-10-18",
+        "docs/prompting-bob.md 3.1 and 3.7",
+        "benchmarks/REPORT.md",
+        "campaigns/rotary-motor brief",
+        "web/agent-instructions.md SIZE and MEASURING A RING"
+      ],
+      "min_hits": 1,
+      "chars": 4914,
+      "listed": true
+    },
+    {
+      "name": "rotary-motor-axle-ring-reference",
+      "description": "The long form of rotary-motor-axle-ring: what a rotor is, ring construction settings and why, size and time, measuring a ring, reading a landscape, density maps, membranes.",
+      "triggers": [],
+      "tools": [
+        "assemble_complex",
+        "assembly_axis",
+        "build_spec",
+        "current_scene",
+        "design_catalogue",
+        "fold_design",
+        "inspect_site",
+        "make_ring",
+        "measure_interface",
+        "membrane",
+        "merge_structures",
+        "open_map",
+        "place",
+        "pore_profile",
+        "residue_geometry",
+        "scan_landscape",
+        "submit_design",
+        "symmetry_axis",
+        "wait_for"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/prompting-bob.md",
+        "campaigns/rotary-motor brief"
+      ],
+      "min_hits": 1,
+      "chars": 12746,
+      "listed": false
+    },
+    {
+      "name": "sequence-and-site-checks",
+      "description": "A backbone exists: sequence it (`fold_design`, sequencer, tie), judge a pocket (`score_site`) or an interface (`predict_structure`), dock existing parts (`dock_structures`); what each number is not.",
+      "triggers": [
+        "fold design",
+        "fold check",
+        "sequence design",
+        "sequencer",
+        "ligandmpnn",
+        "proteinmpnn",
+        "score site",
+        "pocket",
+        "binding site",
+        "active site",
+        "catalytic",
+        "interface prediction",
+        "dock",
+        "docking",
+        "homo-oligomer",
+        "rmsd",
+        "fold the"
+      ],
+      "tools": [
+        "fold_design",
+        "score_site",
+        "predict_structure",
+        "dock_structures",
+        "dock_guide",
+        "stereochemistry",
+        "gpu_status",
+        "build_spec",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "docs/status.md ligandmpnn",
+        "docs/status.md PLACER",
+        "docs/molprobity.md",
+        "30 Nov 2026 hosted LigandMPNN failures (3 jobs in 32 s)"
+      ],
+      "min_hits": 1,
+      "chars": 6320,
+      "listed": true
+    },
+    {
+      "name": "sequence-and-site-checks-reference",
+      "description": "The long form of sequence-and-site-checks: choosing the sequencer, LigandMPNN on the hosted site, score_site, predict_structure and dock_structures in full.",
+      "triggers": [],
+      "tools": [
+        "dock_guide",
+        "dock_structures",
+        "fold_design",
+        "gpu_status",
+        "predict_structure",
+        "score_site"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "docs/status.md ligandmpnn",
+        "docs/status.md PLACER"
+      ],
+      "min_hits": 1,
+      "chars": 9081,
+      "listed": false
+    },
+    {
+      "name": "stall-recovery-and-unattended",
+      "description": "A campaign about to stop or stopped: a refused preflight, a prose-only turn with budget left, a long job, a call with no answer, a resume, a person who has left. Try the sibling route, resume from the record.",
+      "triggers": [
+        "keep working",
+        "leave my laptop",
+        "while i am away",
+        "overnight",
+        "resume the campaign",
+        "where we left off",
+        "pick up where",
+        "ran out of turns",
+        "waiting for me",
+        "no response",
+        "continue the campaign",
+        "without me"
+      ],
+      "tools": [
+        "list_jobs",
+        "job_status",
+        "wait_for",
+        "cancel_job",
+        "read_record",
+        "list_library",
+        "record_note",
+        "save_result",
+        "rfd3_guide",
+        "build_spec",
+        "gpu_status",
+        "submit_design",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md WORKING A PROBLEM",
+        "WHEN THE ROUTE IS BLOCKED and STOP CHECK",
+        "docs/prompting-bob.md 3.3 and section 4",
+        "owner chat 2026-10-18",
+        "owner chat 2026-12-01",
+        "owner chat 2026-12-17",
+        "owner chat 2026-12-18",
+        "campaign 30 Nov",
+        "owner chat 2026-12-20 (no per-person GPU cap on the owner account: the agent is the cap)"
+      ],
+      "min_hits": 1,
+      "chars": 4431,
+      "listed": true
+    },
+    {
+      "name": "tool-manuals-design-reference",
+      "description": "The long form of the tool descriptions for fold_design, predict_structure, score_site, dock_structures and site_competition, word for word as they stood on 19 Dec 2026.",
+      "triggers": [],
+      "tools": [
+        "dock_structures",
+        "fold_design",
+        "predict_structure",
+        "score_site",
+        "site_competition"
+      ],
+      "evidence": [
+        "proteincad/agent_tools.py as it stood on 19 Dec 2026 (moved here, not rewritten)"
+      ],
+      "min_hits": 1,
+      "chars": 18484,
+      "listed": false
+    },
+    {
+      "name": "tool-manuals-motion-reference",
+      "description": "The long form of the tool descriptions for find_placement, link_lobes, merge_structures, normal_modes and scan_status as they stood on 19 Dec 2026, and for scan_landscape as it stood on 24 Dec 2026. Word for word, moved here and not rewritten.",
+      "triggers": [],
+      "tools": [
+        "find_placement",
+        "link_lobes",
+        "merge_structures",
+        "normal_modes",
+        "scan_landscape",
+        "scan_status"
+      ],
+      "evidence": [
+        "proteincad/agent_tools.py as it stood on 19 and 24 Dec 2026 (moved here, not rewritten)"
+      ],
+      "min_hits": 1,
+      "chars": 18232,
+      "listed": false
+    },
+    {
+      "name": "tool-manuals-shift-reference",
+      "description": "The long form of the tool descriptions for other_states, conformational_shift and shift_frame, word for word as they stood on 24 Dec 2026, the day they were written.",
+      "triggers": [],
+      "tools": [
+        "conformational_shift",
+        "other_states",
+        "shift_frame"
+      ],
+      "evidence": [
+        "proteincad/agent_tools.py as it stood on 24 Dec 2026 (moved here, not rewritten)",
+        "docs/conformational-shift.md -- what the feature is and the four things it is not"
+      ],
+      "min_hits": 1,
+      "chars": 4924,
+      "listed": false
+    },
+    {
+      "name": "tool-manuals-switch-reference",
+      "description": "The long form of the tool descriptions for coupling_plan, metal_site, place_ion, stereochemistry and switch_evidence as they stood on 19 Dec 2026, and for compare_states as it stood on 24 Dec 2026. Word for word, moved here and not rewritten.",
+      "triggers": [],
+      "tools": [
+        "compare_states",
+        "coupling_plan",
+        "metal_site",
+        "place_ion",
+        "stereochemistry",
+        "switch_evidence"
+      ],
+      "evidence": [
+        "proteincad/agent_tools.py as it stood on 19 and 24 Dec 2026 (moved here, not rewritten)"
+      ],
+      "min_hits": 1,
+      "chars": 15905,
+      "listed": false
+    },
+    {
+      "name": "two-state-sequence-design",
+      "description": "One protein, two shapes: `fold_design` with `states` and weights (a weight is an objective, not a preference), `preference.realized`, why a typed rotation is not a state, sampling the second state, the architecture check.",
+      "triggers": [
+        "two states",
+        "second state",
+        "open state",
+        "closed state",
+        "state weight",
+        "negative weight",
+        "preference",
+        "partial diffusion",
+        "partialt",
+        "group rotation",
+        "group distance",
+        "guiding potential",
+        "architecture check",
+        "one sequence for both",
+        "open or closed",
+        "open and closed",
+        "open form",
+        "closed form",
+        "two folds",
+        "two different folds",
+        "two conformations",
+        "fold switch",
+        "bistable",
+        "metamorphic",
+        "changes shape",
+        "change shape",
+        "shape depends",
+        "conformational change",
+        "allosteric"
+      ],
+      "tools": [
+        "fold_design",
+        "submit_design",
+        "compare_states",
+        "measure_structure",
+        "normal_modes",
+        "residue_geometry",
+        "merge_structures",
+        "place",
+        "load_skill"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (distilled, long form in the reference)",
+        "owner chat 2026-11-29",
+        "owner chat 2026-11-30",
+        "campaigns/rotary-motor brief (a weight is an objective, not a preference)",
+        "calcium-hinge campaign 28-29 Nov: 6 of 6 kept designs failed architecture"
+      ],
+      "min_hits": 1,
+      "chars": 6543,
+      "listed": true
+    },
+    {
+      "name": "two-state-sequence-design-reference",
+      "description": "The long form of two-state-sequence-design: weights and preference measured, why a typed rotation is not a state, sampling a second state, the architecture check.",
+      "triggers": [],
+      "tools": [
+        "compare_states",
+        "fold_design",
+        "measure_structure",
+        "merge_structures",
+        "normal_modes",
+        "place",
+        "residue_geometry",
+        "submit_design"
+      ],
+      "evidence": [
+        "web/agent-instructions.md as it stood on 19 Dec 2026 (moved here, not rewritten)",
+        "owner chat 2026-11-29",
+        "owner chat 2026-11-30",
+        "campaigns/rotary-motor brief (a weight is an objective, not a preference)"
+      ],
+      "min_hits": 1,
+      "chars": 13208,
+      "listed": false
+    }
+  ]
+}

@@ -94,6 +94,7 @@ class FakeProvider:
         self.requests: list[dict] = []
         self.turn = 0
         self.fail_next_thread = False
+        self.holding = threading.Event()    # set once a held reply is being waited on
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.server.provider = self
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -120,6 +121,12 @@ class FakeProvider:
         else:
             turn = self.script[self.turn]
         self.turn += 1
+        # A reply that does not come until the test says so: the model call a
+        # campaign is stalled in, which is the moment Stop and Delete are for.
+        hold = turn.get("hold")
+        if hold is not None:
+            self.holding.set()
+            hold.wait(timeout=30)
 
         output = []
         if turn.get("calls"):
@@ -140,7 +147,8 @@ class FakeProvider:
             "status": turn.get("status", "completed"),
             "incomplete_details": turn.get("incomplete_details"),
             "output": output,
-            "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+            "usage": {"input_tokens": turn.get("input", 100), "output_tokens": 20,
+                      "total_tokens": turn.get("input", 100) + 20,
                       "input_tokens_details": {"cached_tokens": 10},
                       "output_tokens_details": {"reasoning_tokens": 5}},
         }
@@ -528,11 +536,12 @@ class FakeClaude:
             send("message_stop")
         return "".join(out)
 
-    def model(self, name: str = "claude-opus-5-5"):
+    def model(self, name: str = "claude-opus-5-5", web_fetch: bool = False):
         from proteincad import llm
 
         settings = llm.Settings.from_env(name)
         settings.base_url = self.base_url
+        settings.web_fetch = web_fetch
         return llm.AnthropicModel(settings, key="sk-ant-test")
 
     def stop(self):
@@ -670,6 +679,53 @@ def test_claude():
         check("and is never sent what only newer models take",
               "fallbacks" not in fake.requests[0]
               and "anthropic-beta" not in fake.headers[0])
+    finally:
+        fake.stop()
+
+    # The web tools, newer first. A refusal costs the newer type, never the capability.
+    fake = FakeClaude([{"content": [{"type": "text", "text": "ok"}]}] * 2)
+    try:
+        fake.model().respond(instructions="I", tools=tools, items=ask)
+        kinds = [t.get("type") for t in fake.requests[0]["tools"]
+                 if str(t.get("type", "")).startswith("web_")]
+        check("search is asked for by its current type, and fetching is off unless asked for",
+              kinds == [llm.WEB_SEARCH], str(kinds))
+        check("a page costs its length in input tokens on every later turn, so the default "
+              "is the cheap one", not llm.Settings().web_fetch)
+        fake.model(web_fetch=True).respond(instructions="I", tools=tools, items=ask)
+        wanted = [t for t in fake.requests[1]["tools"]
+                  if str(t.get("type", "")).startswith("web_")]
+        check("asked for, fetch uses its current type",
+              [t["type"] for t in wanted] == [llm.WEB_SEARCH, llm.WEB_FETCH],
+              str([t["type"] for t in wanted]))
+        fetch = wanted[-1]
+        check("and is capped: fetches per request, and tokens of any one page",
+              fetch.get("max_uses") == llm.WEB_FETCH_MAX_USES
+              and fetch.get("max_content_tokens") == llm.WEB_FETCH_MAX_TOKENS
+              and 0 < fetch["max_content_tokens"] <= 8000, json.dumps(fetch))
+    finally:
+        fake.stop()
+    fake = FakeClaude([
+        (400, "tools.58: Input tag 'web_search_20260318' found using 'type' does not match "
+              "any of the expected tags"),
+        (400, "tools.59.web_fetch_20260318: this tool is not available for this model"),
+        {"content": [{"type": "text", "text": "ok"}]},
+    ])
+    try:
+        model = fake.model(web_fetch=True)
+        reply = model.respond(instructions="I", tools=tools, items=ask)
+        kinds = [t.get("type") for t in fake.requests[-1]["tools"]
+                 if str(t.get("type", "")).startswith("web_")]
+        check("a model that refuses the newer search is moved to the older, not left without",
+              reply["text"] == "ok" and kinds == [llm.WEB_SEARCH_BASIC], str(kinds))
+        check("and one that refuses fetching loses only that",
+              llm.WEB_FETCH not in kinds
+              and model.settings.dropped == ["web_search_dynamic", "web_fetch"],
+              str(model.settings.dropped))
+        model.respond(instructions="I", tools=tools, items=ask)
+        again = [t.get("type") for t in fake.requests[-1]["tools"]
+                 if str(t.get("type", "")).startswith("web_")]
+        check("and is not asked for them again", again == [llm.WEB_SEARCH_BASIC], str(again))
     finally:
         fake.stop()
 
@@ -1284,11 +1340,19 @@ def test_headless():
     from proteincad import landscape
     from proteincad import stereo as stereo_backends
 
+    # The ABSENT state, whatever this machine has: naming a directory makes the lookup
+    # use only that directory, so an installed reduce/probe on PATH cannot leak in.
+    # The installed state is the block after this one and tools/check_molprobity.py.
+    from proteincad import geometry as geometry_backend
+    _no_molprobity = tempfile.mkdtemp()
+    os.environ[stereo_backends.MOLPROBITY_DIR_ENV] = _no_molprobity
+    os.environ[geometry_backend.CCTBX_DIR_ENV] = _no_molprobity       # an empty venv directory
     _rows = stereo_backends.backends()
-    check("both canonical backends are reported absent, each with its own command",
-          [row["id"] for row in _rows] == ["probe", "rosetta"]
+    check("all three canonical backends are reported absent, each with its own command",
+          [row["id"] for row in _rows] == ["probe", "cctbx", "rosetta"]
           and not any(row["available"] for row in _rows)
-          and _rows[1]["how_to_install"] == "python3 -m proteincad.landscape setup-rosetta",
+          and _rows[1]["how_to_install"].startswith("sh tools/cctbx_validate/install.sh")
+          and _rows[2]["how_to_install"] == "python3 -m proteincad.landscape setup-rosetta",
           str([(row["id"], row["available"]) for row in _rows]))
     check("and neither has ever run here, which the rows say rather than imply",
           all(row["has_ever_run_here"] is False for row in _rows))
@@ -1296,6 +1360,13 @@ def test_headless():
           stereo_backends.clashscore("")["available"] is False
           and "clashscore" not in stereo_backends.clashscore(""),
           str(stereo_backends.clashscore("").get("why", ""))[:60])
+    check("the geometry backend refuses by name too, with no percentage at all",
+          geometry_backend.geometry("")["available"] is False
+          and "ramachandran" not in geometry_backend.geometry("")
+          and "install.sh" in geometry_backend.geometry("")["why"])
+    del os.environ[stereo_backends.MOLPROBITY_DIR_ENV]
+    del os.environ[geometry_backend.CCTBX_DIR_ENV]
+    shutil.rmtree(_no_molprobity, ignore_errors=True)
     check("the Rosetta backend refuses with the same answer the landscape gives",
           stereo_backends.rosetta_report("")["available"] is False
           and landscape.pyrosetta_ready()[0] is False
@@ -1318,7 +1389,7 @@ def test_headless():
           _strain.get("buried_unsatisfied_polars", {}).get("at_the_interface", {})
           .get("buried_by_the_closure", 0) > 0, _strain_why)
     check("the backends the Python side asked come back in the reply, still absent",
-          [row["id"] for row in _strain.get("backends", [])] == ["probe", "rosetta"]
+          [row["id"] for row in _strain.get("backends", [])] == ["probe", "cctbx", "rosetta"]
           and not any(row["available"] for row in _strain.get("backends", [])),
           _strain_why)
     # No FIELD is one of those, which is the claim. The words themselves appear
@@ -1330,6 +1401,103 @@ def test_headless():
           and "outlier" not in str(list(_strain.get("torsions", {}).keys()))
           and "NO CLASHSCORE" in (_strain.get("not_computed") or [""])[0],
           _strain_why)
+
+    # The PRESENT state, end to end, through the REAL tool: `agent_tools.run_tool` asks the
+    # backend and hands its rows to the core in node. A stand-in `reduce` and `probe` sit
+    # where the install goes; the real pair against wwPDB is tools/check_molprobity.py --run.
+    class _OneFile:
+        """The part of a campaign `stereochemistry` touches: one named structure."""
+        def __init__(self, name, text):
+            self.name, self.text = name, text
+
+        def file_path(self, name):
+            class _Path:
+                def is_file(inner, outer=self):
+                    return name == outer.name
+            return _Path()
+
+        def read_file(self, name):
+            return self.text
+
+        def list_files(self):
+            return [{"name": self.name}]
+
+    from proteincad import agent_tools
+    _mp_root = Path(tempfile.mkdtemp())
+    (_mp_root / "bin").mkdir()
+    for _tool_name, _tool_body in (
+            ("reduce", '#!/bin/sh\ncase "$1" in -version) echo reduce.stand-in; exit 0;; esac\ncat\n'),
+            ("probe", '#!/bin/sh\ncase "$1" in -version) echo probe.stand-in; exit 0;; esac\n'
+                      'case " $* " in *" -DUMPATOMINFO "*) echo "atoms selected: 1000"; exit 0;; esac\n'
+                      "printf ':1->2:bo: A   5 ASP  OD1: A  90 ASP  OD2:3:-0.70:-0.70:0:0:0:0:0:O:O:0:0:0:1:1\\n'\n")):
+        (_mp_root / "bin" / _tool_name).write_text(_tool_body)
+        (_mp_root / "bin" / _tool_name).chmod(0o755)
+    os.environ[stereo_backends.MOLPROBITY_DIR_ENV] = str(_mp_root)
+    os.environ[geometry_backend.CCTBX_DIR_ENV] = str(_mp_root / "no-cctbx")
+    _ctx = agent_tools.ToolContext(config=None, jobs=None, scans=None,
+                                   campaign=_OneFile("cam.pdb", _cam))
+    _stereo_args = {"file": "cam.pdb", "interface": {"between": "resi 1-75", "and": "resi 82-146"}}
+    _present, _present_why = _tried(lambda: agent_tools.run_tool(_ctx, "stereochemistry", _stereo_args))
+
+    # And with the cctbx row answering too: a stand-in venv and a stand-in validator that
+    # prints what the real one prints (shape read from the real reply on 1CLL).
+    _fake_venv = _mp_root / "venv"
+    (_fake_venv / "bin").mkdir(parents=True)
+    (_fake_venv / "bin" / "python").write_text("")
+    _fake_validator = _mp_root / "validate.py"
+    _fake_validator.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "score = {'value': 2.5, 'clashscore': float(args[args.index('--clashscore') + 1]),"
+        " 'rota_out_pct': 3.0, 'rama_fav_pct': 97.0, 'formula': 'f'} if '--clashscore' in args else None\n"
+        "print(json.dumps({'tool': 'cctbx-mmtbx', 'cctbx_version': 'stand-in',"
+        " 'input': {'n_models': 1, 'n_atoms': 9, 'protein_backbone_only': False},"
+        " 'ramachandran': {'status': 'ok', 'n_total': 100, 'n_outliers': 2, 'percent_outliers': 2.0,"
+        " 'percent_favored': 96.0, 'residues': [{'chain': 'A', 'resseq': '5', 'icode': '', 'resname': 'ASP',"
+        " 'eval': 'OUTLIER', 'class': 'General', 'phi': 60.0, 'psi': -120.0, 'score_pct': 0.01}]},"
+        " 'rotamer': {'status': 'ok', 'n_total': 80, 'n_outliers': 3, 'percent_outliers': 3.75,"
+        " 'residues': []}, 'cbeta': {'status': 'ok', 'n_total': 90, 'n_outliers': 1,"
+        " 'percent_outliers': 1.1, 'residues': []}, 'omega': {'status': 'ok'},"
+        " 'geometry': {'bonds': {'rmsz': 0.9, 'outliers': []}, 'angles': {'rmsz': 1.1, 'outliers': []},"
+        " 'chirality': {'n_inverted': 0}}, 'molprobity_score': score,"
+        " 'not_covered': ['clashscore (needs reduce+probe)', 'density fit']}))\n")
+    os.environ[geometry_backend.CCTBX_DIR_ENV] = str(_fake_venv)
+    os.environ[geometry_backend.VALIDATOR_ENV] = str(_fake_validator)
+    _both, _both_why = _tried(lambda: agent_tools.run_tool(_ctx, "stereochemistry", _stereo_args))
+    del os.environ[geometry_backend.VALIDATOR_ENV]
+    del os.environ[geometry_backend.CCTBX_DIR_ENV]
+    del os.environ[stereo_backends.MOLPROBITY_DIR_ENV]
+    shutil.rmtree(_mp_root, ignore_errors=True)
+    _probe_row = next((r for r in _present.get("backends", []) if r.get("id") == "probe"), {})
+    check("with the backend present the probe row carries its number into the reply",
+          _probe_row.get("clashscore") == 1.0 and _probe_row.get("bad_overlaps") == 1 and _probe_row.get("atoms") == 1000
+          and _probe_row.get("available") is True, _present_why or str(_probe_row)[:80])
+    check("and the verdict says the canonical number came from probe",
+          "Canonical numbers came from probe" in _present.get("verdict", ""), _present_why)
+    _first_gap = (_present.get("not_computed") or [""])[0]
+    check("and no longer says NO CLASHSCORE, while still denying Ramachandran, rotamer and the score",
+          "NO CLASHSCORE" not in _first_gap and "STILL no Ramachandran" in _first_gap
+          and "MolProbity score" in _first_gap, _first_gap[:70])
+    check("the heavy-atom overlaps stay labelled as the different quantity they are",
+          "Not a clashscore" in _present.get("verdict", "")
+          and _present.get("overlaps", {}).get("count", 0) > 0, _present_why)
+    _cctbx_row = next((r for r in _both.get("backends", []) if r.get("id") == "cctbx"), {})
+    _probe_both = next((r for r in _both.get("backends", []) if r.get("id") == "probe"), {})
+    check("with the cctbx row answering, its percentages come through the real tool",
+          _cctbx_row.get("ran") is True and _cctbx_row.get("ramachandran", {}).get("n_outliers") == 2
+          and _cctbx_row["ramachandran"]["worst"][0]["residue"] == "A 5 ASP"
+          and _cctbx_row.get("rotamer", {}).get("percent_outliers") == 3.75, _both_why)
+    check("the overall score uses the clashscore the probe row computed, nothing else",
+          _cctbx_row.get("molprobity_score", {}).get("clashscore") == _probe_both.get("clashscore")
+          and _cctbx_row.get("molprobity_score", {}).get("value") == 2.5, _both_why)
+    check("and the stale `clashscore (needs reduce+probe)` line is dropped when probe answered",
+          not any(str(item).startswith("clashscore") for item in _cctbx_row.get("not_covered", []))
+          and "density fit" in _cctbx_row.get("not_covered", []))
+    check("the reply says both answered, and the verdict reports what cctbx found",
+          _both.get("not_computed", [""])[0].startswith("The clashscore (`probe`) and the Ramachandran")
+          and "From `cctbx`: 2 Ramachandran outlier(s)" in _both.get("verdict", ""), _both_why)
+    check("a local path never reaches the reply",
+          "/Users/" not in json.dumps(_both) and "input_path" not in json.dumps(_both))
 
     _placer, _placer_why = _tried(lambda: validate_spec(build_placer_spec_for_text(
         _holo, "holo.pdb", {"predictLigand": ["CA"]},
@@ -1751,6 +1919,30 @@ def test_panel_is_mounted():
     check("the page and the API agree on how large an object may be",
           re.search(r"MAX_OBJECT_BYTES\s*=\s*25\s*\*\s*1024\s*\*\s*1024", sync_js)
           and re.search(r"MAX_OBJECT_BYTES\s*=\s*25\s*\*\s*1024\s*\*\s*1024", api_py))
+    # A GPU that is closed to the account has to be closed in the page too, or the
+    # Run button invites a click that is certain to be refused. By shape, because
+    # the page cannot be loaded in node (it imports three.js): the central gate
+    # says it first, and every control that would start or feed the machine goes
+    # through the one helper that knows.
+    app_js = (ROOT / "web" / "src" / "app.js").read_text()
+    gate = app_js[app_js.index("  runBlockers("):]
+    gate = gate[:gate.index("\n  }\n")]
+    check("runBlockers answers 'closed' before it looks at the machine",
+          "quota.closed" in gate and gate.index("quota.closed") < gate.index("machineReach"))
+    design_js = (ROOT / "web" / "src" / "ui" / "design.js").read_text()
+    blocked = design_js[design_js.index("function blockedBecause("):]
+    blocked = blocked[:blocked.index("\n}\n")]
+    check("and the sentence for a blocked Run puts it first, in the server's words",
+          "'closed'" in blocked and blocked.index("'closed'") < blocked.index("'unreachable'")
+          and "closed.message" in blocked)
+    loose = [line.strip() for line in design_js.splitlines()
+             if re.search(r"(start|cpuStart|retireButton|cpuRetireButton|gpuPicker|cpuPicker)"
+                          r"\.disabled = .*!!trouble", line)]
+    check("no start, retire or picker control is held by `trouble` alone",
+          not loose, "; ".join(loose))
+    check("the server's wording is the page's wording: one copy of the notice",
+          "not open to the public yet" not in app_js
+          and design_js.count("not open to the public yet") <= 2)
     schema_text = (ROOT / "web" / "agent-tools.json").read_text()
     check("and no tool is offered that reads or writes a key",
           not re.search(r"account/keys|\bapi_key\b|\bsave_key\b", schema_text))
@@ -2237,6 +2429,344 @@ def test_stop_check():
           and llm.at_least("none", "") == "none" and llm.at_least("low", "bogus") == "low")
 
 
+def test_repeated_refusals():
+    section("the same refused call is not sent forever")
+    from proteincad import agent as agent_module
+    from proteincad import agent_tools
+
+    missing = {"name": "open_structure", "arguments": {"file": "no-such-file.pdb"}}
+    same = {"name": "open_structure", "arguments": {"file": "no-such-file.pdb"}}
+
+    # 30 Nov: fifteen identical refused submissions, then the turn budget. The
+    # script sends four, and a fifth turn that only exists if a person speaks: it
+    # is the loop's job, not the script's, to have stopped before it.
+    harness = Harness([*[{"calls": [dict(missing)]} for _ in range(4)],
+                       {"text": "Opened 1ubq instead."}])
+    try:
+        campaign = harness.agents.start("open a file that is not there")
+        harness.wait(campaign, seconds=30)
+        state = campaign.state
+        results = [e for e in campaign.events() if e["type"] == "result"]
+        check("the fourth identical refusal stops the campaign for the person",
+              state["status"] == agent_module.BLOCKED
+              and "open_structure" in state["error"] and "4 times" in state["error"],
+              f"{state['status']}: {state['error']}")
+        check("four turns, and the loop stopped there",
+              len(harness.provider.requests) == 4 and state["spent"]["turns"] == 4,
+              f"{len(harness.provider.requests)} requests")
+        check("the first refusal is plain",
+              "repeated" not in results[0]["result"], str(results[0]["result"]))
+        check("the second runs and says it is the second time",
+              results[1]["result"].get("repeated") == agent_module.repeat_note(2),
+              str(results[1]["result"]))
+        check("the third is not run, and says what it was answered before",
+              results[2]["result"].get("repeated") == agent_module.repeat_skipped(3)
+              and results[2]["result"]["error"] == results[0]["result"]["error"],
+              str(results[2]["result"]))
+        check("the fourth says the campaign is stopped",
+              results[3]["result"].get("repeated") == agent_module.repeat_skipped(4)
+              and "stopped for the person" in results[3]["result"]["repeated"])
+        check("every call still has an answer, so the thread stays legal",
+              len([e for e in campaign.events() if e["type"] == "call"]) == len(results) == 4
+              and not state.get("batch"))
+        check("each of them is charged, because the budget counts attempts",
+              state["spent"]["tool_calls"] == 4, str(state["spent"]))
+        check("the model was told, in what it read, not only in the log",
+              any("Not run." in json.dumps(item) for body in harness.provider.requests[3:]
+                  for item in body.get("input", [])))
+
+        # The person says what to do: the count starts again, and the answers
+        # that were owed come with the message.
+        harness.agents.message(campaign, "use 1ubq instead")
+        harness.wait(campaign, seconds=20)
+        check("a person's message clears the count and the campaign carries on",
+              state["status"] == agent_module.IDLE and state["refusals"] == {}
+              and "stuck" not in state, f"{state['status']} {state.get('refusals')}")
+    finally:
+        harness.close()
+
+    # Counted per call, not per run of calls: alternating between two refusals
+    # is still going nowhere, but each is counted on its own.
+    harness = Harness([
+        {"calls": [{"name": "open_structure", "arguments": {"file": "a.pdb"}}]},
+        {"calls": [{"name": "open_structure", "arguments": {"file": "b.pdb"}}]},
+        {"calls": [{"name": "open_structure", "arguments": {"file": "a.pdb"}}]},
+        {"calls": [{"name": "open_structure", "arguments": {"file": "b.pdb"}}]},
+        {"calls": [{"name": "open_structure", "arguments": {"file": "c.pdb"}}]},
+        {"text": "None of them opens."}])
+    try:
+        campaign = harness.agents.start("try three files, two of them twice")
+        harness.wait(campaign, seconds=30)
+        results = [e["result"] for e in campaign.events() if e["type"] == "result"]
+        check("a different file is a different call, and the first of each is plain",
+              campaign.state["status"] == agent_module.IDLE and len(results) == 5
+              and not any("repeated" in results[i] for i in (0, 1, 4)),
+              f"{campaign.state['status']} {[sorted(r) for r in results]}")
+        check("the second time for a file is noted, whatever came between",
+              results[2].get("repeated") == agent_module.repeat_note(2)
+              and results[3].get("repeated") == agent_module.repeat_note(2),
+              str([r.get("repeated") for r in results]))
+    finally:
+        harness.close()
+
+    # A stand-in tool whose answers are scripted, so what it was asked is visible.
+    outcomes: list = []
+
+    @agent_tools.tool("flaky_check", "a stand-in that answers from a script",
+                      {"type": "object", "properties": {}})
+    def _flaky(context, arguments):
+        if outcomes.pop(0) == "refuse":
+            raise agent_tools.ToolError("not yet")
+        return {"ready": True}
+
+    flaky = {"name": "flaky_check", "arguments": {}}
+    try:
+        # A success is a different world: the count for that call is gone.
+        outcomes[:] = ["refuse", "ok", "refuse"]
+        harness = Harness([{"calls": [flaky]}, {"calls": [flaky]}, {"calls": [flaky]},
+                           {"text": "done"}])
+        try:
+            campaign = harness.agents.start("poll something that comes and goes")
+            harness.wait(campaign, seconds=20)
+            results = [e for e in campaign.events() if e["type"] == "result"]
+            check("a success clears the count, so the next refusal is a first one",
+                  len(results) == 3 and "repeated" not in results[2]["result"]
+                  and campaign.state["refusals"][next(iter(campaign.state["refusals"]))]["n"] == 1,
+                  str([r["result"] for r in results]))
+        finally:
+            harness.close()
+
+        # Skipped means not run, even when it would have worked.
+        outcomes[:] = ["refuse", "refuse", "ok"]
+        harness = Harness([{"calls": [flaky]}, {"calls": [flaky]}, {"calls": [flaky]},
+                           {"text": "done"}])
+        try:
+            campaign = harness.agents.start("poll something that is ready on the third try")
+            harness.wait(campaign, seconds=20)
+            results = [e for e in campaign.events() if e["type"] == "result"]
+            check("the third identical refusal is answered without running the tool",
+                  outcomes == ["ok"] and "Not run" in str(results[2]["result"].get("repeated")),
+                  f"{outcomes} {results[2]['result']}")
+        finally:
+            harness.close()
+    finally:
+        agent_tools.TOOLS.pop("flaky_check", None)
+
+    check("a key does not care what order the arguments were written in",
+          agent_module.refusal_key("t", {"a": 1, "b": [2, {"d": 4, "c": 3}]})
+          == agent_module.refusal_key("t", {"b": [2, {"c": 3, "d": 4}], "a": 1})
+          and agent_module.refusal_key("t", {"a": 1}) != agent_module.refusal_key("t", {"a": 2})
+          and agent_module.refusal_key("t", {}) != agent_module.refusal_key("u", {}))
+    check("the table of refusals stays out of the panel's poll",
+          "refusals" not in campaign.to_dict())
+
+
+def _long_log(calls: int = 40) -> list:
+    """An event log the way a long campaign leaves one: calls, answers, notes, a person."""
+    events: list = []
+
+    def add(**event):
+        events.append({"seq": len(events) + 1, "at": 0.0, **event})
+
+    add(type="goal", text="design a real C4 rotor on an axle")
+    for i in range(calls):
+        call_id = f"c{i}"
+        if i == 5:
+            add(type="message", role="user", text="use RFdiffusion3 for the ring, please")
+        refused = i % 7 == 3
+        add(type="call", call_id=call_id, name="measure_structure",
+            arguments={"file": f"ring{i}.pdb", "split": "resi 1-74"}, cost="none")
+        add(type="result", call_id=call_id, name="measure_structure", ok=not refused,
+            result={"error": f"ring{i}.pdb has no chain B to split against; name chains "
+                             "that exist in the file"} if refused else
+            {"separation": 12.5 + i, "verdict": "two bodies", "chains": ["A", "B"],
+             "rows": [{"index": j, "x": 1.5 * j, "label": "residue", "state": "held"}
+                      for j in range(24)], "pdb": f"<{900 + i} characters>",
+             **{f"detail{j}": "a long-ish value for it" for j in range(12)}})
+        if i == 10:
+            add(type="call", call_id="n10", name="record_note",
+                arguments={"kind": "finding", "text": "the rotor needs an axle of 14 A or "
+                                                      "less; C4 fits at radius 21 A and not at 18"},
+                cost="none")
+            add(type="result", call_id="n10", name="record_note", ok=True,
+                result={"recorded": True})
+        if i == 20:
+            add(type="skills", names=["rotary-motor-axle-ring"], text="playbooks loaded",
+                prompt="[proteinCAD, not the person] A playbook: " + "x" * 400)
+    return events
+
+
+def test_compaction():
+    section("a long conversation is folded, and nothing a later turn needs is lost")
+    from proteincad import agent as agent_module
+    from proteincad import compaction, llm
+
+    events = _long_log(40)
+    full = compaction.render(events, 0)
+    line = compaction.plan(events)
+    folded = compaction.render(events, line)
+
+    calls = [i for i in folded if i["type"] == "function_call"]
+    outputs = [i for i in folded if i["type"] == "function_call_output"]
+    text = json.dumps(folded)
+    said = "\n".join(i["content"][0]["text"] for i in folded if i.get("role") == "user")
+    check("the line sits before the ten newest calls",
+          line > 0 and len(calls) == compaction.KEEP_CALLS, f"line {line}, {len(calls)} calls kept")
+    check("every call it shows has exactly one answer, so the request is legal",
+          sorted(c["call_id"] for c in calls) == sorted(o["call_id"] for o in outputs))
+    check("the goal is first, whole, and what the person said is where it was said",
+          folded[0]["content"][0]["text"] == "design a real C4 rotor on an axle"
+          and "use RFdiffusion3 for the ring, please" in said)
+    check("what the person said comes before the work that followed it",
+          said.index("use RFdiffusion3") < said.index("Earlier work, compacted"))
+    header = [i for i in folded if compaction.HEADER[:40] in json.dumps(i)]
+    check("the first fold says what it is, once, and says where everything still is",
+          len(header) == 1 and "`read_record`" in header[0]["content"][0]["text"]
+          and "`list_library`" in header[0]["content"][0]["text"])
+    check("an older refusal keeps its words, so it is not sent again",
+          "REFUSED: ring3.pdb has no chain B to split against" in said)
+    check("an older answer keeps its headline numbers",
+          "separation=12.5" in said and 'verdict="two bodies"' in said
+          and "rows=[24]" in said, said[:600])
+    check("a note is kept whole, and the call that wrote it adds no line of its own",
+          "NOTE (finding): the rotor needs an axle of 14 A or less; C4 fits at radius 21 A "
+          "and not at 18" in said and "record_note {" not in said)
+    check("the newest calls are exactly what they were",
+          all(json.dumps(i) in json.dumps(full) for i in calls + outputs))
+    check("the folded conversation is far smaller, by the same measure",
+          compaction.size(folded) < 0.5 * compaction.size(full),
+          f"{compaction.size(full)} -> {compaction.size(folded)} tokens")
+    check("it is the same text every time, and extends rather than changes",
+          folded == compaction.render(events, line)
+          and compaction.render(events + [dict(events[-1], seq=len(events) + 1)], line)[:len(folded) - 1]
+          == folded[:len(folded) - 1])
+    check("answers not yet sent go in whole, whatever the log kept",
+          "THE WHOLE ANSWER" in json.dumps(compaction.render(
+              events, line, {"c39": "THE WHOLE ANSWER"})))
+    check("a playbook older than the newest two is a pointer, not its body",
+          "playbooks loaded earlier" not in text or "x" * 400 not in text)
+
+    # Very long: only the newest lines get their full width.
+    long_events = _long_log(160)
+    long_line = compaction.plan(long_events)
+    long_said = [i["content"][0]["text"] for i in compaction.render(long_events, long_line)
+                 if i.get("role") == "user" and "measure_structure" in i["content"][0]["text"]]
+    rows = [r for block in long_said for r in block.split("\n") if r[:1].isdigit()]
+    check("in a very long campaign the oldest lines are terse, so the fold cannot grow without end",
+          len(rows) > 100 and all(len(r) <= compaction.TERSE_CHARS + 70
+                                  for r in rows[:len(rows) - compaction.FULL_LINES])
+          and any(len(r) > compaction.TERSE_CHARS + 70 for r in rows[-compaction.FULL_LINES:]),
+          f"{len(rows)} lines, longest old {max(len(r) for r in rows[:-compaction.FULL_LINES])}")
+
+    # Legal for the other provider too.
+    messages = llm.to_messages(folded)
+    roles = [m["role"] for m in messages]
+    check("the Messages API gets alternating roles and every tool_use answered",
+          all(a != b for a, b in zip(roles, roles[1:]))
+          and {b["id"] for m in messages for b in m["content"] if b.get("type") == "tool_use"}
+          == {b["tool_use_id"] for m in messages for b in m["content"]
+              if b.get("type") == "tool_result"})
+
+    check("too little older work is left alone",
+          compaction.plan(_long_log(12)) == 0)
+    check("the line only moves forward",
+          compaction.plan(events, through=line) == 0 or compaction.plan(events, through=line) > line)
+
+    # When.
+    hard = compaction.HARD_TOKENS
+    soft = compaction.soft_limit(hard)
+    check("a short conversation is never compacted",
+          not compaction.due(soft - 1, 9999, hard))
+    check("a middling one is, once the cache has gone cold, and not before",
+          compaction.due(soft + 1, compaction.COLD_SECONDS, hard)
+          and not compaction.due(soft + 1, compaction.COLD_SECONDS - 1, hard))
+    check("a long one is, whatever the clock says",
+          compaction.due(hard, 0, hard))
+    os.environ["PROTEINCAD_AGENT_COMPACT_AT"] = "0"
+    try:
+        check("and it can be switched off", compaction.hard_limit() == 0
+              and not compaction.enabled())
+    finally:
+        del os.environ["PROTEINCAD_AGENT_COMPACT_AT"]
+    os.environ["PROTEINCAD_AGENT_COMPACT_AT"] = "60000"
+    try:
+        check("or given another limit", compaction.hard_limit() == 60000)
+    finally:
+        del os.environ["PROTEINCAD_AGENT_COMPACT_AT"]
+
+    # The loop: a conversation that has outgrown the limit is folded before the
+    # turn that would have read it, and the turn after is a new thread.
+    look = {"name": "list_library", "arguments": {}}
+    harness = Harness([*[{"calls": [look], "input": 200_000} for _ in range(16)],
+                       {"calls": [look], "input": 30_000}, {"text": "Done.", "input": 30_000}])
+    try:
+        campaign = harness.agents.start("a long piece of work")
+        harness.wait(campaign, seconds=60)
+        state = campaign.state
+        compacted = [e for e in campaign.events() if e["type"] == "compacted"]
+        check("a conversation that outgrew the limit is compacted once, and the record says so",
+              len(compacted) == 1 and state["compaction"]["through"] == compacted[0]["through"]
+              and "compacted the conversation" in compacted[0]["text"],
+              f"{len(compacted)} compactions, {state['status']}")
+        requests = harness.provider.requests
+        at = next((i for i, body in enumerate(requests) if not body.get("previous_response_id")
+                   and i > 0), None)
+        check("the turn after it is a new thread, not a continuation of the long one",
+              at == 16, f"new thread at request {at} of {len(requests)}")
+        check("and the panel is told how many times, without the log",
+              campaign.to_dict()["compaction"]["times"] == 1)
+        sent = json.dumps(requests[at].get("input", []))
+        check("and what it sends is the fold, with the newest answers whole",
+              compaction.HEADER[:60] in sent and sent.count('"function_call"')
+              == compaction.KEEP_CALLS, f"{sent.count('function_call')}")
+        check("the campaign finished normally on the new thread",
+              state["status"] == agent_module.IDLE)
+        check("the figures it recorded are the model's, less the fixed part",
+              compacted[0]["before"] > 100_000 and compacted[0]["after"] < 0.5 * compacted[0]["before"],
+              f"{compacted[0]['before']} -> {compacted[0]['after']}")
+
+        # Warm and middling: left alone. Cold and middling: folded.
+        agent = agent_module.Agent(campaign, harness.context, harness.agents.model)
+        for i in range(30):                       # enough older calls to be worth it
+            campaign.append({"type": "call", "call_id": f"x{i}", "name": "list_library",
+                             "arguments": {}, "cost": "none"})
+            campaign.append({"type": "result", "call_id": f"x{i}", "name": "list_library",
+                             "ok": True, "result": {"files": ["a.pdb"] * 40, "note": "n" * 800}})
+        floor = agent._static_tokens()
+        state["response_id"] = "resp_x"
+        state["compaction"] = {"through": 0}
+        state["last_input"] = floor + compaction.soft_limit(compaction.HARD_TOKENS) + 5_000
+        state["last_turn_at"] = time.time()
+        before = len([e for e in campaign.events() if e["type"] == "compacted"])
+        agent._maybe_compact()
+        check("a middling conversation on a warm cache is left alone",
+              len([e for e in campaign.events() if e["type"] == "compacted"]) == before
+              and state["response_id"] == "resp_x")
+        state["last_turn_at"] = time.time() - 2 * compaction.COLD_SECONDS
+        agent._maybe_compact()
+        check("the same one on a cold cache is folded, and the thread is dropped",
+              len([e for e in campaign.events() if e["type"] == "compacted"]) == before + 1
+              and state["response_id"] == "")
+        check("the fixed part is a few tens of thousands of tokens, not a guess of zero",
+              20_000 < floor < 120_000, str(floor))
+    finally:
+        harness.close()
+
+    # Off: nothing is folded however long it gets.
+    os.environ["PROTEINCAD_AGENT_COMPACT_AT"] = "off"
+    harness = Harness([*[{"calls": [look], "input": 200_000} for _ in range(20)],
+                       {"text": "Done."}])
+    try:
+        campaign = harness.agents.start("a long piece of work, with compaction off")
+        harness.wait(campaign, seconds=60)
+        check("switched off, a long campaign is never compacted",
+              not [e for e in campaign.events() if e["type"] == "compacted"]
+              and all(body.get("previous_response_id") for body in harness.provider.requests[1:]))
+    finally:
+        harness.close()
+        del os.environ["PROTEINCAD_AGENT_COMPACT_AT"]
+
+
 def test_approval_runs_it():
     section("approving it")
     from proteincad.agent import BLOCKED, IDLE
@@ -2298,6 +2828,1004 @@ def test_auto_approve():
                   if e["type"] == "call"))
     finally:
         harness.close()
+
+
+def test_relax_tools():
+    """`relax_structure` and `structure_energy`: the ten-minute request, and the refusals before it.
+
+    The owner's rule (20 Dec 2026): a run on this laptop that would take over ten minutes is a
+    request the person accepts or rejects, never a silent run and never a flat refusal, and a
+    campaign told "do not ask me" does not accept it for them. Everything runs against a
+    stand-in for the `simulations` repository (tools/assay_stand_in.py): no OpenMM here.
+    """
+    section("relax and energy: the ten-minute request")
+    from unittest import mock
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    from assay_stand_in import make_repo, pdb_with
+    from proteincad import agent_tools, assay_bridge, mcp
+    from proteincad.agent import BLOCKED, IDLE
+    from proteincad.agent_tools import NeedsApproval, ToolError
+
+    base = Path(tempfile.mkdtemp(prefix="relax-tools-"))
+    repo = make_repo(base / "simulations")
+    log = base / "calls.jsonl"
+    names = (assay_bridge.ASSAY_ENV, "STANDIN_LOG", "STANDIN_MODE")
+    saved = {key: os.environ.get(key) for key in names}
+    os.environ.update({assay_bridge.ASSAY_ENV: str(repo), "STANDIN_LOG": str(log),
+                       "STANDIN_MODE": "ok"})
+
+    def calls():
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def reset():
+        if log.exists():
+            log.unlink()
+
+    harness = Harness([{"text": "idle"}])
+    try:
+        campaign = harness.agents.start("exercise the relax tools")
+        harness.wait(campaign, seconds=30)
+        approved: set = set()
+        context = agent_tools.ToolContext(
+            config=harness.context.config, jobs=harness.context.jobs,
+            scans=harness.context.scans, campaign=campaign,
+            approved=approved, note=campaign.add_note)
+        campaign.write_file("small.pdb", pdb_with(400))
+        campaign.write_file("huge.pdb", pdb_with(4400))
+        campaign.write_file("water.pdb", "HETATM    1  O   HOH A   1       0.0 0.0 0.0  1.00 10.00           O\nEND\n")
+
+        def outcome(tool, arguments):
+            """How a call ends: ran, asked, or was refused (with the sentence)."""
+            try:
+                agent_tools.run_tool(context, tool, arguments)
+            except NeedsApproval as gate:
+                return "asked", gate.why
+            except ToolError as error:
+                return "refused", str(error)
+            return "ran", ""
+
+        section("what the two tools are")
+        longs = {name for name, entry in agent_tools.TOOLS.items() if entry["cost"] == "long"}
+        check("exactly these two tools are the long kind", longs == {"relax_structure", "structure_energy"},
+              str(sorted(longs)))
+        relax = agent_tools.TOOLS["relax_structure"]["parameters"]
+        energy = agent_tools.TOOLS["structure_energy"]["parameters"]
+        check("both need only a file", relax["required"] == ["file"] and energy["required"] == ["file"])
+        check("the restraint is one of the four that were run",
+              relax["properties"]["restrain"]["enum"] == ["none", "ca", "backbone", "heavy"])
+        offered = set(relax["properties"]) | set(energy["properties"])
+        check("platform, water, force field and hydrogens are not Bob's to choose: only that mix has run",
+              not offered & {"platform", "water", "forcefield", "hydrogens", "chains", "temperature"},
+              str(sorted(offered)))
+        check("a structure energy has no restraint to choose", "restrain" not in energy["properties"])
+        check("neither description calls it Rosetta's number",
+              all("NOT Rosetta" in agent_tools.TOOLS[n]["description"] for n in agent_tools.ASSAY_TOOLS))
+        check("both name the playbook that reads the answer",
+              all("Playbook `relax-and-energy`" in agent_tools.TOOLS[n]["description"]
+                  for n in agent_tools.ASSAY_TOOLS))
+
+        section("a short run needs no click")
+        reset()
+        check("a 400-atom relax is free of approval", agent_tools.cost_of(
+            context, "relax_structure", {"file": "small.pdb"}) == "none")
+        got = agent_tools.run_tool(context, "relax_structure", {"file": "small.pdb"})
+        check("it ran, once, and wrote the relaxed copy to the workspace",
+              len(calls()) == 1 and got["file"] == "small-relaxed.pdb"
+              and "made by the stand-in" in campaign.read_file("small-relaxed.pdb"), str(got.get("file")))
+        check("the reply does not carry the structure text back to the model", "pdb" not in got)
+        check("it says what the numbers are and are not", "Rosetta" in got["reading"]
+              and "DIFFERENCE" in got["reading"])
+        check("and what was judged and what was dropped", got["judged"] == "pass" and got["findings"])
+        check("heavy is the restraint when none is named",
+              "restrain=heavy" in " ".join(calls()[0]["argv"]), str(calls()[0]["argv"]))
+        check("a short run is limited to ten minutes", got["limit_minutes"] == 10.0)
+        reset()
+        scored = agent_tools.run_tool(context, "structure_energy", {"file": "small.pdb"})
+        check("an energy runs unasked too, and moves nothing", scored["file"] == "small.pdb"
+              and "pdb" not in scored and "openmm.energy" in " ".join(calls()[0]["argv"]))
+        check("and carries the same reading", "Rosetta" in scored["reading"])
+        check("a copy cannot replace its source", "replaced its source" in outcome(
+            "relax_structure", {"file": "small.pdb", "name": "small.pdb"})[1])
+
+        section("a long run is a request")
+        reset()
+        check("a 9,000-atom structure is the long kind",
+              agent_tools.cost_of(context, "relax_structure", {"file": "huge.pdb"}) == "long")
+        kind, why = outcome("relax_structure", {"file": "huge.pdb"})
+        check("it stops for the person, and nothing ran", kind == "asked" and calls() == [], kind)
+        check("the request says it is THIS computer, and not AWS", "THIS computer" in why and "not on AWS" in why, why[:100])
+        check("it gives the estimate and the atoms", re.search(r"estimated \d+(\.\d+)? minutes for [\d,]+ atoms", why), why[:160])
+        check("it gives the limit, an hour, and says a stopped run returns nothing",
+              "60 minutes" in why and "nothing is returned" in why, why[-200:])
+        check("it says this size was not measured, so the estimate is a guess", "not measured" in why)
+        check("a single-point energy of the same file is cheap enough not to ask",
+              agent_tools.cost_of(context, "structure_energy", {"file": "huge.pdb"}) == "none")
+        kind, why = outcome("structure_energy", {"file": "huge.pdb", "max_minutes": 30})
+        check("but it asks the same way when given more than ten minutes, and says it scores",
+              kind == "asked" and "scores huge.pdb" in why and "30 minutes" in why, f"{kind}: {why[:80]}")
+        check("and nothing ran for either", calls() == [])
+        seen = []
+        real = assay_bridge._invoke
+
+        def capture(argv, where, limit_seconds):
+            seen.append(limit_seconds)
+            return real(argv, where, limit_seconds)
+
+        approved.add(agent_tools.approval_key("relax_structure", {"file": "huge.pdb"}))
+        with mock.patch.object(assay_bridge, "_invoke", capture):
+            done = agent_tools.run_tool(context, "relax_structure", {"file": "huge.pdb"})
+        check("once approved it runs, with the hour as its limit", len(calls()) == 1 and seen == [3600.0], str(seen))
+        check("and the approval covered that request only",
+              outcome("relax_structure", {"file": "huge.pdb", "max_minutes": 60})[0] == "asked")
+        approved.clear()
+
+        reset()
+        check("asking for more than ten minutes makes even a small one a request",
+              agent_tools.cost_of(context, "relax_structure", {"file": "small.pdb", "max_minutes": 30}) == "long")
+        kind, why = outcome("relax_structure", {"file": "small.pdb", "max_minutes": 30})
+        check("which says the limit asked for, and that this size was measured",
+              kind == "asked" and "30 minutes" in why and "has been measured" in why, why[-160:])
+        check("ten minutes or less is not", agent_tools.cost_of(
+            context, "relax_structure", {"file": "small.pdb", "max_minutes": 10}) == "none"
+              and agent_tools.cost_of(context, "relax_structure",
+                                      {"file": "small.pdb", "max_minutes": 5}) == "none")
+        seen.clear()
+        with mock.patch.object(assay_bridge, "_invoke", capture):
+            agent_tools.run_tool(context, "relax_structure", {"file": "small.pdb", "max_minutes": 5})
+        check("and its limit is what was asked", seen == [300.0], str(seen))
+
+        section("refused before anyone is asked")
+        reset()
+        for label, tool, arguments, needle in (
+                ("a missing file", "relax_structure", {"file": "nope.pdb"}, "no structure called"),
+                ("a file with no polymer in it", "relax_structure", {"file": "water.pdb"}, "no polymer atoms"),
+                ("a limit below the estimate", "relax_structure",
+                 {"file": "huge.pdb", "max_minutes": 20}, "more than the 20 you allowed"),
+                ("a limit over an hour", "relax_structure", {"file": "small.pdb", "max_minutes": 61}, "from 1 to 60"),
+                ("a limit under a minute", "relax_structure", {"file": "small.pdb", "max_minutes": 0.5}, "from 1 to 60"),
+                ("a limit that is a string", "relax_structure", {"file": "small.pdb", "max_minutes": "30"}, "from 1 to 60"),
+                ("a limit that is true", "relax_structure", {"file": "small.pdb", "max_minutes": True}, "from 1 to 60"),
+                ("seed 0, which the engine reads as random", "relax_structure", {"file": "small.pdb", "seed": 0}, "whole number"),
+                ("a seed that is true", "structure_energy", {"file": "small.pdb", "seed": True}, "whole number"),
+                ("a seed that is a string", "relax_structure", {"file": "small.pdb", "seed": "1"}, "whole number"),
+                ("a restraint nobody has run", "relax_structure", {"file": "small.pdb", "restrain": "all"}, "restrain"),
+                ("a path as a name", "relax_structure", {"file": "../small.pdb"}, "not a usable file name"),
+                # On a file that would ask, so that being refused AFTER the question is a failure.
+                ("a restraint nobody has run, on a request-sized file", "relax_structure",
+                 {"file": "huge.pdb", "restrain": "all"}, "restrain"),
+                ("seed 0, on a request-sized file", "relax_structure",
+                 {"file": "huge.pdb", "seed": 0}, "whole number"),
+                ("a bool seed, on a request-sized energy", "structure_energy",
+                 {"file": "huge.pdb", "max_minutes": 30, "seed": True}, "whole number")):
+            kind, why = outcome(tool, arguments)
+            check(f"{label} is refused, not asked about", kind == "refused" and needle in why, f"{kind}: {why[:90]}")
+        check("and none of those started anything", calls() == [])
+        # The big one is refused for its limit even though, unlimited, it would have asked.
+        os.environ[assay_bridge.ASSAY_ENV] = str(base / "nowhere")
+        for tool in agent_tools.ASSAY_TOOLS:
+            kind, why = outcome(tool, {"file": "huge.pdb"})
+            check(f"{tool}: no simulations repository is a refusal even for a request-sized run",
+                  kind == "refused" and "simulations" in why and "Nothing is substituted" in why, f"{kind}: {why[:80]}")
+            check(f"{tool}: and the refusal names no folder of this computer",
+                  str(base) not in why and "/Users/" not in why)
+        os.environ[assay_bridge.ASSAY_ENV] = str(repo)
+
+        section("a run that does not finish is an error, never a number")
+        for mode in ("exit1", "exit2", "garbage", "format2"):
+            os.environ["STANDIN_MODE"] = mode
+            kind, why = outcome("relax_structure", {"file": "small.pdb", "name": f"attempt-{mode}.pdb"})
+            check(f"{mode}: refused with a sentence, and no relaxed file was written",
+                  kind == "refused" and len(why) > 20
+                  and not campaign.file_path(f"attempt-{mode}.pdb").is_file(), f"{kind}: {why[:80]}")
+        os.environ["STANDIN_MODE"] = "ok"
+        with mock.patch.object(assay_bridge, "_invoke", side_effect=assay_bridge.AssayError(
+                "stopped after 10 minutes: that is the time limit set for this run")):
+            kind, why = outcome("relax_structure", {"file": "small.pdb", "name": "attempt-stop.pdb"})
+        check("a run stopped at its limit comes back as an error and writes nothing",
+              kind == "refused" and "stopped after" in why
+              and not campaign.file_path("attempt-stop.pdb").is_file(), f"{kind}: {why[:80]}")
+        from proteincad import mock_design
+        campaign.write_file("mock-ring.pdb", mock_design.mark_placeholder(pdb_with(400)))
+        agent_tools.run_tool(context, "relax_structure", {"file": "mock-ring.pdb"})
+        check("a placeholder input keeps its placeholder mark on the relaxed copy",
+              mock_design.is_placeholder(campaign.read_file("mock-ring-relaxed.pdb")))
+
+        section("the other places that read the cost")
+        listed = {t["name"]: t["description"] for t in mcp._tool_list()}
+        check("the MCP tool list says a long run needs approve_spend",
+              "ten minutes" in listed["relax_structure"] and "approve_spend" in listed["relax_structure"]
+              and "approve_spend" in listed["structure_energy"])
+        check("and does not put the GPU warning on them", "Costs GPU time" not in listed["relax_structure"])
+        entry = next(e for e in agent_tools.catalogue() if e["name"] == "relax_structure")
+        check("the panel's catalogue lists the cost as long", entry["cost"] == "long")
+        panel = (ROOT / "web" / "src" / "ui" / "agent.js").read_text()
+        check("and the panel has a mark for it", "long:" in panel.split("COST_MARK")[1].split("\n")[0])
+    finally:
+        harness.close()
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    section("a campaign told not to ask still asks about a long run")
+    os.environ.update({assay_bridge.ASSAY_ENV: str(repo), "STANDIN_LOG": str(log), "STANDIN_MODE": "ok"})
+    try:
+        long_call = {"name": "relax_structure", "arguments": {"file": "1ubq.pdb", "max_minutes": 30}}
+        script = [{"calls": [{"name": "open_structure", "arguments": {"pdb_id": "1ubq"}}, long_call]},
+                  {"text": "relaxed"}]
+        reset()
+        harness = Harness(script)
+        try:
+            campaign = harness.agents.start("relax ubiquitin", auto_approve=True)
+            harness.wait(campaign, until=lambda c: c.state["status"] == BLOCKED, seconds=40)
+            pending = campaign.state.get("pending") or {}
+            check("auto-approve does not approve it: the campaign is waiting for a person",
+                  campaign.state["status"] == BLOCKED and pending.get("tool") == "relax_structure",
+                  f"{campaign.state['status']} {pending.get('tool')}")
+            check("the request carries the reason the person reads", "THIS computer" in pending.get("why", ""))
+            check("nothing has run, and nothing is pre-approved", calls() == [] and campaign.state["approved"] == [],
+                  str(campaign.state["approved"]))
+            harness.agents.decide(campaign, approve=True)
+            harness.wait(campaign, seconds=40)
+            results = [e for e in campaign.events() if e["type"] == "result" and e["name"] == "relax_structure"]
+            check("accepted, it runs once and the campaign carries on",
+                  len(calls()) == 1 and len(results) == 1 and results[0]["ok"]
+                  and campaign.state["status"] == IDLE, f"{len(calls())} calls, {campaign.state['status']}")
+            check("the approval is spent by the run: it was for one request",
+                  campaign.state["approved"] == [], str(campaign.state["approved"]))
+            check("a long run on this laptop is not counted as a GPU job",
+                  campaign.state["spent"]["gpu_jobs"] == 0, str(campaign.state["spent"]["gpu_jobs"]))
+            check("the call was recorded as the long kind",
+                  any(e.get("cost") == "long" for e in campaign.events() if e["type"] == "call"))
+        finally:
+            harness.close()
+
+        reset()
+        harness = Harness(script)
+        try:
+            campaign = harness.agents.start("relax ubiquitin", auto_approve=True)
+            harness.wait(campaign, until=lambda c: c.state["status"] == BLOCKED, seconds=40)
+            harness.agents.decide(campaign, approve=False, why="not on this laptop")
+            harness.wait(campaign, seconds=40)
+            check("rejected, nothing runs", calls() == [])
+            check("and the campaign carries on rather than being stuck", campaign.state["status"] != BLOCKED,
+                  campaign.state["status"])
+        finally:
+            harness.close()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_point_mutation():
+    """`mutate_residue`, the mutant/wild-type pair, and `compare_mutant`: what each does and refuses.
+
+    No model runs. A "prediction" is a fixture with noise added (tools/mutant_stand_in.py), which
+    is what the comparison has to read; the numbers say what the code does with such input and
+    nothing about what Boltz-1 does, because it has never been run on this.
+    """
+    section("point mutation: the two tools and the pair")
+    from unittest import mock
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import mutant_stand_in as stand
+    from cif_text import pdb_to_cif
+    from proteincad import agent_tools, shift
+    from proteincad.agent_tools import NeedsApproval, ToolError
+
+    ubq = (ROOT / "tools" / "fixtures" / "rcsb" / "1ubq.pdb").read_text()
+
+    def context(files=None, jobs=None, state=None):
+        return agent_tools.ToolContext(
+            config=stand.Config(), jobs=jobs or stand.Queue(), scans=None,
+            campaign=stand.Workspace(files if files is not None else {"1ubq.pdb": ubq}, state))
+
+    def refusal(ctx, name, arguments):
+        try:
+            agent_tools.run_tool(ctx, name, arguments)
+        except NeedsApproval:
+            return "(asked for approval)"
+        except ToolError as error:
+            return str(error)
+        except Exception as error:
+            return f"(crashed: {type(error).__name__}: {error})"
+        return "(it ran)"
+
+    def residues(text):
+        """{(chain, number, insertion): name} of the polymer."""
+        return {(l[21], int(l[22:26]), l[26].strip()): l[17:20] for l in text.split("\n")
+                if l.startswith("ATOM  ") and l[12:16] == " CA "}
+
+    def lines_outside(text, number):
+        return [l for l in text.split("\n") if l.startswith(("ATOM  ", "HETATM"))
+                and not (l[22:26].strip() == str(number) and l[21] == "A")]
+
+    # ---------------------------------------------------------------- mutate_residue
+    ws = context()
+    made = agent_tools.run_tool(ws, "mutate_residue", {"file": "1ubq.pdb",
+                                                       "changes": {"A-45": "TRP"}})
+    out = ws.campaign.files.get(made.get("file"), "")
+    wild, now = residues(ubq), residues(out)
+    differ = {k: (wild[k], now[k]) for k in wild if now.get(k) != wild[k]}
+    check("a change writes a copy named for what changed, beside the source",
+          made.get("file") == "1ubq-F45W.pdb" and "1ubq.pdb" in ws.campaign.files
+          and ws.campaign.files["1ubq.pdb"] == ubq, str(made.get("file")))
+    check("and its sequence differs from the source at the changed residue only",
+          differ == {("A", 45, ""): ("PHE", "TRP")} and len(now) == len(wild), str(differ))
+    check("every other atom line is exactly the source's",
+          lines_outside(out, 45) == lines_outside(ubq, 45))
+    check("the reply carries the per-change facts a model reads",
+          {"rotamer", "clash_count", "worst_overlap", "clashes", "contacts", "warnings", "flags"}
+          <= set(made["changes"][0]) and made["mutated"] == ["A-45 PHE->TRP"], str(made["mutated"]))
+    check("and says it is a model, in the caveat and in how to read it",
+          "MODEL, not a prediction" in made["caveat"]
+          and "not a stability change" in made["how_to_read"], made["caveat"][:90])
+    cif_ws = context({"1ubq.cif": pdb_to_cif(ubq, entry="1UBQ")})
+    try:
+        from_cif = agent_tools.run_tool(cif_ws, "mutate_residue",
+                                        {"file": "1ubq.cif", "changes": "A:F45W"})
+    except ToolError as error:
+        from_cif = {"file": None, "refused": str(error)}
+    cif_now = residues(cif_ws.campaign.files.get(from_cif["file"], ""))
+    check("an mmCIF file in the workspace works, and comes out as PDB",
+          from_cif["file"] == "1ubq-F45W.pdb"
+          and {k for k in wild if cif_now.get(k) != wild[k]} == {("A", 45, "")}
+          and cif_ws.campaign.files[from_cif["file"]].startswith(("ATOM", "HEADER", "REMARK")),
+          str(from_cif["file"] or from_cif.get("refused"))[:100])
+    two = agent_tools.run_tool(context(), "mutate_residue",
+                               {"file": "1ubq.pdb", "changes": ["A-45-TRP", "A:L50A"]})
+    check("a list changes several residues in one copy",
+          len(two["changes"]) == 2 and two["file"].startswith("1ubq-"), str(two["file"]))
+
+    scan_ws = context()
+    scanned = agent_tools.run_tool(scan_ws, "mutate_residue", {"file": "1ubq.pdb", "scan": "A-45"})
+    check("a scan ranks the 19 alternatives and writes no file",
+          len(scanned["alternatives"]) == 19 and scanned["written"] is None
+          and list(scan_ws.campaign.files) == ["1ubq.pdb"], str(list(scan_ws.campaign.files)))
+    check("it lists the ones that fit, and says it is a rigid model's order, not a prediction",
+          scanned["fits"] and "not a prediction" in scanned["verdict"]
+          and set(scanned["fits"]) <= {row["to"] for row in scanned["alternatives"]})
+    check("`45` alone means the chain when there is only one",
+          agent_tools.run_tool(context(), "mutate_residue",
+                               {"file": "1ubq.pdb", "scan": "45"})["scan"] == scanned["scan"])
+
+    nothing = agent_tools.run_tool(context(), "mutate_residue", {"file": "1ubq.pdb", "scan": "A-10"})
+    check("a position where nothing fits (a glycine at positive phi) says so, and says to stop",
+          nothing["fits"] == [] and nothing["verdict"] == agent_tools.MUTATE_NO_FIT
+          and "do not spend a prediction" in nothing["verdict"], nothing["verdict"][:80])
+
+    for label, arguments, wanted in (
+            ("a residue that is not one of the twenty", {"changes": {"A-45": "HIE"}},
+             "[not_standard]"),
+            ("the residue it already is", {"changes": {"A-45": "PHE"}}, "[same_residue]"),
+            ("a wrong wild type in the short spelling", {"changes": "A:L45W"},
+             "[wild_type_mismatch]"),
+            ("a chain that is not there", {"changes": {"Z-1": "ALA"}}, "[not_found]"),
+            ("a residue number that is not there", {"changes": {"A-999": "ALA"}}, "[not_found]"),
+            ("a scan of a residue that is not there", {"scan": "A-999"}, "[not_found]"),
+            ("a scan it cannot read", {"scan": "forty-five"}, "[unreadable]"),
+            ("changes and a scan together", {"changes": {"A-45": "TRP"}, "scan": "A-45"},
+             "not both"),
+            ("neither", {}, "say what to do"),
+            ("its own source's name", {"changes": {"A-45": "TRP"}, "name": "1ubq.pdb"},
+             "file this copy is made from")):
+        said = refusal(context(), "mutate_residue", {"file": "1ubq.pdb", **arguments})
+        check(f"mutate_residue refuses {label}", wanted in said, said[:110])
+    check("and the source is as it was after every refusal",
+          context().campaign.files["1ubq.pdb"] == ubq)
+
+    # ---------------------------------------------------------------- the pair
+    approved_args = {"file": "1ubq.pdb", "mutate": "A:F45W", "runner": "ec2"}
+    state = {"budget": {"gpu_jobs": 12}, "spent": {"gpu_jobs": 0}}
+    queue = stand.Queue()
+    pair_ws = context(jobs=queue, state=dict(state))
+    asked = refusal(pair_ws, "predict_structure", approved_args)
+    check("a pair stops for approval, and nothing is sent before the person says yes",
+          asked == "(asked for approval)" and not queue.sent, asked)
+    why = agent_tools._why_approval("predict_structure", approved_args, pair_ws)
+    check("the approval sentence says it is the wild type and the mutant, two jobs",
+          "wild type and mutant" in why and "2 jobs" in why, why[:120])
+    pair_ws.approved.add(agent_tools.approval_key("predict_structure", approved_args))
+    sent = agent_tools.run_tool(pair_ws, "predict_structure", approved_args)
+    seeds = {job.spec["run"].get("seed") for job in queue.sent}
+    groups = {(job.spec["source"] or {}).get("group") for job in queue.sent}
+    mutants = [job for job in queue.sent if (job.spec["source"] or {}).get("mutations")]
+    check("exactly two jobs are sent, and one of them carries the mutation",
+          len(queue.sent) == 2 and len(mutants) == 1
+          and mutants[0].spec["source"]["mutations"][0]["to"] == "TRP",
+          f"{len(queue.sent)} jobs, {len(mutants)} mutants")
+    check("they share one non-zero seed and one group",
+          len(seeds) == 1 and next(iter(seeds)) > 0 and len(groups) == 1
+          and str(next(iter(groups))).startswith("mut-"), f"{seeds} {groups}")
+    check("and the same samples (two), recycles, steps and chains",
+          all(job.spec["run"]["numDesigns"] == 2 for job in queue.sent)
+          and len({json.dumps({k: v for k, v in job.spec["run"].items()}, sort_keys=True)
+                   for job in queue.sent}) == 1
+          and len({json.dumps([c["id"] for c in job.spec["chains"]]) for job in queue.sent}) == 1)
+    check("the reply names both jobs, the seed, and how to read the pair",
+          sent["mutant"]["job"] == mutants[0].id and sent["baseline"]["reused"] is False
+          and len(sent["jobs"]) == 2 and sent["seed"] in seeds
+          and "compare_mutant" in sent["how_to_read"] and "not evidence of no effect"
+          in sent["how_to_read"], str(sent["jobs"]))
+    given = stand.Queue()
+    given_ws = context(jobs=given, state=dict(state))
+    asked_seed = {**approved_args, "seed": 77, "samples": 3}
+    given_ws.approved.add(agent_tools.approval_key("predict_structure", asked_seed))
+    agent_tools.run_tool(given_ws, "predict_structure", asked_seed)
+    check("a seed and samples that were asked for are kept for both",
+          {j.spec["run"]["seed"] for j in given.sent} == {77}
+          and {j.spec["run"]["numDesigns"] for j in given.sent} == {3})
+    plain = stand.Queue()
+    plain_ws = context(jobs=plain, state=dict(state))
+    plain_args = {"file": "1ubq.pdb", "runner": "ec2"}
+    plain_ws.approved.add(agent_tools.approval_key("predict_structure", plain_args))
+    plain_said = refusal(plain_ws, "predict_structure", plain_args)
+    check("a call with no `mutate` is the call it always was: one job, no group, no mutations",
+          plain_said == "(it ran)" and len(plain.sent) == 1
+          and not (plain.sent[0].spec["source"] or {}).get("mutations")
+          and not (plain.sent[0].spec["source"] or {}).get("group"), plain_said[:80])
+    check("and a pair counts as two against the GPU budget, one call as one",
+          agent_tools.gpu_jobs_in("predict_structure", approved_args) == 2
+          and agent_tools.gpu_jobs_in("predict_structure", {"file": "x"}) == 1
+          and agent_tools.gpu_jobs_in("predict_structure", {**approved_args, "baseline_job": 5}) == 1
+          and agent_tools.gpu_jobs_in("predict_structure", {**approved_args, "baseline": False}) == 1
+          and agent_tools.gpu_jobs_in("fold_design", approved_args) == 1)
+
+    # -------------------------------------------- refused before anybody is asked
+    for label, arguments, wanted in (
+            ("a substitution that is not one", {**approved_args, "mutate": "A:F45HIE"}, "["),
+            ("a wrong wild type", {**approved_args, "mutate": "A:L45W"}, "[wild_type_mismatch]"),
+            ("a job instead of a file", {"job": 1, "mutate": "A:F45W", "runner": "ec2"},
+             "workspace `file`"),
+            ("`baseline_job` with nothing to mutate", {"file": "1ubq.pdb", "baseline_job": 2,
+                                                       "runner": "ec2"}, "belong to `mutate`"),
+            ("`baseline: false` with no seed", {**approved_args, "baseline": False},
+             "same `seed`")):
+        ws = context(jobs=stand.Queue(), state=dict(state))
+        said = refusal(ws, "predict_structure", arguments)
+        check(f"{label} is refused above the gate, not asked about",
+              wanted in said and said != "(asked for approval)", said[:110])
+    for spent, expect in ((10, "(asked for approval)"), (11, "GPU job"), (12, "GPU job")):
+        ws = context(jobs=stand.Queue(),
+                     state={"budget": {"gpu_jobs": 12}, "spent": {"gpu_jobs": spent}})
+        said = refusal(ws, "predict_structure", approved_args)
+        check(f"with {12 - spent} GPU job(s) left a pair is "
+              f"{'asked about' if spent == 10 else 'refused, naming the budget, before asking'}",
+              expect in said and (spent == 10 or "takes 2" in said), said[:110])
+    one_left = context(jobs=stand.Queue(),
+                       state={"budget": {"gpu_jobs": 12}, "spent": {"gpu_jobs": 11}})
+    check("and with one job left a mutant alone (a wild type to reuse) is still asked about",
+          refusal(one_left, "predict_structure",
+                  {**approved_args, "baseline": False, "seed": 5}) == "(asked for approval)")
+
+    # --------------------------------------------------------- baseline_job
+    wild_done, mutant_done = stand.pair(ubq)
+    held = stand.Queue([wild_done, mutant_done])
+    reuse_args = {"file": "1ubq.pdb", "mutate": "A:L50A", "baseline_job": 2, "runner": "ec2"}
+    reuse_ws = context(jobs=held, state=dict(state))
+    reuse_ws.approved.add(agent_tools.approval_key("predict_structure", reuse_args))
+    reused = agent_tools.run_tool(reuse_ws, "predict_structure", reuse_args)
+    check("`baseline_job` sends one job: the mutant, with the wild type's seed, samples and group",
+          len(held.sent) == 1 and held.sent[0].spec["run"]["seed"] == 11
+          and held.sent[0].spec["run"]["numDesigns"] == 2
+          and held.sent[0].spec["source"]["group"] == "g1"
+          and held.sent[0].spec["source"]["mutations"][0]["to"] == "ALA",
+          str(held.sent[0].spec["source"]) if held.sent else "nothing sent")
+    check("and the reply says the baseline was reused, and carries both ids",
+          reused["baseline"] == {"job": 2 if reused["baseline"]["job"] == 2 else "2",
+                                 "reused": True, "status": "done"} and len(reused["jobs"]) == 2,
+          str(reused["baseline"]))
+    for label, build, arguments, wanted in (
+            ("asking for other samples", lambda: stand.pair(ubq), {"samples": 3}, "samples 2"),
+            ("asking for another seed", lambda: stand.pair(ubq), {"seed": 99}, "seed 11"),
+            ("asking for other recycles", lambda: stand.pair(ubq), {"recycles": 5}, "recycles 3"),
+            ("a baseline that is itself a mutant", lambda: stand.pair(ubq),
+             {"baseline_job": 1}, "itself carries mutations"),
+            ("a baseline that was still running",
+             lambda: (stand.finished("2", [], {"file": "1ubq.pdb"}, status="running"),
+                      stand.pair(ubq)[1]), {}, "is running"),
+            ("a baseline made from another file",
+             lambda: (stand.pair(ubq, name="other.pdb")[0], stand.pair(ubq)[1]), {},
+             "other.pdb"),
+            ("a baseline whose recycles were not recorded",
+             lambda: (stand.pair(ubq, with_command=False)[0], stand.pair(ubq)[1]), {},
+             "does not record")):
+        wild_job, mutant_job = build()
+        queue = stand.Queue([wild_job, mutant_job])
+        ws = context(jobs=queue, state=dict(state))
+        said = refusal(ws, "predict_structure", {**reuse_args, **arguments})
+        check(f"`baseline_job` is refused for {label}, by name, before asking",
+              wanted in said and said != "(asked for approval)" and not queue.sent, said[:120])
+
+    # a refused or failed submission never leaves a mutant running alone
+    failing = stand.Queue(fail_on=2)
+    fail_ws = context(jobs=failing, state=dict(state))
+    fail_ws.approved.add(agent_tools.approval_key("predict_structure", approved_args))
+    said = refusal(fail_ws, "predict_structure", approved_args)
+    check("when the wild type cannot be sent, the mutant that was queued is cancelled",
+          "wild type was not sent" in said and "cancelled" in said
+          and failing.cancelled == [failing.sent[0].id], f"{said[:80]} / {failing.cancelled}")
+
+    # ---------------------------------------------------------- compare_mutant
+    wild_done, mutant_done = stand.pair(ubq, mutant_sigma=1.5)
+    held = stand.Queue([wild_done, mutant_done])
+    compared = agent_tools.run_tool(context(jobs=held), "compare_mutant",
+                                    {"baseline": 2, "mutant": 1})
+    check("it reads the mutated residue from the mutant job and compares all samples",
+          compared["mutated"][0]["label"] == "A45"
+          and compared["samples"] == {"baseline": 2, "mutant": 2}
+          and compared["noise"] is not None, str(compared["samples"]))
+    check("the limits come with every answer, and the verdict carries them too",
+          compared["limits"] == shift.LIMITS and shift.LIMITS in compared["verdict"]
+          and "NOT evidence of no effect" in compared["how_to_read"])
+    check("the moved residues are capped, and the rest are counted not dropped",
+          len(compared["moved"]["distal"]) == 8 and compared["moved"]["distal_total"] > 8
+          and compared["moved"]["shown_each"] == 8
+          and len(compared["moved"]["local"]) <= 8, str(compared["moved"]["distal_total"]))
+    check("and the reply is a summary, not a per-residue table",
+          "residues" not in compared and "values" not in compared
+          and len(json.dumps(compared)) < 9000, f"{len(json.dumps(compared))} characters")
+    unlogged = agent_tools.run_tool(
+        context(jobs=stand.Queue(list(stand.pair(ubq, with_command=False)))), "compare_mutant",
+        {"baseline": 2, "mutant": 1})
+    check("settings a job does not record are listed as not compared, not passed over",
+          set(unlogged["unchecked"]) == {"recycles", "steps", "potentials"}
+          and "not compared" in unlogged["unchecked_note"]
+          and compared["unchecked"] == [], str(unlogged["unchecked"]))
+    alone, alone_mutant = stand.pair(ubq, samples=1)
+    single = agent_tools.run_tool(context(jobs=stand.Queue([alone, alone_mutant])),
+                                  "compare_mutant", {"baseline": 2, "mutant": 1})
+    check("one wild-type sample has no noise floor, and the answer says so",
+          single["noise"] is None and "sampling" in single["verdict"].lower()
+          and single["limits"] == shift.LIMITS, single["verdict"][:90])
+
+    def refusing(label, wild_job, mutant_job, wanted, arguments=None):
+        said = refusal(context(jobs=stand.Queue([wild_job, mutant_job])), "compare_mutant",
+                       arguments or {"baseline": wild_job.id, "mutant": mutant_job.id})
+        check(f"compare_mutant refuses {label}", wanted in said and said != "(it ran)",
+              said[:130])
+
+    wild_ok, mutant_ok = stand.pair(ubq)
+    refusing("a baseline that is still running",
+             stand.finished("2", [], {"file": "1ubq.pdb"}, status="running"), mutant_ok,
+             "wild-type job 2 is running")
+    refusing("a mutant that failed, with its error",
+             wild_ok, stand.finished("1", [], mutant_ok.state["source"], status="failed",
+                                     error="out of memory"),
+             "mutant job 1 failed: out of memory")
+    refusing("a mutant that was cancelled", wild_ok,
+             stand.finished("1", [], mutant_ok.state["source"], status="cancelled"),
+             "mutant job 1 cancelled")
+    refusing("a mutant with no mutations in its source (two wild types)",
+             wild_ok, stand.finished("1", wild_ok.texts, {"file": "1ubq.pdb", "group": "g1"},
+                                     seed=11), "has no mutations in its source")
+    refusing("a baseline that carries mutations",
+             stand.finished("2", wild_ok.texts, mutant_ok.state["source"], seed=11), mutant_ok,
+             "itself carries mutations")
+    refusing("a pair made with different seeds", wild_ok,
+             stand.finished("1", mutant_ok.texts, mutant_ok.state["source"], seed=12),
+             "differ in seed (11 for the wild type, 12 for the mutant)")
+    refusing("a pair made with different recycles", wild_ok,
+             stand.finished("1", mutant_ok.texts, mutant_ok.state["source"], seed=11,
+                            recycles=5), "differ in recycles")
+    refusing("a pair with different numbers of samples", wild_ok,
+             stand.finished("1", mutant_ok.texts[:1], mutant_ok.state["source"], seed=11),
+             "differ in samples")
+    refusing("a pair predicted from different files", wild_ok,
+             stand.finished("1", mutant_ok.texts,
+                            {**mutant_ok.state["source"], "file": "other.pdb"}, seed=11),
+             "differ in the structure it was made from")
+    refusing("a pair on different models", wild_ok,
+             stand.finished("1", mutant_ok.texts, mutant_ok.state["source"], seed=11,
+                            model="mock"), "differ in model")
+    refusing("a job that is not a prediction", wild_ok,
+             stand.finished("1", mutant_ok.texts, mutant_ok.state["source"], kind="design"),
+             "is not a prediction")
+    refusing("placeholder structures", wild_ok,
+             stand.finished("1", mutant_ok.texts, mutant_ok.state["source"], placeholder=True),
+             "placeholder structures")
+    refusing("a job compared with itself", wild_ok, mutant_ok, "both job 2",
+             {"baseline": 2, "mutant": 2})
+    refusing("a missing job", wild_ok, mutant_ok, "say which two jobs", {"baseline": 2})
+    ghost = stand.finished("1", mutant_ok.texts,
+                           {**mutant_ok.state["source"],
+                            "mutations": [{"chain": "A", "number": 999, "insertion": "",
+                                           "from": "PHE", "to": "TRP"}]}, seed=11)
+    try:
+        shift.compare_mutant({"baseline": [ubq], "mutant": [ubq],
+                              "mutated": [{"chain": "A", "number": 999, "insertion": ""}]})
+        shift_said = ""
+    except shift.ShiftError as error:
+        shift_said = str(error)
+    said = refusal(context(jobs=stand.Queue([wild_ok, ghost])), "compare_mutant",
+                   {"baseline": 2, "mutant": 1})
+    check("a refusal from the shift module is relayed in its own words",
+          shift_said and said == f"not compared: {shift_said}", said[:120])
+
+    # ---------------------------------------------- the surface the owner approved, no more
+    names = {t["name"]: t for t in agent_tools.schemas()}
+    check("both tools exist, cost nothing, and are the only new tools",
+          agent_tools.TOOLS["mutate_residue"]["cost"] == "none"
+          and agent_tools.TOOLS["compare_mutant"]["cost"] == "none")
+    props = set(names["predict_structure"]["parameters"]["properties"])
+    check("predict_structure gained `mutate`, `baseline` and `baseline_job`, and nothing else new",
+          {"mutate", "baseline", "baseline_job"} <= props
+          and not ({"mutant", "mutation", "mutations", "wild_type", "group"} & props), "")
+    mr, cm, ps = (names[n]["description"] for n in ("mutate_residue", "compare_mutant",
+                                                      "predict_structure"))
+    check("mutate_residue says it is a model and when not to spend a prediction",
+          "MODEL, not a prediction" in mr and "Do not spend a prediction" in mr
+          and "stability" in mr)
+    check("compare_mutant says no shift is not evidence, and one sample has no floor",
+          "NOT evidence of no effect" in cm and "One wild-type sample" in cm
+          and "not a finding" in cm)
+    check("predict_structure says the pair is two jobs, counted as two, and to scan first",
+          "two jobs" in ps and "counted as two" in ps and "`scan` first" in ps
+          and "Never send the same wild type twice" in ps)
+
+    # --------------------------------------------- counted as two, through the real loop
+    harness = Harness([
+        {"calls": [{"name": "open_structure", "arguments": {"pdb_id": "1ubq"}}]},
+        {"calls": [{"name": "predict_structure",
+                    "arguments": {"file": "1ubq.pdb", "mutate": "A:F45W", "runner": "ec2"}}]},
+        {"text": "both queued"},
+    ])
+    queue = stand.Queue()
+    try:
+        with mock.patch.object(harness.context, "jobs", queue):
+            campaign = harness.agents.start("predict a point mutation", auto_approve=True)
+            harness.wait(campaign, seconds=60)
+        check("through the loop, a pair spends two GPU jobs of the budget",
+              len(queue.sent) == 2 and campaign.state["spent"]["gpu_jobs"] == 2,
+              f"{len(queue.sent)} jobs sent, spent {campaign.state['spent']['gpu_jobs']}")
+        calls = [e for e in campaign.events() if e["type"] == "call"
+                 and e["name"] == "predict_structure"]
+        check("recorded as a call that costs money, once",
+              len(calls) == 1 and calls[0].get("cost") == "gpu", str(len(calls)))
+    finally:
+        harness.close()
+
+    # --------------------------------------------------------------- the MCP server
+    from proteincad import mcp
+    listed = {entry["name"]: entry for entry in mcp._tool_list()}
+    check("the MCP server offers both tools under their own names, and the pair's approval is "
+          "the server's own gate",
+          "mutate_residue" in listed and "compare_mutant" in listed
+          and "predict_structure" in listed, str(len(listed)))
+
+
+# One recorded RCSB sequence-search answer, used by both implementations of the
+# partner search. Written out rather than fetched: this is about what the two
+# make of the same bytes, and a check that needs the network is not a check.
+# `tools/check_agent.mjs` holds the same payload for the browser's half.
+RCSB_SEQUENCE_REPLY = {
+    "result_set": [
+        {"identifier": "1ANK_1", "services": [{"nodes": [{"match_context": [
+            {"sequence_identity": 1.0, "evalue": 0.0, "alignment_length": 214,
+             "mismatches": 0, "gaps_opened": 0}]}]}]},
+        {"identifier": "4AKE_1", "services": [{"nodes": [{"match_context": [
+            {"sequence_identity": 1.0, "evalue": 0.0, "alignment_length": 214,
+             "mismatches": 0, "gaps_opened": 0}]}]}]},
+        # A second entity of an entry already seen: one row, both entity ids.
+        {"identifier": "1ANK_2", "services": [{"nodes": [{"match_context": [
+            {"sequence_identity": 0.5, "evalue": 0.001, "alignment_length": 100,
+             "mismatches": 50}]}]}]},
+        {"identifier": "1AKE_1", "services": [{"nodes": [{"match_context": [
+            {"sequence_identity": 0.99, "evalue": 0.0, "alignment_length": 214,
+             "mismatches": 2}]}]}]},
+        # No match_context at all: not a hit, and not a crash either.
+        {"identifier": "NOPE_1", "services": [{"nodes": [{"match_context": []}]}]},
+    ],
+}
+
+
+def test_conformational_shift():
+    """The three known-shift tools, and the chain they make: `other_states` ->
+    `conformational_shift` -> `shift_frame` -> a tool that takes a structure.
+
+    The acceptance test is the CHAIN, not the links: each of the three worked
+    alone before the hand-off between them did. What is asserted about the
+    geometry is only what `tools/check_known_shifts.mjs` already establishes for
+    this pair (214 residues, three domains, a lid at 54.53 degrees); the path
+    quality numbers are printed and not asserted, because they belong to
+    `transition.js` and move when it is fixed.
+
+    The two structures come from `data/cache`, which is not in the repository:
+    without them the half of this that needs no coordinates still runs, and the
+    rest says what to download. The same arrangement check_known_shifts.mjs has.
+    """
+    section("known conformational shift: the other state, the domains, one frame")
+    from unittest import mock
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import mutant_stand_in as stand
+    from proteincad import agent_tools
+    from proteincad.agent_tools import ToolError
+
+    ubq = (ROOT / "tools" / "fixtures" / "1ubq.pdb").read_text()
+
+    # A name that is in neither the workspace nor the library falls through to
+    # the library lookup, exactly as every other tool's `file` does, so the
+    # stand-in needs the two things that walk: a campaign directory with no
+    # siblings, and a cache. Empty, so nothing is found and the refusal is the
+    # one being tested rather than a borrowed file.
+    empty = Path(tempfile.mkdtemp(prefix="proteincad-shift-"))
+    (empty / "campaign").mkdir()
+
+    class Config(stand.Config):
+        cache_dir = empty / "cache"
+        structure_dirs = ()
+
+    class Workspace(stand.Workspace):
+        dir = empty / "campaign"
+
+    def context(files=None):
+        return agent_tools.ToolContext(
+            config=Config(), jobs=stand.Queue(), scans=None,
+            campaign=Workspace(files if files is not None else {"1ubq.pdb": ubq}))
+
+    def refusal(ctx, name, arguments):
+        try:
+            agent_tools.run_tool(ctx, name, arguments)
+        except ToolError as error:
+            return str(error)
+        except Exception as error:
+            return f"(crashed: {type(error).__name__}: {error})"
+        return "(it ran)"
+
+    # ---------------------------------------------------------- other_states
+    # The curated half needs no network and no coordinates: the table is on disk.
+    ctx = context()
+    found = agent_tools.run_tool(ctx, "other_states", {"pdb_id": "4AKE", "search": False})
+    offered = found["offered"]
+    check("other_states finds the other deposited states of 4AKE in the curated table",
+          offered[:2] == ["1AKE", "1ANK"], str(offered))
+    row = found["curated"][0]
+    check("and says which state 4AKE is, which chain to compare, and what moves",
+          row["this_state"]["label"] == "open" and row["this_state"]["chain"] == "A"
+          and row["partners"][0]["label"] == "closed" and "lids" in row["mechanism"],
+          f"{row['this_state']['label']} -> {row['partners'][0]['pdb_id']} "
+          f"{row['partners'][0]['label']}")
+    check("and carries the published number with the source that was read",
+          row["published"] and "7 A" in row["published"]["value"]
+          and "Beckstein" in row["published"]["source"],
+          str((row["published"] or {}).get("value")))
+    check("and every reply says the picture is not a trajectory",
+          "NOT a trajectory" in found["not_a_trajectory"]
+          and "no timescale" in found["not_a_trajectory"]
+          and "do not report how it opens" in found["not_a_trajectory"])
+
+    # "There is no other state" is an ANSWER, in words, not an empty list.
+    none = agent_tools.run_tool(ctx, "other_states", {"pdb_id": "1UBQ", "search": False})
+    check("a protein with no curated partner is told so in a sentence, not left empty",
+          none["offered"] == [] and "not one of the 20 proteins" in none["answer"]
+          and "Nothing to compare" in none["next"], none["answer"][:80])
+    check("and not being in the table is not reported as a fact about the protein",
+          "not a statement about the protein" in none["answer"])
+    check("other_states refuses with neither an id nor a file",
+          refusal(ctx, "other_states", {}) == agent_tools.OTHER_STATES_NEEDS_SUBJECT)
+
+    # ----------------------------------------- the search, in two languages
+    # `searchPartners` (web/src/io/partners.js) and `_search_partners` here are
+    # the ONE piece of this feature written twice -- the page has `fetch` and
+    # the server has urllib -- so they are the one piece that can drift. Both
+    # are fed the same recorded RCSB answer, here and in check_agent.mjs, and
+    # both have to produce the same rows: one per ENTRY, best entity kept,
+    # ranked by identity, with the entry you asked about labelled rather than
+    # hidden, because "there is no other state" is an answer you cannot give if
+    # the search quietly drops things.
+    entries = {
+        "4AKE": {"struct": {"title": "ADENYLATE KINASE"},
+                 "exptl": [{"method": "X-RAY DIFFRACTION"}],
+                 "rcsb_entry_info": {"resolution_combined": [2.2],
+                                     "nonpolymer_bound_components": [],
+                                     "deposited_polymer_entity_instance_count": 2},
+                 "rcsb_accession_info": {"initial_release_date": "1996-11-08T00:00:00Z"}},
+        "1ANK": {"struct": {"title": "THE CLOSED CONFORMATION"},
+                 "exptl": [{"method": "X-RAY DIFFRACTION"}],
+                 "rcsb_entry_info": {"resolution_combined": [1.85],
+                                     "nonpolymer_bound_components": ["AMP", "ANP"],
+                                     "deposited_polymer_entity_instance_count": 2},
+                 "rcsb_accession_info": {"initial_release_date": "1996-05-08T00:00:00Z"}},
+    }
+    with mock.patch.object(agent_tools, "_post_json", return_value=RCSB_SEQUENCE_REPLY), \
+         mock.patch.object(agent_tools, "_get_json",
+                           side_effect=lambda url, quiet=False: entries.get(
+                               url.rstrip("/").rsplit("/", 1)[-1])):
+        hits = agent_tools._search_partners("A" * 214, of="4AKE", limit=10)
+    check("the sequence search gives one row an entry, ranked by identity",
+          [hit["pdb_id"] for hit in hits] == ["1ANK", "4AKE", "1AKE"],
+          ", ".join(f"{h['pdb_id']} {h['identity']}" for h in hits))
+    check("and keeps both matching entities of one entry on its one row",
+          hits[0]["entity_ids"] == ["1", "2"] and hits[0]["identity"] == 1.0,
+          str(hits[0]["entity_ids"]))
+    check("and labels the entry the sequence came from rather than dropping it",
+          hits[1]["is_query"] is True and "not another state" in hits[1]["note"]
+          and not hits[0]["is_query"], hits[1]["note"])
+    check("and an entry whose document the RCSB would not serve keeps its row",
+          hits[2]["title"] is None and "would not serve" in hits[2]["note"],
+          f"{hits[2]['pdb_id']}: {hits[2]['note']}")
+    check("and the rows it did serve carry the title, ligands and resolution",
+          hits[0]["title"] == "THE CLOSED CONFORMATION"
+          and hits[0]["ligands"] == ["AMP", "ANP"] and hits[0]["resolution"] == 1.85
+          and hits[0]["released"] == "1996-05-08",
+          f"{hits[0]['title']}, {hits[0]['ligands']}, {hits[0]['resolution']} A")
+    short = _raises(lambda: agent_tools._search_partners("ACDEF", of=""))
+    check("a sequence too short to search is refused before anything is sent",
+          isinstance(short, ToolError) and "too short" in str(short), str(short))
+
+    # And the whole answer composed out of it: the curated row and the search
+    # together, which is what the page and the server both hand the model.
+    both = agent_tools.headless.other_states(
+        pdb_id="4AKE", known=agent_tools._known_states(), searched=hits, search="done")
+    check("the curated row and the search are one answer, the table first",
+          both["answer"].index("curated table") < both["answer"].index("other entries")
+          and "1AKE" in both["offered"] and "1ANK" in both["offered"],
+          both["answer"][-150:])
+    check("and a same-sequence row is labelled as not yet known to be another state",
+          all(row["state"] == "same sequence, state unknown until paired"
+              for row in both["same_sequence"] if not row["is_query"]),
+          str([row["state"] for row in both["same_sequence"]][:2]))
+
+    # ------------------------------------------------------------- refusals
+    check("conformational_shift refuses one state without the other",
+          refusal(ctx, "conformational_shift", {"from": "1ubq.pdb"})
+          == agent_tools.SHIFT_NEEDS_TWO_STATES)
+    check("and refuses a state that is neither a file here nor a PDB id, naming it",
+          "'not_a_structure'" in refusal(ctx, "conformational_shift",
+                                        {"from": "1ubq.pdb", "to": "not_a_structure"})
+          and agent_tools.SHIFT_STATE_UNKNOWN in refusal(
+              ctx, "conformational_shift", {"from": "1ubq.pdb", "to": "not_a_structure"}))
+    for bad in (1.5, -0.2, "halfway"):
+        check(f"shift_frame refuses fraction {bad!r}",
+              refusal(ctx, "shift_frame",
+                      {"from": "1ubq.pdb", "to": "1ubq.pdb", "fraction": bad})
+              == agent_tools.SHIFT_FRACTION_RANGE)
+
+    # Two copies of one state: a legitimate answer, and it says which.
+    one = agent_tools.run_tool(ctx, "conformational_shift",
+                               {"from": "1ubq.pdb", "to": "1ubq.pdb"})
+    check("two copies of one state come back as one rigid part, said plainly",
+          len(one["motions"]) == 0 and "rigid-body placement or by nothing" in one["verdict"],
+          f"{len(one['domains'])} domain(s), {len(one['motions'])} motion(s)")
+
+    # ----------------------------------------------- the round trip, one pair
+    cache = ROOT / "data" / "cache"
+    pair = {state: (cache / f"{state.lower()}.cif") for state in ("4AKE", "1ANK")}
+    if not all(path.is_file() for path in pair.values()):
+        print("       4ake.cif/1ank.cif are not in data/cache, so the round trip is not run.")
+        print("       for id in 4AKE 1ANK; do curl -o data/cache/${id:l}.cif "
+              "https://files.rcsb.org/download/$id.cif; done")
+        return
+
+    files = {"1ubq.pdb": ubq}
+    for state, path in pair.items():
+        files[f"{state.lower()}.cif"] = path.read_text()
+    ctx = context(files)
+
+    # Step two of the chain, on exactly what step one offered: the partner's id
+    # and the chain its row named.
+    shift = agent_tools.run_tool(ctx, "conformational_shift", {
+        "from": "4ake.cif", "to": offered[1].lower(),
+        "chains": {"from": row["this_state"]["chain"],
+                   "to": row["partners"][1]["chain"]},
+    })
+    check("the pair of entries other_states offered pairs by sequence, at full identity",
+          shift["paired"]["residues"] == 214 and shift["paired"]["by"] == "sequence"
+          and shift["paired"]["identity"] == 1,
+          f"{shift['paired']['residues']} residues at "
+          f"{shift['paired']['identity']} identity, by {shift['paired']['by']}")
+    check("three rigid parts are FOUND, and the largest is held without being named",
+          len(shift["domains"]) == 3 and shift["held_still"]["found_rather_than_named"]
+          and shift["held_still"]["residues"] == 130,
+          f"{[d['size'] for d in shift['domains']]}, held "
+          f"{shift['held_still']['residues']}")
+    angles = sorted(round(m["rotation"]) for m in shift["motions"])
+    check("and the two lids come back at the angles check_known_shifts.mjs reports",
+          angles == [50, 55],
+          ", ".join(f"{m['domain_name']} {m['rotation']} deg" for m in shift["motions"]))
+    check("the hinge residues are named rather than left to be inferred",
+          [h["label"] for h in shift["hinges"]][0].startswith("A117"),
+          str([h["label"] for h in shift["hinges"]]))
+    check("both paths are costed, so neither is merely claimed to be better",
+          shift["path"]["screw"]["worst_ca"] is not None
+          and shift["path"]["linear"]["worst_ca"] is not None,
+          f"screw {shift['path']['screw']['worst_ca']} A off a 3.8 A bond, straight line "
+          f"{shift['path']['linear']['worst_ca']}")
+    check("and the verdict refuses to read the angle as a mechanism",
+          "not a stroke, a step or a rate" in shift["verdict"]
+          and "NOT a trajectory" in shift["not_a_trajectory"],
+          shift["verdict"][-96:])
+
+    # A chain that is not in the file used to fall through to the number path:
+    # 428 residues of both copies paired, the reason left in a warning, and an
+    # answer that looked like an answer. Naming a chain is asking by name.
+    stray = refusal(ctx, "conformational_shift",
+                    {"from": "4ake.cif", "to": "1ank.cif",
+                     "chains": {"from": "Z", "to": "A"}})
+    check("a chain that is not in the file is refused, not quietly paired by number",
+          "has no chain Z to align" in stray
+          and "refused rather than paired some other way" in stray, stray[:96])
+
+    # Without naming the chains the crystallographic copies are collapsed, and
+    # the answer is the same one: comparing both copies of both dimers reports
+    # 22.3 A of crystal packing as though it were the 7 A hinge.
+    same = agent_tools.run_tool(ctx, "conformational_shift",
+                                {"from": "4ake.cif", "to": "1ank.cif"})
+    check("with no chains named the copies are set aside, and the answer does not change",
+          same["paired"]["copies_set_aside"] == ["B->B"]
+          and same["paired"]["residues"] == shift["paired"]["residues"]
+          and same["rmsd_over_all"] == shift["rmsd_over_all"],
+          f"{same['paired']['copies_set_aside']}, rmsd over all "
+          f"{same['rmsd_over_all']} A (both copies would read 22.3)")
+
+    # Step three: one frame, as a file in the workspace.
+    frame = agent_tools.run_tool(ctx, "shift_frame",
+                                 {"from": "4ake.cif", "to": "1ank.cif", "fraction": 0.5})
+    check("shift_frame writes the midpoint as a file named after the two endpoints",
+          frame["file"] == "shift-4ake-1ank-050.pdb" and frame["file"] in ctx.campaign.files,
+          str(frame["file"]))
+    written = ctx.campaign.files[frame["file"]]
+    check("the file is a structure, with the caveat written into it as a REMARK",
+          written.count("\nATOM  ") > 3000 and "REMARK 400" in written
+          and "NOT a trajectory" in written and "fraction 0.5" in written,
+          f"{written.count(chr(10) + 'ATOM  ')} atom records, "
+          f"{written.count('REMARK 400')} REMARK lines"),
+    check("and the reply says that measuring it measures the construction",
+          "not about the protein" in frame["how_to_read"]
+          and "not an energy barrier" in frame["how_to_read"])
+    check("and the frame's own cost is reported, not hidden",
+          frame["quality_at_this_frame"]["frames"][0]["fraction"] == 0.5,
+          f"worst Calpha {frame['quality_at_this_frame']['worst_ca']} A off 3.8, "
+          f"worst peptide {frame['quality_at_this_frame']['worst_peptide']} A off 1.33, "
+          f"{frame['quality_at_this_frame']['new_clashes']} new clashes")
+    # Fraction 0 is 4AKE's own coordinates, carried into 1ANK's frame. Its
+    # departure from the 3.8 A Calpha constant is therefore the crystal
+    # structure's own, which is what "zero" means for the frames between: the
+    # construction has to be read against it and not against 0.
+    ends = agent_tools.run_tool(ctx, "shift_frame",
+                                {"from": "4ake.cif", "to": "1ank.cif", "fraction": 0})
+    check("fraction 0 is the deposited geometry, so its strain is the crystal's own",
+          ends["quality_at_this_frame"]["worst_ca"]
+          < frame["quality_at_this_frame"]["worst_ca"] / 4,
+          f"{ends['quality_at_this_frame']['worst_ca']} A off 3.8 at fraction 0, against "
+          f"{frame['quality_at_this_frame']['worst_ca']} at the midpoint")
+
+    # Step four: the frame goes into a tool that was already here, by name. This
+    # is the whole point of writing a file rather than returning a picture.
+    measured = agent_tools.run_tool(ctx, "measure_structure", {"file": frame["file"]})
+    check("the frame goes straight into measure_structure, which is the chain working",
+          measured["atoms"] == frame["atoms"] and len(measured["chains"]) >= 2,
+          f"{measured['atoms']} atoms, {len(measured['chains'])} chains, radius of gyration "
+          f"{measured['geometry']['radius_of_gyration']} A")
+    strained = agent_tools.run_tool(ctx, "stereochemistry", {"file": frame["file"]})
+    worst = (strained.get("overlaps") or {}).get("worst") or [{}]
+    check("and into stereochemistry, which is the other tool its own reply names",
+          isinstance(strained, dict) and "overlaps" in strained,
+          f"{(strained.get('overlaps') or {}).get('count')} van der Waals overlaps, worst "
+          f"{worst[0].get('overlap')} A at {worst[0].get('atoms')}")
+
+    # And the reason that number is not the hinge's: the copy that rode along.
+    # The worst overlaps in this frame are between the compared copy and the one
+    # that did not move, which is why the clash count is given as an upper bound.
+    # `shift` named the chains, so nothing was set aside and nothing is claimed;
+    # `same` did not, so a copy rode along and the clash count says so.
+    check("a copy that rode along is named as what inflates the clash count",
+          not any("upper bound" in w for w in shift["warnings"])
+          and any("upper bound" in w for w in same["warnings"])
+          and any("upper bound" in w for w in frame["warnings"]),
+          f"{len(shift['warnings'])} warnings when the chains are named, "
+          f"{len(same['warnings'])} when they are not, {len(frame['warnings'])} on the frame")
+    check("and the frame says which chains are in it and how many residues rode along",
+          frame["chains_in_file"] == ["A", "B"] and frame["rode_along_rigidly"] > 200,
+          f"chains {frame['chains_in_file']}, {frame['rode_along_rigidly']} residues carried, "
+          f"{frame['blended_linker_residues']} blended across a linker")
 
 
 def test_replay():
@@ -2413,7 +3941,87 @@ def test_cancel():
         harness.agents.message(campaign, "carry on")
         check("saying something restarts it",
               campaign.state["status"] != CANCELLED, campaign.state["status"])
+        check("and clears the request, so it is not stopped again at once",
+              not campaign.cancelled, str(campaign.state.get("cancel_requested")))
     finally:
+        harness.close()
+
+    # Stop pressed while the model is still answering. The reply used to come
+    # back, set `running` over `cancelled` and carry on with the tool calls it
+    # asked for -- a Stop that held until the model spoke.
+    release = threading.Event()
+    harness = Harness([
+        {"hold": release, "calls": [{"name": "list_library", "arguments": {}}]},
+        {"text": "should never be asked"},
+    ])
+    try:
+        campaign = harness.agents.start("a goal the model is slow to answer")
+        check("the model call is in flight", harness.provider.holding.wait(timeout=10)
+              and campaign.state["status"] == "thinking", campaign.state["status"])
+        thread = harness.agents.threads.get(campaign.state["id"])
+        harness.agents.cancel(campaign)
+        release.set()
+        thread.join(timeout=15)
+        events = [event["type"] for event in campaign.events()]
+        check("a late reply does not undo the stop",
+              campaign.state["status"] == CANCELLED and campaign.cancelled,
+              campaign.state["status"])
+        check("its tool calls were not run", "call" not in events, str(events))
+        check("and it was not asked again", harness.provider.turn == 1,
+              str(harness.provider.turn))
+        check("the thread ended", thread is not None and not thread.is_alive())
+    finally:
+        release.set()
+        harness.close()
+
+
+def test_delete_while_working():
+    """A campaign that is working -- or only stalled -- can still be deleted."""
+    section("deleting at any moment")
+    release = threading.Event()
+    harness = Harness([
+        {"hold": release, "calls": [{"name": "list_library", "arguments": {}}]},
+        {"text": "should never be asked"},
+    ])
+    try:
+        campaign = harness.agents.start("a goal the model never answers")
+        check("the model call is in flight", harness.provider.holding.wait(timeout=10)
+              and campaign.state["status"] == "thinking", campaign.state["status"])
+        thread = harness.agents.threads.get(campaign.state["id"])
+        folder = harness.agents.dir / campaign.state["id"]
+        check("the thread is alive behind it", thread is not None and thread.is_alive())
+
+        answer = harness.agents.delete(campaign)
+        check("it is deleted, not refused", answer["deleted"] == campaign.state["id"]
+              and not folder.exists(), json.dumps(answer))
+        check("and it is no longer listed",
+              campaign.state["id"] not in [row["id"] for row in harness.agents.list()])
+
+        # The model answers now, to a campaign that is gone. Whatever the thread
+        # does next, the folder must stay gone.
+        release.set()
+        thread.join(timeout=15)
+        check("the thread ended on its own", not thread.is_alive())
+        check("and wrote nothing back", not folder.exists(),
+              str(sorted(p.name for p in folder.glob("*"))) if folder.exists() else "")
+        check("it is still not listed", campaign.state["id"]
+              not in [row["id"] for row in harness.agents.list()])
+        check("its tool calls did not run", harness.provider.turn == 1,
+              str(harness.provider.turn))
+
+        # The writers a tool would use refuse rather than make the folder again.
+        from proteincad.agent_tools import ToolError
+        try:
+            campaign.write_file("late.pdb", "ATOM\n")
+            refused = False
+        except ToolError:
+            refused = True
+        campaign.append({"type": "note", "text": "late"})
+        campaign.save()
+        check("a late file write is refused and an event or save is dropped",
+              refused and not folder.exists())
+    finally:
+        release.set()
         harness.close()
 
 
@@ -2458,18 +4066,22 @@ def test_delete_campaign():
         folder = harness.agents.dir / gone.state["id"]
         other = harness.agents.dir / keep.state["id"]
 
-        # while a thread is behind it, nothing is removed
+        # while a thread is behind it, it goes anyway: a stalled campaign is
+        # exactly the one nobody can wait for
+        busy = harness.agents.start("a campaign that is still working -- mock dry run")
+        harness.wait(busy, seconds=30)
+        busy_folder = harness.agents.dir / busy.state["id"]
         release = threading.Event()
         worker = threading.Thread(target=release.wait, daemon=True)
         worker.start()
-        harness.agents.threads[gone.state["id"]] = worker
-        code, why = status_of("POST", f"/api/agent/{gone.state['id']}/delete")
-        check("a campaign that is working is refused, with a way forward",
-              code == 400 and "stop it first" in why.lower(), f"{code} {why}")
-        check("and nothing was removed", folder.is_dir() and (folder / "campaign.json").is_file())
+        harness.agents.threads[busy.state["id"]] = worker
+        code, why = status_of("POST", f"/api/agent/{busy.state['id']}/delete")
+        check("a campaign that is working is deleted, not refused",
+              code == 200 and not busy_folder.exists(), f"{code} {why}")
+        check("and the campaign beside it is untouched", folder.is_dir()
+              and (folder / "campaign.json").is_file())
         release.set()
         worker.join()
-        harness.agents.threads.pop(gone.state["id"], None)
 
         answer = json.loads(call("POST", f"/api/agent/{gone.state['id']}/delete").body)
         check("deleting says what went", answer["deleted"] == gone.state["id"]
@@ -2891,6 +4503,8 @@ def test_every_tool_runs():
             "sequence_identity": {"file_a": "1ubq.pdb", "file_b": "1ubq.pdb"},
             "make_backbone": {"length": 24},
             "design_catalogue": {},
+            "list_skills": {},
+            "load_skill": {"name": "real-design-contract"},
             "rfd3_guide": {"topic": "rotor"},
             "dock_guide": {"topic": "reading"},
             "current_scene": {},
@@ -2909,6 +4523,8 @@ def test_every_tool_runs():
             "landscape_backends": {},
             "record_note": {"text": "a note", "kind": "note"},
             "read_record": {},
+            "mutate_residue": {"file": "1ubq.pdb", "scan": "A-45"},
+            "compare_mutant": {"baseline": 1, "mutant": 2},
             "list_library": {},
             "list_campaigns": {},
             "scan_landscape": {"file": "1ubq.pdb", "rotor": "A", "axle": "B"},
@@ -2928,6 +4544,17 @@ def test_every_tool_runs():
                                  "latch": "chain A and resi 71-76"},
             "compare_states": {"file": "1ubq.pdb", "open_file": "1ubq.pdb",
                                "hold_still": "chain A and resi 1-70"},
+            # The three known-conformational-shift tools, with arguments that
+            # reach no network: ubiquitin is in no curated row and `search:
+            # false` asks the RCSB nothing, so this is the "there is no other
+            # state deposited" answer -- which is an answer, and is what this
+            # loop asks for. The real pair runs in test_conformational_shift.
+            "other_states": {"pdb_id": "1UBQ", "search": False},
+            # One file standing in for both states: the arithmetic runs, one
+            # rigid part is found and the reply says these two differ by a
+            # rigid-body placement or by nothing, which is a legitimate answer.
+            "conformational_shift": {"from": "1ubq.pdb", "to": "1ubq.pdb"},
+            "shift_frame": {"from": "1ubq.pdb", "to": "1ubq.pdb", "fraction": 0.5},
             # One structure standing in for both states and both conditions, so
             # this only asks whether the tool runs and answers; that the reply
             # calls two names for one structure not-two-states, and scores the
@@ -3066,7 +4693,7 @@ def test_every_tool_runs():
         for name, entry in agent_tools.TOOLS.items():
             if name in ("search_pdb",):            # would reach the RCSB
                 continue
-            if entry["cost"] == "gpu":             # tested through the gate
+            if entry["cost"] in ("gpu", "long"):    # tested through the gate
                 continue
             arguments = plausible.get(name)
             if arguments is None:
@@ -3696,6 +5323,29 @@ def test_rotor_not_binder():
         check("folding a chain that is not there says which chains are",
               "has no chain Z" in refused and "A, B" in refused, refused[:80])
 
+        # 21 Dec 2026: the agent named a `.cif` from its workspace (4HHB.cif) and
+        # the job reached the GPU as `no usable binder chain (asked for A; it holds
+        # A, C, G, H, L, M, P, S, T, V)` -- the letters were residue names, because
+        # an mmCIF atom loop was read as PDB columns. The file the agent names is
+        # now read as the structure it is, with its ligands.
+        import cif_text
+        from proteincad.colab_worker import alpha_carbons, atom_lines, has_ligand_context
+        calmodulin = (ROOT / "tools" / "fixtures" / "calmodulin-1cll.pdb").read_text()
+        campaign.write_file("calmodulin.cif", cif_text.pdb_to_cif(
+            calmodulin, "1CLL", label_of={"A": "X"}))
+        from_cif = run("fold_design", {"file": "calmodulin.cif", "chains": ["A"],
+                                       "runner": "mock", "num_designs": 1,
+                                       "sequencer": "ligandmpnn"})
+        sent = context.jobs.get(from_cif["job"]).spec
+        shipped = sent["complex"]["pdb"]
+        check("a .cif in the workspace can be sequenced, designing the chain asked for",
+              from_cif.get("designing") == ["A"], str(from_cif.get("designing")))
+        check("and what the worker is handed has that chain's alpha carbons in it",
+              len(alpha_carbons(l for l in atom_lines(shipped) if l[21] == "A")) > 100,
+              str(len(alpha_carbons(l for l in atom_lines(shipped) if l[21] == "A"))))
+        check("and the calcium it holds, which is what LigandMPNN is named for",
+              has_ligand_context(shipped) is True)
+
         check("saving nothing in particular is refused", "say what to save" in nothing,
               nothing[:60])
 
@@ -4233,11 +5883,412 @@ def _replay(harness, campaign):
     return agent._transcript()  # noqa: SLF001
 
 
+def test_skills():
+    section("the playbooks")
+    from proteincad import agent, agent_tools, skills
+    from proteincad.agent import Agent, Campaign
+    from proteincad.agent_tools import ToolContext, ToolError
+
+    pool = skills.load_all()
+    listed_pool = {n: s for n, s in pool.items() if s.listed}
+    references = {n: s for n, s in pool.items() if not s.listed}
+    check("there are playbooks", len(listed_pool) >= 8, str(sorted(listed_pool)))
+    check("and references: the long forms, moved out of the prompt, never listed in it",
+          len(references) >= 8 and all(n.endswith("-reference") for n in references),
+          str(sorted(references)))
+    problems = skills.lint(pool, set(agent_tools.TOOLS))
+    check("and they lint: real tools, evidence, triggers, a body", not problems,
+          "; ".join(problems)[:200])
+    check("the page's index is current",
+          skills.INDEX_FILE.is_file() and skills.INDEX_FILE.read_text() == skills.export_index(pool),
+          "run python3 tools/export_skills.py")
+    check("every playbook says what it is for in a line the prompt can carry",
+          all(0 < len(s.description) <= skills.DESCRIPTION_MAX and "\n" not in s.description
+              for s in pool.values()))
+    check("and is short enough to be read, not skimmed",
+          all(len(s.body) <= skills.PLAYBOOK_MAX for s in listed_pool.values()),
+          str({n: len(s.body) for n, s in listed_pool.items() if len(s.body) > skills.PLAYBOOK_MAX}))
+    check("a reference fits in one `load_skill` answer, which is cut at 24,000 characters",
+          all(len(s.body) <= skills.REFERENCE_MAX for s in references.values()),
+          str({n: len(s.body) for n, s in references.items() if len(s.body) > skills.REFERENCE_MAX}))
+    check("every playbook that is a distillation names the reference it came from",
+          all((f"{n}-reference" in s.body) for n, s in listed_pool.items()
+              if f"{n}-reference" in references),
+          str([n for n, s in listed_pool.items()
+               if f"{n}-reference" in references and f"{n}-reference" not in s.body]))
+
+    # The geometry gate is not only for switches: the playbook that judges a folded
+    # design says where it is, that its canonical rows may be absent, and where the
+    # reading rules live. Short, because it rides in the thread only when matched.
+    seq = listed_pool["sequence-and-site-checks"].body
+    check("the playbook that judges a folded design names the stereochemistry backends",
+          all(w in seq for w in ("`stereochemistry`", "`probe`", "`cctbx`", "install command",
+                                 "reading-switch-evidence"))
+          and "stereochemistry" in listed_pool["sequence-and-site-checks"].tools)
+
+    # What the playbooks cost every turn: the list rides in the prompt (cached, but
+    # read on each turn), and what is preloaded rides in the thread from then on.
+    # A tripwire, so adding playbooks cannot quietly make every run dearer.
+    index = skills.index_text(pool)
+    check("the playbook list in the prompt stays small (about 4 characters a token)",
+          len(index) <= 5300, f"{len(index)} characters, about {len(index) // 4} tokens")
+    check("and carries no reference: those are named by the playbook that needs them",
+          not any(f"`{n}`" in index for n in references))
+    check("and what is preloaded is capped, by count and by size",
+          skills.PRELOAD_MAX <= 2 and skills.PRELOAD_CHARS <= 14000)
+    everything_said = " ".join(t for sk in pool.values() for t in sk.triggers) + " " + " ".join(pool)
+    check("a goal never preloads a reference, whatever words it uses",
+          skills.match(everything_said, limit=99) and
+          all(pool[n].listed for n in skills.match(everything_said, limit=99)))
+
+    # The point-mutation playbook is found from the words people use for it. Only whole phrases
+    # match, so a goal that says it another way (13 of 18 rewordings tried on 22 Dec 2026 matched;
+    # "turn lysine 48 into arginine" does not) is left to the model, which sees the playbook's
+    # line in the prompt and loads it itself.
+    said_it = ["mutate residue 45 to tryptophan", "what happens if I change Leu 18 to Ala",
+               "point mutation", "substitute this residue and see how the fold changes",
+               "make the F45W mutant of ubiquitin and fold it",
+               "swap residue 45 for a tryptophan",
+               "I want to change one amino acid and see what the structure does",
+               "replace Leu18 with alanine and predict the structure",
+               "do an alanine scan of the helix", "try a few substitutions at residue 18",
+               "mutate A-45", "change the amino acid at 45",
+               "see the effect of the L18A mutation on the shape"]
+    said_else = ["design a calcium-gated hinge that opens when the ion leaves",
+                 "open 1UBQ and measure the first strand",
+                 "build a C4 rotor around an axle and scan its landscape",
+                 "fold the best three designs and report the rmsd",
+                 "continue from the previous run, last time's ring",
+                 "relax this structure with openmm",
+                 "score residue 149 with PLACER and report the prmsd",
+                 "design a binder for the spike protein"]
+    missed = [g for g in said_it if "point-mutation" not in skills.match(g, skills=pool)]
+    check("goals that ask to change a residue preload the point-mutation playbook",
+          "point-mutation" in pool and not missed, "; ".join(missed[:3]))
+    stray = [g for g in said_else if "point-mutation" in skills.match(g, skills=pool)]
+    check("and goals about anything else do not", not stray, "; ".join(stray[:3]))
+
+    # What every turn sends before the model has said a word. The prompt and the tool list
+    # ride along on each turn of every campaign (cached, but read and billed at the cache rate
+    # each time), and on 19 Dec 2026 they were about 63,000 tokens. The long manuals moved into
+    # references that are read when a goal needs them; this stops them drifting back.
+    fixed = (len(agent._instructions()) + len(json.dumps(
+        agent_tools.schemas(), separators=(",", ":")))) // 4
+    # Re-baselined on 24 Dec 2026, by the owner's decision, from 36,000 / 50,000 / 5,000.
+    # Three tools were added for known conformational shifts (`other_states`,
+    # `conformational_shift`, `shift_frame`) and the budget was already 99.6% full:
+    # 49,793 of 50,000 characters of tool prose, with 61 tools. The three carry about
+    # 3,000 characters between them, their long manuals went into
+    # `tool-manuals-motion-reference` the way fifteen other tools' did, and
+    # `compare_states` and `scan_landscape` were condensed into their references at the
+    # same time (-1,077). What is left is the cost of the capability, not a manual
+    # drifting back into the prompt, which is what these three numbers exist to catch.
+    # They are a ratchet: raise them only with a line here saying what was added and
+    # what was moved out first.
+    check("what every turn sends before the model speaks stays under 37,500 tokens",
+          fixed <= 37_500, f"about {fixed:,} tokens (it was about 63,000 on 19 Dec 2026, "
+          f"and 36,603 with 64 tools on 24 Dec)")
+    check("and the prompt itself under 30 KB, the tools' prose under 53 KB",
+          len(Path("web/agent-instructions.md").read_text()) <= 30_000
+          and sum(len(t["description"]) for t in agent_tools.schemas()) <= 53_000,
+          f"{len(Path('web/agent-instructions.md').read_text()):,} / "
+          f"{sum(len(t['description']) for t in agent_tools.schemas()):,}")
+
+    # A description that was shortened says where the rest is, and the rest is there word
+    # for word: a pointer to a manual that does not hold the tool is a tool with no manual.
+    pointed = {t["name"]: re.findall(r"`(tool-manuals-[a-z]+-reference)`", t["description"])
+               for t in agent_tools.schemas()}
+    pointed = {n: refs for n, refs in pointed.items() if refs}
+    check("at least a dozen tools had their long manual moved", len(pointed) >= 12,
+          str(sorted(pointed)))
+    check("each names a manual that exists and holds that tool's former description",
+          all(refs[0] in pool and f"TOOL: {n}\n" in pool[refs[0]].body
+              for n, refs in pointed.items()),
+          str({n: refs for n, refs in pointed.items()
+               if refs[0] not in pool or f"TOOL: {n}\n" not in pool[refs[0]].body}))
+    check("and the manual is longer than the description that points to it",
+          all(len(pool[refs[0]].body.split(f"TOOL: {n}\n", 1)[1].split("\nTOOL: ", 1)[0].strip())
+              > len(next(t["description"] for t in agent_tools.schemas() if t["name"] == n))
+              for n, refs in pointed.items()))
+
+    os.environ["PROTEINCAD_AGENT_SKILLS"] = "0"
+    try:
+        base = Path("web/agent-instructions.md").read_text()
+        check("with the switch off there are no playbooks: none listed, none matched",
+              skills.load_all() == {} and skills.match("a calcium gated hinge") == []
+              and skills.listing()["skills"] == [])
+        whole = skills.instructions_with_skills(base)
+        check("the prompt is then the prompt and the references, whole, and no list",
+              whole.startswith(base.rstrip()) and "PLAYBOOKS" not in whole
+              and all(s.body in whole for s in references.values()),
+              "the switch is a test of where the text sits, not of what the agent knows")
+        off = Path(tempfile.mkdtemp(prefix="proteincad-skills-off-"))
+        try:
+            quiet = Campaign.create(off, "design a calcium-gated hinge")
+            check("and a campaign preloads nothing",
+                  not [e for e in quiet.events() if e["type"] == "skills"])
+        finally:
+            shutil.rmtree(off, ignore_errors=True)
+        check("the exporter and the linter still see them, so the switch cannot ship an empty index",
+              len(skills.load_all(force=True)) == len(pool)
+              and skills.export_index() == skills.INDEX_FILE.read_text())
+    finally:
+        os.environ.pop("PROTEINCAD_AGENT_SKILLS", None)
+
+    text = agent._instructions()
+    check("the prompt lists every playbook, once, after the rest",
+          all(text.count(f"- `{name}` --") == 1 for name in listed_pool) and "PLAYBOOKS" in text
+          and text.index("PLAYBOOKS") > text.index("MONEY AND HONESTY"))
+    check("in the same order every time, so the cached prefix does not move",
+          skills.index_text(pool) == skills.index_text(dict(reversed(list(pool.items())))))
+
+    hinge = "design a calcium-gated hinge that opens when the ion leaves"
+    check("a goal about an ion-gated hinge loads that playbook",
+          "ion-gated-hinge-two-state" in skills.match(hinge), str(skills.match(hinge)))
+    check("a goal that is only a structure to open loads none",
+          skills.match("open 1UBQ and measure the first strand") == [])
+    for goal in ("relax this structure and report the energy", "minimise the design with OpenMM",
+                 "run a FastRelax on the loaded ring"):
+        check(f"{goal!r} loads the relax playbook, which says it is not Rosetta",
+              "relax-and-energy" in skills.match(goal), str(skills.match(goal)))
+    check("and a goal about an energy landscape does not load it by the word energy alone",
+          "relax-and-energy" not in skills.match("map the energy landscape of the ring rotation"),
+          str(skills.match("map the energy landscape of the ring rotation")))
+    check("a trigger is a whole word, so `ring` does not match `string`",
+          skills.score(skills.Skill("x", "d", ["ring"]), "a string of beads") == 0
+          and skills.score(skills.Skill("x", "d", ["ring"]), "a C4 ring") == 1)
+    check("hyphens and case do not matter",
+          skills.score(skills.Skill("x", "d", ["ion gated"]), "ION-GATED switch") == 1)
+    check("two at most are put in front of the model unasked",
+          len(skills.match("calcium gated hinge, de novo, from scratch, last time, "
+                           "previous run, no mock, positive control")) <= skills.PRELOAD_MAX)
+    check("one that is already loaded is not loaded twice",
+          "ion-gated-hinge-two-state" not in skills.match(hinge, exclude=("ion-gated-hinge-two-state",)))
+
+    root = Path(tempfile.mkdtemp(prefix="proteincad-skills-"))
+    try:
+        campaign = Campaign.create(root, hinge)
+        events = [e for e in campaign.events() if e["type"] == "skills"]
+        check("a campaign's goal brings its playbooks in, as an event in the record",
+              len(events) == 1 and "ion-gated-hinge-two-state" in events[0]["names"],
+              str([e.get("names") for e in events]))
+        check("the event is the message the model gets, and says it is not the person",
+              events[0]["prompt"].startswith("[proteinCAD, not the person]")
+              and "=== playbook: ion-gated-hinge-two-state ===" in events[0]["prompt"])
+        items = Agent(campaign, None, None)._transcript()
+        check("and a replay of the record carries it, right after the goal",
+              len(items) >= 2 and "playbook: ion-gated-hinge-two-state" in json.dumps(items[1]),
+              json.dumps(items)[:120])
+        check("it is remembered on the campaign", campaign.state.get("skills")
+              and "ion-gated-hinge-two-state" in campaign.state["skills"])
+
+        again = agent.preload_skills(campaign, "and the calcium hinge again", queue=True)
+        check("saying the same thing again loads nothing more", again == [], str(again))
+        other = agent.preload_skills(campaign, "now continue from the previous run, last time's ring",
+                                     queue=True)
+        check("something that turns the work into another kind loads that playbook, queued "
+              "for the model", other == ["campaign-memory-and-reuse"]
+              and any("campaign-memory-and-reuse" in json.dumps(i)
+                      for i in campaign.state.get("unsent", [])), str(other))
+
+        context = ToolContext(config=None, jobs=None, scans=None, campaign=campaign)
+        listed = agent_tools.run_tool(context, "list_skills", {})
+        check("`list_skills` lists them all, with when to use each, and marks the references",
+              {r["name"] for r in listed["skills"]} == set(pool)
+              and all(r["use_when"] for r in listed["skills"] if not r.get("reference"))
+              and {r["name"] for r in listed["skills"] if r.get("reference")} == set(references))
+        loaded = agent_tools.run_tool(context, "load_skill", {"name": "capacity-and-cost"})
+        check("`load_skill` returns the playbook and where it came from",
+              loaded["playbook"] and loaded["evidence"] and loaded["name"] == "capacity-and-cost")
+        check("and records that it was loaded", "capacity-and-cost" in campaign.state["skills"])
+        refusal = ""
+        try:
+            agent_tools.run_tool(context, "load_skill", {"name": "no-such-thing"})
+        except ToolError as error:
+            refusal = str(error)
+        check("an unknown name is refused with the names there are",
+              "capacity-and-cost" in refusal, refusal[:80])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_mcp():
+    section("the MCP server")
+    import subprocess
+
+    home = Path(tempfile.mkdtemp(prefix="proteincad-mcp-"))
+    env = {**os.environ, "PROTEINCAD_DATA_DIR": str(home)}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "check", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "start_campaign",
+                    "arguments": {"goal": "a calcium-gated hinge, de novo"}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "list_skills", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+         "params": {"name": "gpu_start", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+         "params": {"name": "approve_spend", "arguments": {"key": "not-a-key"}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "no_such_tool", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "resources/list"},
+        {"jsonrpc": "2.0", "id": 9, "method": "prompts/get",
+         "params": {"name": "real-design-contract"}},
+        {"jsonrpc": "2.0", "id": 10, "method": "bogus/method"},
+    ]
+    try:
+        run = subprocess.run([sys.executable, "-m", "proteincad.mcp"], cwd=ROOT, env=env,
+                             input="\n".join(json.dumps(m) for m in messages) + "\n",
+                             capture_output=True, text=True, timeout=120)
+        lines = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+        check("every line on stdout is a protocol message, nothing else",
+              len(lines) == 10 and all(m.get("jsonrpc") == "2.0" for m in lines),
+              f"{len(lines)} lines; stderr: {run.stderr[-120:]}")
+        by_id = {m["id"]: m for m in lines}
+        check("it answers initialize with the version asked for and its tools, "
+              "resources and prompts",
+              by_id[1]["result"]["protocolVersion"] == "2025-06-18"
+              and {"tools", "resources", "prompts"} <= set(by_id[1]["result"]["capabilities"]))
+        from proteincad import agent_tools
+        names = [t["name"] for t in by_id[2]["result"]["tools"]]
+        check("it offers every tool the agent has, and two of its own",
+              set(agent_tools.TOOLS) <= set(names)
+              and {"start_campaign", "approve_spend"} <= set(names)
+              and len(names) == len(agent_tools.TOOLS) + 2, f"{len(names)} tools")
+        check("each has a schema a client can validate against",
+              all(t["inputSchema"].get("type") == "object" and t["description"]
+                  for t in by_id[2]["result"]["tools"]))
+        started = json.loads(by_id[3]["result"]["content"][0]["text"])
+        check("starting a campaign returns the playbooks the goal matches, in full",
+              any(p["name"] == "ion-gated-hinge-two-state" and p["playbook"]
+                  for p in started["playbooks"]), str([p["name"] for p in started["playbooks"]]))
+        check("a tool call is answered like the agent would answer it",
+              not by_id[4]["result"]["isError"]
+              and "skills" in json.loads(by_id[4]["result"]["content"][0]["text"]))
+        refused = by_id[5]["result"]
+        check("a tool that costs money is refused, with the reason and a key",
+              refused["isError"] and "approval_key" in refused["content"][0]["text"],
+              refused["content"][0]["text"][:90])
+        check("approving a key nobody was refused with does nothing",
+              by_id[6]["result"]["isError"] and "no refused request" in by_id[6]["result"]["content"][0]["text"])
+        check("an unknown tool is an error the client can read",
+              by_id[7]["result"]["isError"])
+        check("the playbooks are resources and prompts",
+              any(r["uri"].startswith("proteincad://skills/") for r in by_id[8]["result"]["resources"])
+              and "Follow this playbook" in by_id[9]["result"]["messages"][0]["content"]["text"])
+        check("an unknown method is a protocol error, not a crash",
+              by_id[10].get("error", {}).get("code") == -32601)
+
+        found = list((home / "agents").glob("*/campaign.json"))
+        events = []
+        for path in found:
+            log = path.parent / "events.ndjson"
+            if log.is_file():
+                events += [json.loads(l) for l in log.read_text().splitlines() if l.strip()]
+        kinds = {e.get("type") for e in events}
+        check("what it did is in a campaign record the panel can list",
+              found and {"goal", "call", "result"} <= kinds, f"{len(found)} campaigns; {sorted(kinds)}")
+        check("and the refusal was recorded as a refusal, not as spending",
+              not any(e.get("type") == "result" and e.get("name") == "gpu_start" and e.get("ok")
+                      for e in events))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def test_instructions():
     section("the instructions")
     from proteincad.agent import _instructions
+    from proteincad import skills as _skills
 
     INSTRUCTIONS = _instructions()
+    # What the agent can reach: the prompt, and every playbook and reference it can
+    # load. The long manuals moved out of the prompt (19 Dec 2026) to be read when a
+    # goal needs them, so a fact that lives there is still told to the agent -- but
+    # the few that are not about any one task must stay in the prompt itself.
+    REACHABLE = INSTRUCTIONS + "\n" + "\n".join(
+        s.body for s in _skills.load_all(force=True).values())
+    IN_THE_PROMPT = {
+        "record_note", "mock", "save_result", "placeholder", "list_library",
+        "list_campaigns", "dead ends", "also_in", "svd did not converge",
+        "placeholder_input", "keeps none of the protein",
+        "working a problem, not a recipe", "stop check", "pin less", "`unindex`",
+        "is not watching", "plddt", "scan_landscape",
+    }
+
+    # The owner has no server-side cap (20 Dec 2026), so what stops an agent from
+    # spending is what it is told. Held here because the rule it replaced -- "if you
+    # are unsure whether to spend a job, spend it" -- was written to cure a real
+    # failure (campaigns built on `mock` because the budget looked too precious), and
+    # a later edit could bring either extreme back without anything failing.
+    _prompt = INSTRUCTIONS
+    check("the prompt no longer tells the agent to spend a job when unsure",
+          "If you are unsure whether to spend a job, spend it" not in _prompt
+          and "not conserved" not in _prompt)
+    check("it says plainly that without a server cap the agent is the cap",
+          "YOU ARE THE CAP" in _prompt and "no daily or at-once limit" in _prompt)
+    for phrase, why in (
+            ("Each job answers ONE question", "a question written down before each job"),
+            ("Free before paid", "free tools and the record before a paid job"),
+            ("One probe, then scale", "a small first job, then more only if it was close"),
+            ("Do not fan out to save time", "no fan-out"),
+            ("How many designs go in a job is yours to decide", "the agent chooses the count"),
+            ("Batch; do not split", "batching amortizes the model load"),
+            ("Unneeded work is a cost too", "no calls whose answer changes nothing"),
+            ("Stop when you have the answer", "a stop rule"),
+            ("One machine, the cheapest card", "hardware"),
+            ("Say what you spent", "a spend line in every report")):
+        check(f"the prompt carries the rule: {why}", phrase in _prompt)
+    check("and frugal does not turn into timid: mock is still not the answer, and no asking leave",
+          "never the answer to \"is this worth a job\"" in _prompt.replace("\n", " ").replace("  ", " ")
+          and "Frugal is not timid" in _prompt)
+    # The count is the agent's to choose (the owner's cap of eight was lifted, 20 Dec
+    # 2026), and what it is told to choose by has to be true. Each number below is
+    # held to the function that produces it, so the prompt cannot drift from the
+    # calibration the server refuses jobs with.
+    from proteincad.colab_worker import estimate_seconds, designs_that_fit
+    for residues, said_s, phrase in ((30, 50, "about 50 s a design at 30 residues"),
+                                      (80, 65, "65 s at 80"), (150, 100, "100 s at 150"),
+                                      (200, 140, "140 s at 200")):
+        actual = estimate_seconds(residues, 2) - estimate_seconds(residues, 1)
+        check(f"the prompt's seconds per design at {residues} residues is what the estimator gives",
+              phrase in _prompt and abs(actual - said_s) <= 5,
+              f"estimator says {actual} s; prompt says {phrase!r}")
+    check("it says to size to 40 minutes, because an hour returns nothing",
+          "Aim for 40 minutes" in _prompt and "returns NOTHING" in _prompt)
+    check("it says what to do for the engines with no estimate: pilot, then divide",
+          "ESM3, Proteina, RFdiffusionAA and RFdiffusion3 have no" in _prompt
+          and "divide by its `total`" in _prompt)
+    check("and that a batch beats a split, with the figure",
+          "ten one-design jobs cost roughly twice one ten-design job" in _prompt)
+    _ratio = (10 * estimate_seconds(80, 1)) / estimate_seconds(80, 10)
+    check("which is true: ten jobs of one design are about twice one of ten at 80 residues",
+          1.8 <= _ratio <= 2.6, f"{_ratio:.2f}x")
+    check("the 40-minute aim is inside the wall the prompt names, at every length it quotes",
+          all(designs_that_fit(r, 2400) >= 1 for r in (30, 80, 150, 200)))
+    check("the size of a job follows the question, because a pass rate needs its number",
+          "Size it to the question" in _prompt and "fixed in advance" in _prompt)
+    check("the spending section stays in the prompt, which every campaign reads",
+          _prompt.index("MONEY AND HONESTY") < _prompt.index("YOU ARE THE CAP"))
+    _all = _skills.load_all(force=True)
+    check("the cost playbook says what to do where nothing caps you, and why the ceiling is not a budget",
+          "WHERE NOTHING CAPS YOU" in _all["capacity-and-cost"].body
+          and "reaching it means something looped" in _all["capacity-and-cost"].body)
+    check("the unattended playbook makes the campaign budget the only brake, and forbids raising it",
+          "UNATTENDED IS WHERE THE BRAKE MATTERS MOST" in _all["stall-recovery-and-unattended"].body
+          and "Never raise the budget yourself" in _all["stall-recovery-and-unattended"].body)
+    check("the cost playbook tells the agent how to choose the count, and to batch",
+          "How many designs in a job is your call" in _all["capacity-and-cost"].body
+          and "Batch, do not split" in _all["capacity-and-cost"].body)
+    check("the pilot playbook says a pilot is one small job, not a batch",
+          "A PILOT IS ONE JOB" in _all["preflight-and-triage"].body)
+    check("the brief playbook puts the spend in units, sized to the question",
+          "Put the spend in the brief in units" in _all["goal-to-protocol-brief"].body)
+    check("and the contract playbook forbids a job with no question",
+          "no written question" in _all["real-design-contract"].body)
 
     # The prompt is a file now, because the agent in the browser needs the same
     # one and cannot import Python. If the two ever stop being the same file,
@@ -4326,13 +6377,17 @@ def test_instructions():
          "a campaign that stops to ask whether to use the protocol that does the "
          "job has not done it"),
     ]:
-        check(f"the agent is told about {phrase}", phrase in INSTRUCTIONS.lower(), why)
+        check(f"the agent is told about {phrase}", phrase in REACHABLE.lower(), why)
+        if phrase in IN_THE_PROMPT:
+            check(f"and it is in the prompt itself, not behind a playbook: {phrase}",
+                  phrase in INSTRUCTIONS.lower(),
+                  "it is about every task, or the harness refers to it by name")
 
     # Named in the prose, not merely reachable through the catalogue: each of
     # the three is picked for a different question, and an agent that knows only
     # that they exist defaults to the first one every time.
     for engine in ("rfdiffusion", "esm3", "proteina"):
-        check(f"and told when to reach for {engine}", engine in INSTRUCTIONS.lower())
+        check(f"and told when to reach for {engine}", engine in REACHABLE.lower())
     # The specific wrong conclusion that cost a campaign its results: a real
     # runner failed, mock still answered, and twenty tool calls later everything
     # measured correctly and meant nothing.
@@ -5144,17 +7199,25 @@ def main() -> int:
     test_ligandmpnn_stage_two()
     test_placeholder_travels()
     test_instructions()
+    test_skills()
+    test_mcp()
     test_stop_check()
+    test_repeated_refusals()
+    test_compaction()
     test_budget()
     test_empty_search()
     test_current_scene()
     test_gate()
     test_approval_runs_it()
     test_auto_approve()
+    test_relax_tools()
+    test_point_mutation()
+    test_conformational_shift()
     test_replay()
     test_tool_errors()
     test_truncated()
     test_cancel()
+    test_delete_while_working()
     test_delete_campaign()
     test_api_routes()
 

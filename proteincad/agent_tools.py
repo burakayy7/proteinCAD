@@ -18,10 +18,14 @@ Each entry declares what it costs:
 
     cost "none"   reading, measuring, writing a file in the workspace
     cost "cpu"    minutes of this machine (a landscape scan)
+    cost "long"   a run expected to take more than ten minutes of THIS machine
+                  (a relax of a big structure). Needs a person's yes for that
+                  call, and a campaign told "do not ask me" does not give it:
+                  what is being protected is a laptop, not a budget.
     cost "gpu"    money. Needs approval unless the campaign was told otherwise.
 
-The cost is not advisory. agent.py reads it, and a `gpu` tool does not run
-until a human has pressed Approve.
+The cost is not advisory. agent.py reads it, and a `gpu` or `long` tool does not
+run until a human has pressed Approve.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ import copy
 import json
 import math
 import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
@@ -38,12 +43,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import emdb, headless, mock_design
+from . import assay_bridge, emdb, headless, mock_design, skills
+from . import mutate as mutate_module
+from . import mutations as point_mutations
+from . import shift as shift_module
+from . import geometry as geometry_backend
 from . import stereo as stereo_backends
 from .analysis import analyse_structure
-from .colab_worker import (DEFAULT_STEPS, ENGINES, LOAD_SECONDS, describe_options,
-                           designs_that_fit, estimate_seconds, minutes,
-                           residues_that_fit, seconds_per_step)
+from .colab_worker import (ENGINES, LOAD_SECONDS, describe_options, minutes,
+                           seconds_per_step)
 
 # The engines the agent may name, read off the catalogue rather than listed.
 #
@@ -56,7 +64,7 @@ from .design import (REAL_RUNNERS, build_fold_spec, build_fold_spec_for_text,
                      build_multistate_fold_spec, build_placer_spec,
                      build_placer_spec_for_text, build_predict_spec,
                      build_predict_spec_for_entities, build_predict_spec_for_text,
-                     build_dock_spec, dock_runner, gpu_machine, symmetry_copies, validate_spec)
+                     build_dock_spec, dock_runner, gpu_machine, unfinishable, validate_spec)
 from .colab_worker import (placer_describe_options, predict_describe_options, site_name, PLACER_SAMPLES,
                            PLACER_INLINE_SAMPLES, DOCK_KEEP, DOCK_OPTIONS, DOCK_READING,
                            RPXDOCK_TABLES, dock_describe_options)
@@ -214,9 +222,9 @@ def run_tool(context: ToolContext, name: str, arguments: dict) -> dict:
     # approve GPU time for a job that cannot run reads as though it could.
     _refuse_before_asking(context, name, arguments)
 
-    if cost_of(context, name, arguments) == "gpu":
+    if cost_of(context, name, arguments) in ("gpu", "long"):
         if approval_key(name, arguments) not in context.approved:
-            raise NeedsApproval(name, arguments, _why_approval(name, arguments))
+            raise NeedsApproval(name, arguments, _why_approval(name, arguments, context))
 
     return entry["run"](context, arguments)
 
@@ -381,12 +389,19 @@ def _refuse_before_asking(context: ToolContext, name: str, arguments: dict) -> N
     if name == "predict_structure":
         _refuse_predict(context, _predict_runner(context, arguments))
         _refuse_placeholder_input(context, str(arguments.get("file") or ""))
+        _refuse_mutate_before_asking(context, arguments)
         return
     if name == "dock_structures":
         _refuse_dock(context, arguments)
         return
     if name == "link_lobes":
         _refuse_link_before_asking(context, arguments)
+        return
+    if name in ASSAY_TOOLS:
+        # Certain and free: the repository is there or it is not, the file exists or
+        # it does not, and the estimate is arithmetic. Nobody is asked to accept a
+        # twenty-minute run that could never have started.
+        _refuse_assay_before_asking(context, name, arguments)
         return
     if name not in ("submit_design", "fold_design", "score_site"):
         return
@@ -453,7 +468,9 @@ def approval_key(name: str, arguments: dict) -> str:
     return name + ":" + json.dumps(arguments, sort_keys=True, default=str)
 
 
-def _why_approval(name: str, arguments: dict) -> str:
+def _why_approval(name: str, arguments: dict, context: ToolContext | None = None) -> str:
+    if name in ASSAY_TOOLS and context is not None:
+        return _assay_request_text(context, name, arguments)
     if name == "gpu_start":
         return "Starting the GPU instance costs money for as long as it runs."
     if name == "cpu_start":
@@ -468,6 +485,8 @@ def _why_approval(name: str, arguments: dict) -> str:
         return (f"This runs PLACER on {runner}: {samples} models of the site, "
                 "billed per second of GPU time. (On a deployment with PLACER "
                 "installed locally this is free and does not ask.)")
+    if name == "predict_structure" and _asked_mutation(arguments):
+        return _pair_approval(arguments)
     if name == "predict_structure":
         samples = int(arguments.get("samples") or 1)
         return (f"This predicts a complex with Boltz-1 on "
@@ -1114,6 +1133,179 @@ def strip_ligand(context: ToolContext, args: dict) -> dict:
     return {"file": path.name, "from": source, **done}
 
 
+# ---------------------------------------------------------------- point mutation
+#
+# Three things here, and the wording keeps them apart. `mutate_residue` is a MODEL: a side
+# chain placed on a backbone that does not move, in milliseconds, free. `predict_structure`
+# with `mutate` is a PREDICTION: the mutant and its wild type, two jobs made the same way.
+# `compare_mutant` is the SHIFT between those two, set against how far two wild-type samples
+# differ from each other. None of them is a stability change, an affinity or an effect on
+# function, and "nothing moved" is what most single substitutions give.
+#
+# The page's agent has the same three in web/src/agent/tools.js. The sentences below are word
+# for word the same there, and `tools/check_agent.mjs` sends one request through both and
+# compares what comes back.
+
+MUTATE_READING = (
+    "`clash_count` and `worst_overlap` are overlaps between heavy atoms in a rigid model: no "
+    "clash means the side chain fits where this backbone is, not that the protein is stable or "
+    "that the change does nothing. `contacts` count neighbours, not energy. Only a prediction "
+    "(`predict_structure` with `mutate`, then `compare_mutant`) lets the backbone move, and "
+    "that is a shift, not a stability change.")
+
+MUTATE_NO_FIT = (
+    "no alternative places without a clash in this model. Say so, and do not spend a "
+    "prediction on this position unless the person asked: a clash in a rigid model can vanish "
+    "when the backbone moves, which makes it their call and not yours.")
+
+COMPARE_READING = (
+    "Read `verdict` with `limits`. A predicted shift is not a change in stability, an affinity "
+    "or an effect on function. Boltz-1 moves little for one substitution, so no shift is "
+    "expected and is NOT evidence of no effect. With one wild-type sample there is no noise "
+    "floor (`noise` is null) and a shift cannot be told from sampling. A shift beyond noise is "
+    "something to check (another seed, `score_site` on the site), not a finding. The 1.0 A core "
+    "cutoff and the 0.5 A noise minimum are conventions, not measurements.")
+
+SHIFT_MOVED_SHOWN = 8
+MUTANT_SAMPLES = 2
+
+
+def _mutate_refusal(error) -> ToolError:
+    """A refusal out of the swap module, with its code: the page says the same words."""
+    code = getattr(error, "code", "")
+    return ToolError(f"{error} [{code}]" if code else str(error))
+
+
+def _mutable_structure(context: ToolContext, source: str):
+    """The structure of a workspace file, as the swap module reads it."""
+    try:
+        return mutate_module.read_structure(_text(context, source), source)
+    except mutate_module.MutateError as error:
+        raise _mutate_refusal(error) from error
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+
+
+def _scan_index(structure, asked) -> int:
+    """Which residue `scan` means: `A-45`, `A:45`, or `45` where there is one protein chain."""
+    text = str(asked).strip()
+    found = re.fullmatch(r"(?:([A-Za-z0-9]+)[-:])?(-?\d+)([A-Za-z]?)", text)
+    if not found:
+        raise ToolError(f"cannot read '{text}' as a residue to scan: write it as "
+                        "<chain>-<number>, for example A-45 [unreadable]")
+    chain, number, insertion = found.group(1), int(found.group(2)), found.group(3).upper()
+    if chain is None:
+        chains = mutate_module.protein_chain_ids(structure)
+        if len(chains) != 1:
+            raise ToolError(f"'{text}' gives no chain and this structure has "
+                            + (f"more than one protein chain ({', '.join(chains)})" if chains
+                               else "no protein chain")
+                            + f": name the chain, for example {(chains or ['A'])[0]}-{number}"
+                            " [ambiguous_chain]")
+        chain = chains[0]
+    for probe in ("ALA", "GLY"):
+        try:
+            return mutate_module.parse_mutations_for(
+                {f"{chain}-{number}{insertion}": probe}, structure)[0]["residueIndex"]
+        except mutate_module.MutateError as error:
+            if error.code != "same_residue":
+                raise _mutate_refusal(error) from error
+    raise ToolError(f"{chain}-{number}{insertion} cannot be scanned [refused]")
+
+
+def _mutant_tag(results: list, chains: int) -> str:
+    """`L18W`, or `A.L18W` where two protein chains could be mixed up; several joined by `_`."""
+    return point_mutations.tag_of(results, chains)
+
+
+def _mutant_name(source: str, results: list, chains: int) -> str:
+    return f"{source.rsplit('.', 1)[0]}-{_mutant_tag(results, chains)}.pdb"
+
+
+MUTATE_KEPT = ("label", "chain", "number", "insertion", "from", "to", "rotamer", "clash_count",
+               "worst_overlap", "clashes", "contacts", "warnings", "flags")
+
+
+@tool(
+    "mutate_residue",
+    """Swap a residue's side chain for another on the fixed backbone and say whether the new one fits, in milliseconds. Free, no GPU. `changes`: `{"A-45": "TRP"}`, `A:L45W` or a list (one of the 20; refused by name otherwise, the wild type too). Writes a copy `<file>-L45W.pdb` (or `name`) and answers per change: `clash_count`, `worst_overlap`, `clashes`, `contacts` lost and gained, `rotamer`, `warnings`, `flags`. `scan` (a residue, `A-45`) ranks the 19 alternatives by fit and writes NO file: do it before spending a prediction.
+A MODEL, not a prediction: one side chain on a backbone that does not move, hydrogens dropped, nothing folded or relaxed; it says nothing about stability, binding or function. Do not spend a prediction on a substitution the scan says clashes unless the person asked; if none fits, say so and stop. PDB or mmCIF in, PDB out.""",
+    {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "description": "A structure in the workspace"},
+            "changes": {"description": "What to change: `{\"A-45\": \"TRP\"}`, `\"A:L45W\"` or "
+                                       "`\"A-45-TRP\"`, or a list of them",
+                       "anyOf": [{"type": "object"}, {"type": "string"},
+                                 {"type": "array", "items": {"anyOf": [{"type": "object"},
+                                                                        {"type": "string"}]}}]},
+            "scan": {"type": "string",
+                     "description": "Instead: a residue, `A-45`, to rank the 19 alternatives at. "
+                                    "Writes nothing."},
+            "name": {"type": "string",
+                     "description": "What to call the copy (default `<file>-L45W.pdb`)"},
+        },
+        "required": ["file"],
+    },
+)
+def mutate_residue(context: ToolContext, args: dict) -> dict:
+    source = _name(args.get("file"))
+    asked = args.get("changes")
+    has_changes = asked not in (None, "", [], {})
+    scan = str(args.get("scan") or "").strip()
+    if has_changes and scan:
+        raise ToolError("give `changes` to make a swap or `scan` to rank the alternatives at one "
+                        "residue, not both")
+    if not has_changes and not scan:
+        raise ToolError("say what to do: `changes` (for example {\"A-45\": \"TRP\"}) to swap "
+                        "residues, or `scan` (for example A-45) to rank the alternatives at one")
+    _refuse_placeholder_input(context, source)
+    structure = _mutable_structure(context, source)
+    if scan:
+        index = _scan_index(structure, scan)
+        try:
+            report = mutate_module.scan_report(structure, index)
+        except mutate_module.MutateError as error:
+            raise _mutate_refusal(error) from error
+        rows = report["alternatives"]
+        fits = [row["to"] for row in rows if row["clash_count"] == 0]
+        return {
+            "scan": report["residue"], "from": source, "written": None, "alternatives": rows,
+            "fits": fits,
+            "verdict": (f"{len(fits)} of {len(rows)} alternatives place without a clash in this "
+                        "model, best first; that is the order of a rigid model's fit, not a "
+                        "prediction of anything" if fits else MUTATE_NO_FIT),
+            "thresholds": report["thresholds"], "caveat": report["caveat"],
+            "how_to_read": MUTATE_READING,
+        }
+    out = _name(args["name"]) if args.get("name") else ""
+    try:
+        text, results = mutate_module.mutate_pdb_text(_text(context, source), asked)
+    except mutate_module.MutateError as error:
+        raise _mutate_refusal(error) from error
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    chains = len(mutate_module.protein_chain_ids(structure))
+    out = out or _mutant_name(source, results, chains)
+    if not out.lower().endswith(".pdb"):
+        out += ".pdb"
+    if out == source:
+        raise ToolError(f"`{out}` is the file this copy is made from, and a copy that replaced "
+                        "its source would leave no wild type to compare it with. Give it "
+                        "another name.")
+    path = context.campaign.write_file(out, _carry(context, text, source))
+    return {
+        "file": path.name, "from": source, "mutated": [
+            f"{r['label']} {r['from']}->{r['to']}" for r in results],
+        "changes": [{key: r.get(key) for key in MUTATE_KEPT} for r in results],
+        "caveat": results[0]["caveat"], "how_to_read": MUTATE_READING,
+        "next": (f"`predict_structure` with `file` `{source}` and `mutate` predicts this swap "
+                 "beside its wild type: from the original file, not from this copy, because the "
+                 "wild type is the file's own sequence. Scan first, so that a position that "
+                 "clashes is not paid for."),
+    }
+
+
 @tool(
     "sequence_identity",
     """How much of one structure's sequence is the same as another's, position for position:
@@ -1714,69 +1906,17 @@ def _spec_for(context: ToolContext, args: dict) -> tuple[dict, dict]:
 def _check_it_can_finish(context: ToolContext, spec: dict, runner: str) -> None:
     """Refuse a job the GPU's own time limit will kill before it finishes.
 
-    The limit is a wall, not a budget: a job stopped at 59 minutes returns
-    nothing at all, so the hour buys exactly as much as not starting. Nothing
-    downstream could see the wall coming -- the agent picked a length, the
-    worker killed it an hour later, and the only advice in the failure was
-    "fewer designs, or a smaller target". Running the arithmetic here turns
-    that hour into an instant refusal that names the two numbers that fit.
+    The arithmetic and the sentence are `design.unfinishable`, shared with the
+    hosted API, so the agent here and the page's agent are refused in the same
+    words by the same function. This only decides whether it applies: mock is
+    instant, so it is never refused for time.
     """
-    # mock is instant, and the arithmetic below is RFdiffusion's: it is a fit to
-    # that model's steps and residue count. ESM3 and Proteina-Complexa do not
-    # denoise on the same schedule, so applying it to them would refuse jobs
-    # that fit and accept jobs that do not -- a guess dressed as a limit.
-    #
-    # RFdiffusionAA is excluded for the same reason and it is worth being
-    # explicit, because this one looks like it should fit: it is the same entry
-    # point, the same denoiser and the same counting steps. It is not the same
-    # network -- 32 main blocks over an all-atom representation, and upstream's
-    # own protocols use 100 and 200 steps where RFdiffusion's use 50 -- so
-    # RFdiffusion's seconds-per-step would badly underestimate it, which is the
-    # dangerous direction: it would let through exactly the jobs the hour kills.
-    # No measurement exists for it on this deployment yet, so there is no guard
-    # rather than a flattering one. `numDesigns` defaults to 1 for this engine,
-    # which is the mitigation that does not require a number.
-    if (runner not in REAL_RUNNERS
-            or str(spec.get("engine") or "") in ("esm3", "proteina",
-                                                 "rfdiffusion_aa", "rfdiffusion3")):
-        # RFdiffusion3 for the same reason and one more: it has been measured,
-        # on a laptop's GPU, and what that says about a T4 is nothing.
+    if runner not in REAL_RUNNERS:
         return
-    binder = spec.get("binder") or {}
-    run = spec.get("run") or {}
-    if str(binder.get("contigs") or "").strip():
-        return  # a hand-written contig states lengths this cannot read off
-    residues = int(binder.get("lengthMax", 0) or binder.get("lengthMin", 0) or 0)
-    if residues < 1:
-        return
-    designs = int(run.get("numDesigns") or 1)
-    steps = int(run.get("steps") or DEFAULT_STEPS)
     limit = int(getattr(context.config, "gpu_job_seconds", 3600) or 3600)
-    wanted = estimate_seconds(residues, designs, steps)
-    if wanted <= limit:
-        return
-
-    copies = symmetry_copies(spec)
-    fits = designs_that_fit(residues, limit, steps)
-    smaller = residues_that_fit(limit, designs, steps, multiple=max(1, copies))
-    advice = []
-    if fits >= 1:
-        advice.append(f"{fits} design{'s' if fits > 1 else ''} at this size "
-                      "(submit the rest as separate jobs)")
-    if smaller >= 4 * max(1, copies):
-        per = f", {smaller // copies} per subunit" if copies > 1 else ""
-        advice.append(f"{smaller} residues{per} at {designs} design"
-                      f"{'s' if designs > 1 else ''}")
-    if steps >= 40:
-        advice.append("steps: 25, which halves the cost and still gives a backbone "
-                      "worth triaging")
-    raise ToolError(
-        f"this job cannot finish: {designs} design{'s' if designs > 1 else ''} of "
-        f"{residues} residues at {steps} steps is about {minutes(wanted)} of GPU time, "
-        f"and the worker stops a job at {minutes(limit)} and returns nothing. "
-        f"RFdiffusion denoises every copy every step, so symmetry does not make this "
-        f"cheaper -- cost goes as the square of the TOTAL length. What fits: "
-        + "; or ".join(advice) + ".")
+    why = unfinishable(spec, limit)
+    if why:
+        raise ToolError(why)
 
 
 @tool(
@@ -1828,153 +1968,14 @@ def assemble_complex(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "fold_design",
-    """Take a backbone on to stage two: design a sequence for it with ProteinMPNN
--- or LigandMPNN, see `sequencer` -- and fold that sequence back to see whether
-it returns to the shape asked for. This is where the numbers that say whether a
-design worked come from -- rmsd_to_backbone and plddt. Under 2 A with pLDDT
-above 80 is the usual bar.
+    """Stage two: design a sequence for a backbone (ProteinMPNN, or LigandMPNN: `sequencer`) and fold it back to see whether it returns to the shape asked for. `rmsd_to_backbone` and `plddt` are the numbers that say a design worked (usual bar: under 2 A, pLDDT over 80). Costs GPU.
 
-Takes either a `job` and `design`, or any `file` in the workspace -- including
-one you assembled yourself with make_ring or assemble_complex, which is the only
-way an assembly you built gets a sequence. With a file, `chains` says which to
-design and everything else is held fixed and seen: for a rotor on an axle,
-design the ring and let the axle keep its own sequence.
+Input: a `job` and `design`, or any `file` in the workspace (including an assembly you built: the only way it gets a sequence). With a file, `chains` is what is designed and everything else is held, fixed and seen. `hold` keeps residues, with one rule for ties: a residue held in only some of the chains of a tie would be redesigned silently, so it is refused: hold the same positions in every chain of the tie, or none. Copies: `tie` = one sequence for every designed chain (a ring is N copies of one subunit: untied they get N sequences and cannot be made from one gene); `tie_groups` = one shared sequence per group of chains, for an assembly of several proteins (a C8 axle in a C4 rotor is two groups). `membrane` takes the `membrane` tool's reply and designs for the bilayer.
+`states` designs ONE sequence for several conformations (each `{"file", "chains", "weight"}`, same chain order and length). All-positive weights are COMPATIBILITY; a negative weight asks for a preference; neither is evidence of one: read `preference.realized` and its `verdict`, never the weight or the margin. Weights need `sequencer: proteinmpnn`.
+`sequencer`: `auto` (the default) picks LigandMPNN where the structure has a ligand, ion or nucleic acid for it to see, else ProteinMPNN; `source` on each design says which ran. `mpnn_confidence` and `ligand_confidence` are the model's own confidence: not a fold check, not an affinity. The `ligandmpnn` RUNNER is free and does NOT fold (`folded: false`): a sequence and no check.
+`score_site: true` runs stage three as each design is made (`site_prmsd`, read like `score_site`: under 2.0 trustworthy): use it whenever the point is a site, because the fold check says nothing whatsoever about side chains. It is part of this job: no second approval, no second queue slot.
 
-`tie` makes every designed chain come back with the SAME sequence. A ring is N
-copies of one subunit, so tie it -- untied, N copies get N different sequences,
-which is not a homo-oligomer and cannot be expressed from one gene.
-
-`tie_groups` is `tie` for an assembly of more than one protein: a list of chain
-groups, each of which comes back with one shared sequence, independent of the
-others. A C8 axle threaded through a C4 rotor is TWO proteins -- pass
-`[["A","B","C","D","E","F","G","H"], ["I","J","K","L"]]` and you get two
-sequences, one per component, each a proper homo-oligomer. `tie` alone would
-demand a single sequence for all twelve chains, which is a different molecule
-from the one you designed, and no tie at all returns twelve different ones.
-Use this whenever you are sequencing an assembly rather than a single part.
-
-`membrane` takes the reply from the `membrane` tool and designs for the
-bilayer: residues in the hydrophobic core are pushed toward the aliphatics and
-hard away from buried charge, and the headgroup bands toward tryptophan and
-tyrosine. Without it a transmembrane rotor is designed as though it were
-soluble, which is the single commonest way an ion-driven motor comes out
-unable to sit in a membrane at all.
-
-`states` designs ONE sequence for the same backbone in SEVERAL conformations,
-instead of `file`. A motor needs two shapes: an ion-driven rotor has a
-protonated state and a deprotonated one with different preferred angles, and
-the sequence has to be the same in both because it is one protein. Designing
-against either shape alone gives a sequence that is optimal for that one and
-arbitrary in the other. Pass `[{"file": ..., "chains": [...]}, ...]` -- the
-chains are tied position by position in the order given, so corresponding
-chains must be listed in the same order and be the same length. Two states are
-the usual case and not a limit: three or more tie the same way.
-
-Each state takes a `weight`, default 1, and THIS is what makes a switch. The
-tied decoding sums the states' logits before it picks a residue, and the weight
-is that state's coefficient in that sum. All-positive weights ask for a sequence
-that suits every state at once -- COMPATIBILITY, which is not a switch and is
-the thing most often mistaken for one. A NEGATIVE weight asks the sequence to
-disfavour that conformation, and the magnitude is how much. For a hinge that
-should sit closed, pass the closed state at 1 and the open state at something
-negative:
-`states=[{"file": closed, "weight": 1}, {"file": open, "weight": -0.5}]`.
-A weight as negative as the positive one asks a sequence to fit one state and
-actively break the other, which for two similar states is near a contradiction.
-Measured on a 40-degree calmodulin hinge, 30 Nov 2026, as the weight on the
-second state went +1, 0, -0.5, -1: the sequence's margin between the two states
-rose 0.0060, 0.0146, 0.0601, 0.0906, so the weight does act and its sign is not
-inverted -- but its own design score went 0.938, 0.971, 1.184, 3.545, and only
--1 beat its shuffled control, by +0.0613 against 0.0559 of noise. At -0.5 the
-design showed no preference that shuffling its own residues did not show.
-So the useful range is narrow and the cost is steep: read `preference` on each
-design, never the weight, to say whether a sequence prefers a state.
-`weights` and `weights_by_state` come back in the reply, so report what was
-asked for rather than what was meant.
-
-Weights need `sequencer: proteinmpnn`. LigandMPNN runs here through Foundry's
-sampler, which ties chains by name and takes no per-chain coefficient, so a
-weighted job naming it is refused rather than quietly returning a compatibility
-sequence. That is a real cost for an ion site, which LigandMPNN is otherwise the
-right model for: the way round it is an unweighted LigandMPNN pass to see the
-ion and a weighted ProteinMPNN pass for the preference, read together.
-
-Every design of a multi-state job carries `preference`, which is the
-measurement the weight does not make for itself. It scores that design against
-each state ON ITS OWN FILE -- so it is the one number here the states sharing a
-file cannot distort -- and reports `states` (one score each), `prefers` (the
-state the sequence actually suits, lowest score winning), `margin` (how far
-clear of the next), `control` (the same margin for several shuffles of the same
-sequence, mean and spread) and `realized` = margin - control margin, with a
-`verdict` in words.
-
-Read `realized`, not `margin`. The control holds composition fixed and destroys
-the arrangement, so a margin the control reproduces belongs to the two
-backbones -- one conformation is simply easier to write any sequence for -- and
-not to the design. `verdict` says `within noise` when `realized` does not clear
-the control's scatter plus the decoding-order spread, and that is the common
-case: say so rather than quoting the margin.
-
-The number is a mean negative log likelihood per residue, lower better. It is
-NOT a free energy, not an affinity and not a fold check, and it comes from the
-same model family that chose the sequence -- a model preferring its own output
-is the weakest evidence there is, which is why the control is beside it. For a
-LigandMPNN design it carries a `caveat`: the scorer is ProteinMPNN, which
-cannot see the ion, so the number is backbone preference only.
-
-`tie_groups` entries take the same weights, in the object form
-`{"chains": [...], "weights": [...]}` -- one per chain, in the chains' order,
-for designing against an alternative packing of an assembly.
-
-`sequencer` chooses the model that picks the amino acids. ProteinMPNN is given
-a backbone and nothing else, so a pocket built around a haem, an ion or a strand
-of DNA is sequenced as though it were empty. `ligandmpnn` sees the ligands, metal
-ions and nucleic acid in the file and chooses the residues around them with them
-in view: name it for anything RFdiffusionAA or RFdiffusion3 built around a
-ligand, for an ion site, and for a protein that binds DNA. `auto` (the default)
-is LigandMPNN where the structure has something for it to see and the machine
-has it, and ProteinMPNN otherwise -- `source` on every design says which ran, and
-`sequencer_note` says so when it was not the one the structure called for. With
-nothing bound LigandMPNN is not better, only different: it is a smaller
-neighbourhood, and `auto` does not choose it then.
-
-`noise` is the coordinate noise, in angstroms, that the LigandMPNN checkpoint was
-trained with: 0.05, 0.1 (the default), 0.2 or 0.3. A low one follows the exact
-backbone it is given; a high one tolerates a backbone that is not exact, which is
-what a diffusion model draws. `side_chain_context` lets it see the side chains of
-every residue that is held and not only their backbone -- use it when `hold`
-names an active site. Both are LigandMPNN's own, and naming ProteinMPNN with
-either is refused.
-
-Read `mpnn_confidence` and `ligand_confidence` as the model's own confidence in
-the sequence it chose, from 0 to 1, the second over the residues at the ligand.
-They are not a fold check and not an affinity, and one number does not compare
-across the two models. `ligand_bound_residues` counts residues bonded to a ligand
--- a histidine on a haem iron -- which LigandMPNN takes as part of the ligand and
-so keeps as they were. `hold` residues are kept, with ONE rule for ties: a
-residue held in only some of the chains of a tie group would be redesigned, with
-nothing to say so, so that is refused -- hold the same positions in every chain
-of the tie, or none.
-
-The `ligandmpnn` runner is LigandMPNN on this machine, free, and it chooses
-sequences and does NOT fold them: every design comes back `folded: false` with
-the reason. When nothing here can fold, `fold_design` over a ligand design goes
-there; the check that the sequence returns to its backbone is then a second job
-on a runner with a GPU.
-
-`score_site` runs stage three on each design as it is made, instead of
-afterwards: PLACER rebuilds the side chains at the site and the spread comes
-back as `site_prmsd` on the same design as the fold's own numbers, so the two
-can be read together and ranked together. Use it whenever the point of the
-design is a site -- a pocket, an active site, a residue that is meant to do
-something -- because the fold check says nothing whatsoever about side chains,
-and a designed pocket otherwise passes stage two with no number on it at all.
-The site is the hotspots this design was aimed at unless `score_residue` or
-`score_ligand` names another one. Read `site_prmsd` the way `score_site` says
-to read prmsd: under 2.0 trustworthy, up to 4.0 with plddt over 0.8
-acceptable, above that the model is saying it does not know. It is part of this
-job, so it needs no second approval and costs no second queue slot. Costs
-GPU.""",
+Which numbers mean what, the weight measurements, the hosted LigandMPNN states and every setting: playbooks `sequence-and-site-checks` and `two-state-sequence-design`; this tool's whole former manual is `tool-manuals-design-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -2445,42 +2446,12 @@ def _refuse_mock_score(context: ToolContext, runner: str) -> None:
 
 @tool(
     "score_site",
-    """Stage three: is the site actually a site? Runs PLACER over a
-neighbourhood of a structure many times and reports what the ensemble did.
+    """Stage three: is the site actually determined? PLACER rebuilds side chains (`residue`: one, rebuilt 50 times) or re-predicts a ligand already in the file (`ligand`) and reports the spread. Use it whenever the point is a site (a pocket, an active site, any claim a residue does something): the fold check says nothing about side chains. Input: a `file`, or a `job` and `design`. `samples`, `keep`, `rerank`, `mutate`, `fixed_ligand`, `exclude_solvent`, `mode`, `runner`. Free where PLACER is installed locally; on the hosted site it runs on a GPU or cardless machine. Neither `residue` nor `ligand` is required: either will do.
+Reading `prmsd`: 2.0 is the line for trustworthy; up to 4.0 with plddt over 0.8 is acceptable; above that the model is saying it does not know: a finding, not a failure to retry.
+Refused by name: PLACER CANNOT DOCK a molecule that is not in the coordinates (no SMILES; for an empty pocket score the side chains instead); a BARE BACKBONE (no side chains: `fold_design` first); a lone atom such as calcium (the refusal names the residues holding it; score one with `residue`).
+Best: `fold_design(job, score_site=True)` scores every design as it is made (`site_prmsd`).
 
-This is the only thing here that says anything about a SIDE CHAIN. The fold
-check says the sequence folds to the backbone it was designed for -- it says
-nothing about whether the hole in the middle of it holds anything. Two
-questions this answers and nothing else does:
-
-`residue` -- the `pocket` protocol. Name a residue, as `chain-number` (`A-149`),
-and the side chains around it are rebuilt fifty times over. The spread is the
-answer: a designed pocket whose rotamers come back fifty different ways is not a
-pocket. Needs no ligand, so it works on any design that has a sequence.
-
-`ligand` -- the `ligand` protocol. Name a ligand that is ALREADY in the
-structure, as `HEM` or `B-HEM-500`, and its pose is re-predicted with everything
-else held fixed. Says whether the pose is determined by the pocket or merely
-drawn in it.
-
-PLACER CANNOT DOCK A NEW MOLECULE. There is no SMILES input and no way to hand
-it a ligand that is not already in the coordinates. If the pocket is empty, use
-`residue` and score the side chains instead.
-
-How to read the answer, which is in the reply as `thresholds`: `prmsd` is the
-model's own predicted deviation in angstroms and is the one to use. Under 2.0 is
-trustworthy. Up to 4.0 is acceptable IF `plddt` and `plddt_pde` are above 0.8.
-Above 4.0 the model is telling you it does not know -- report that as the
-finding, not as a failure of the tool. `confident` is the share of the ensemble
-that came in under 2.0, which is the figure to quote for a site.
-
-REFUSED ON A BARE BACKBONE, with that reason. PLACER predicts side chains and a
-backbone is all glycine, so it would return a confident number about nothing.
-Run `fold_design` first, then score the design it produced.
-
-Free when this deployment has the local `placer` runner -- PLACER's weights are
-61 MB and it runs on a CPU, so it is the one real model here that costs nothing.
-Costs GPU otherwise.""",
+Playbook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -2639,7 +2610,8 @@ def _predict_options(context: ToolContext, args: dict) -> dict:
     out: dict = {}
     for name, key in (("chains", "chains"), ("binder", "binder"), ("cyclic", "cyclic"),
                       ("samples", "samples"), ("recycles", "recycles"), ("steps", "steps"),
-                      ("seed", "seed"), ("smiles", "smiles")):
+                      ("seed", "seed"), ("smiles", "smiles"), ("mutate", "mutate"),
+                      ("group", "group")):
         if args.get(name) not in (None, "", [], {}):
             out[key] = args[name]
     if args.get("recycles") == 0:
@@ -2696,55 +2668,370 @@ def _refuse_predict(context: ToolContext, runner: str) -> None:
                         "GPU, or leave `runner` out.")
 
 
+# ------------------------------------------------- a mutant and its wild type, as a pair
+#
+# `predict_structure` with `mutate` is two jobs made the same way, so that the only difference
+# between them is the substitution: the same file, chains, samples, recycles and a shared
+# non-zero `seed` (seed 0 draws one per job, and a pair that each drew its own is not a
+# comparison). The same rules, in the same words, are in web/src/agent/tools.js.
+
+MUTATE_NEEDS_FILE = (
+    "`mutate` changes residues of a structure file, so it needs a workspace `file` -- not a "
+    "`job`, and not typed `entities` alone. A design a job made: `save_result` it to the "
+    "workspace first.")
+
+MUTATE_STRAY = (
+    "`baseline` and `baseline_job` say where the wild type of a mutant prediction comes from, "
+    "so they belong to `mutate`. Leave them out, or say what to mutate.")
+
+MUTATION_NOT_APPLIED = (
+    "the server accepted the job but its answer carries no mutations in `source`, so it did "
+    "not apply the substitution: it predates point mutation, and a wild type sent as a mutant "
+    "would be compared with itself. No job from this call is left running. Nothing more can be "
+    "done from here.")
+
+COMPARE_NO_MUTATIONS = (
+    "has no mutations in its source: it is a wild type, or it ran on a server that predates "
+    "point mutation. Send a mutant with `predict_structure` and `mutate`.")
+
+
+def _asked_mutation(args: dict) -> bool:
+    return args.get("mutate") not in (None, "", [], {})
+
+
+def _ask_words(raw) -> str:
+    """What was asked, as short words: `A-45 to TRP`, `A:L45W`, a list joined by commas."""
+    if isinstance(raw, dict):
+        return ", ".join(f"{key} to {value}" for key, value in raw.items())
+    if isinstance(raw, (list, tuple)):
+        return ", ".join(_ask_words(item) for item in raw)
+    return str(raw)
+
+
+def gpu_jobs_in(name: str, arguments: dict) -> int:
+    """How many GPU jobs one call to this tool submits, which is what the campaign's budget counts.
+
+    One, except a wild type and its mutant: two jobs, approved by one click and counted as two.
+    Read by agent.py where it adds to `spent.gpu_jobs`, and by the approval text.
+    """
+    if name == "predict_structure" and isinstance(arguments, dict) and _asked_mutation(arguments):
+        return 1 if (arguments.get("baseline_job") is not None
+                     or arguments.get("baseline") is False) else 2
+    return 1
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _pair_approval(arguments: dict) -> str:
+    runner = arguments.get("runner") or "the configured runner"
+    what = _ask_words(arguments.get("mutate"))
+    if arguments.get("baseline_job") is not None:
+        how = (f"1 job, the mutant, made with the settings of job {arguments['baseline_job']}, "
+               "whose finished prediction is reused as the wild type")
+    elif arguments.get("baseline") is False:
+        how = "1 job, the mutant alone: no wild type is sent"
+    else:
+        samples = int(arguments.get("samples") or MUTANT_SAMPLES)
+        how = f"2 jobs of {_plural(samples, 'structure')} each, with the same seed"
+    return (f"This predicts the wild type and mutant ({what}) with Boltz-1 on {runner}: {how}, "
+            "billed per second of GPU time.")
+
+
+# What a finished prediction says about how it was made. Read off the job's own answer -- the
+# same dict both agents can see, hosted or not -- and not off a spec the page cannot reach: the
+# worker's own command line (`--recycling_steps 3 ...`) and the seed it recorded on each design.
+_COMMAND = (("recycles", r"--recycling_steps\s+(\d+)"), ("steps", r"--sampling_steps\s+(\d+)"))
+
+
+def _prediction_facts(state: dict) -> dict:
+    designs = state.get("designs") or []
+    source = state.get("source") if isinstance(state.get("source"), dict) else {}
+    command = str(state.get("command") or "")
+
+    def flag(pattern):
+        found = re.search(pattern, command)
+        return int(found.group(1)) if found else None
+
+    seed = (designs[0].get("metrics") or {}).get("seed") if designs else None
+    return {
+        "model": state.get("model") or None, "samples": len(designs),
+        "seed": int(seed) if seed is not None else flag(r"--seed\s+(\d+)"),
+        "recycles": flag(_COMMAND[0][1]), "steps": flag(_COMMAND[1][1]),
+        "potentials": ("--use_potentials" in command) if command else None,
+        "file": source.get("file") or None,
+    }
+
+
+def _mutations_of(state: dict) -> list:
+    source = state.get("source")
+    found = source.get("mutations") if isinstance(source, dict) else None
+    return [m for m in found if isinstance(m, dict)] if isinstance(found, list) else []
+
+
+def _mutations_words(found: list) -> str:
+    return ", ".join(f"{m.get('chain', '?')}-{m.get('number', '?')}{m.get('insertion') or ''} "
+                     f"{m.get('from', '?')}->{m.get('to', '?')}" for m in found)
+
+
+def _ranked(state: dict) -> list:
+    """The design indexes of a prediction, best first, the way the Mutate panel loads them."""
+    designs = state.get("designs") or []
+
+    def rank(index):
+        value = (designs[index].get("metrics") or {}).get("rank")
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) \
+            else index + 1
+
+    return sorted(range(len(designs)), key=lambda index: (rank(index), index))
+
+
+def _finished(state: dict, job, role: str) -> None:
+    """Refuse a prediction that is not there to read, saying which one it is."""
+    status = str(state.get("status") or "")
+    if status in ("queued", "running"):
+        raise ToolError(f"the {role} job {job} is {status}: `wait_for` it, then ask again")
+    if status != "done":
+        why = str(state.get("error") or "").strip()
+        raise ToolError(f"the {role} job {job} {status or 'has no status'}"
+                        + (f": {why[:300]}" if why else "")
+                        + ". There is nothing to compare; send it again with `predict_structure`.")
+    if state.get("kind") != "predict":
+        raise ToolError(f"the {role} job {job} is not a prediction (it is a "
+                        f"{state.get('kind') or 'job of an unknown kind'}): `compare_mutant` "
+                        "reads the jobs `predict_structure` made")
+    if not (state.get("designs") or []):
+        raise ToolError(f"the {role} job {job} finished with no structures to read")
+    if any((d.get("metrics") or {}).get("placeholder") for d in state["designs"]):
+        raise ToolError(f"the {role} job {job} holds placeholder structures from the stand-in "
+                        "runner (no model ran), so there is nothing to compare")
+
+
+def _like_for_like(base: dict, mutant: dict) -> tuple:
+    """(what differs, what could not be checked), between two finished predictions' facts."""
+    differ, unchecked = [], []
+    for key, label in (("model", "model"), ("samples", "samples"), ("seed", "seed"),
+                       ("recycles", "recycles"), ("steps", "steps"),
+                       ("potentials", "potentials"), ("file", "the structure it was made from")):
+        a, b = base.get(key), mutant.get(key)
+        if a is None or b is None:
+            unchecked.append(label)
+        elif a != b:
+            differ.append(f"{label} ({a} for the wild type, {b} for the mutant)")
+    return differ, unchecked
+
+
+def _protein_chains_of(text: str) -> list:
+    try:
+        return sorted(mutate_module.protein_chain_ids(mutate_module.read_structure(text)))
+    except (mutate_module.MutateError, ValueError):
+        return []
+
+
+def _protein_chains_of_file(structure, asked) -> list:
+    wanted = _chains(asked)
+    return sorted(c for c in mutate_module.protein_chain_ids(structure)
+                  if wanted is None or c in wanted)
+
+
+def _check_baseline_job(state: dict, job, args: dict, name: str, structure,
+                        first_text: str) -> dict:
+    """The settings a mutant must be made with to be compared with this finished wild type.
+
+    Refused by name when the wild type is not finished, is itself mutated, was made from
+    another file or other chains, or was made with a setting this call asks to change. What
+    is left out is taken from it, so a second mutant needs only `baseline_job`.
+    """
+    _finished(state, job, "wild-type (`baseline_job`)")
+    if _mutations_of(state):
+        raise ToolError(f"`baseline_job` {job} itself carries mutations "
+                        f"({_mutations_words(_mutations_of(state))}): a wild type is the unmutated "
+                        "sequence. Give a prediction made without `mutate`.")
+    facts = _prediction_facts(state)
+    if facts["file"] is not None and facts["file"] != name:
+        raise ToolError(f"`baseline_job` {job} was predicted from `{facts['file']}` and this call "
+                        f"mutates `{name}`: not like for like. Give the job made from `{name}`, "
+                        "or leave `baseline_job` out to send a new wild type.")
+    if _protein_chains_of(first_text) != _protein_chains_of_file(structure, args.get("chains")):
+        raise ToolError(f"`baseline_job` {job} has protein chains "
+                        f"{', '.join(_protein_chains_of(first_text)) or 'none'} and this call asks "
+                        f"for {', '.join(_protein_chains_of_file(structure, args.get('chains')))}: "
+                        "not like for like. Give the same `chains`, or leave `baseline_job` out.")
+    for key, why in (("seed", "the seed it was made with"), ("recycles", "its recycles"),
+                     ("steps", "its steps"), ("potentials", "whether it used potentials")):
+        if facts[key] is None:
+            raise ToolError(f"`baseline_job` {job} does not record {why}, so a mutant cannot be "
+                            "promised the same settings. Leave `baseline_job` out to send a new "
+                            "wild type with the mutant.")
+    asked = {"samples": args.get("samples"), "seed": args.get("seed"),
+             "recycles": args.get("recycles"), "steps": args.get("steps")}
+    for key, theirs in asked.items():
+        if theirs in (None, "") or (key == "seed" and not int(theirs or 0)):
+            continue
+        if int(theirs) != facts[key]:
+            raise ToolError(f"`baseline_job` {job} was made with {key} {facts[key]} and this call "
+                            f"asks for {int(theirs)}: not like for like. Leave `{key}` out to use "
+                            f"{facts[key]}, or leave `baseline_job` out to send a new wild type.")
+    if args.get("potentials") and not facts["potentials"]:
+        raise ToolError(f"`baseline_job` {job} was made without potentials and this call asks "
+                        "for them: not like for like. Leave `potentials` out, or leave "
+                        "`baseline_job` out to send a new wild type.")
+    return facts
+
+
+def _plan_pair(context: ToolContext, args: dict) -> dict:
+    """Everything a mutant (and its wild type) will be sent with, or the refusal.
+
+    Free and certain, so it runs above the approval gate and again in the body: nobody is
+    asked to approve a pair whose mutant would be refused, or whose wild type is not one.
+    """
+    if args.get("job") is not None or not str(args.get("file") or "").strip():
+        raise ToolError(MUTATE_NEEDS_FILE)
+    name = _name(args.get("file"))
+    _refuse_placeholder_input(context, name)
+    structure = _mutable_structure(context, name)
+    try:
+        changes = mutate_module.parse_mutations_for(args["mutate"], structure)
+    except mutate_module.MutateError as error:
+        raise _mutate_refusal(error) from error
+    wanted = {f"{c['chain']}-{c['number']}{c['insertion']}": c["to"] for c in changes}
+    words = [f"{c['label']} {c['from']}->{c['to']}" for c in changes]
+    reuse = args.get("baseline_job")
+    send_baseline = reuse is None and args.get("baseline") is not False
+    seed = int(args.get("seed") or 0)
+    if reuse is None and not send_baseline and not seed:
+        raise ToolError(
+            "`baseline: false` sends the mutant alone, and a mutant alone is compared with a wild "
+            "type made with the same `seed`: give that seed, or give `baseline_job`.")
+    plan = {"name": name, "text": _text(context, name), "wanted": wanted, "words": words,
+            "changes": changes, "send_baseline": send_baseline, "reuse": None,
+            "jobs": 2 if send_baseline else 1, "group": "",
+            "samples": int(args.get("samples") or MUTANT_SAMPLES),
+            "seed": seed or secrets.randbelow(2147483646) + 1,
+            "recycles": args.get("recycles"), "steps": args.get("steps"),
+            "potentials": bool(args.get("potentials"))}
+    if reuse is not None:
+        job = _job(context, reuse)
+        state = job.to_dict()
+        order = _ranked(state)
+        path = job.design_path(order[0]) if order else None
+        first = path.read_text() if path is not None and path.is_file() else ""
+        facts = _check_baseline_job(state, job.id, args, name, structure, first)
+        plan.update(reuse={"job": job.id, "status": state.get("status")},
+                    samples=facts["samples"], seed=facts["seed"], recycles=facts["recycles"],
+                    steps=facts["steps"], potentials=facts["potentials"],
+                    group=str((state.get("source") or {}).get("group") or ""))
+    plan["group"] = plan["group"] or f"mut-{secrets.token_hex(4)}"
+    return plan
+
+
+def _refuse_over_budget(context: ToolContext, jobs: int) -> None:
+    """A wild type and its mutant are two GPU jobs: refuse before asking when only one is left."""
+    state = getattr(getattr(context, "campaign", None), "state", None) or {}
+    limit = int((state.get("budget") or {}).get("gpu_jobs") or 0)
+    if limit and jobs > 1:
+        left = max(0, limit - int((state.get("spent") or {}).get("gpu_jobs") or 0))
+        if jobs > left:
+            raise ToolError(
+                f"this campaign has {_plural(left, 'GPU job')} left in its budget and a wild type "
+                f"and mutant pair takes {jobs}. Raise the budget, or give `baseline_job` (a "
+                "finished wild-type prediction made the same way) so that only the mutant is sent.")
+
+
+def _refuse_mutate_before_asking(context: ToolContext, args: dict) -> None:
+    """The refusals of a mutant prediction that are certain and free, above the approval gate.
+
+    Nothing here for a call with no `mutate`, `baseline` or `baseline_job`: the call it was is
+    the call it is.
+    """
+    if not _asked_mutation(args):
+        if args.get("baseline") is not None or args.get("baseline_job") is not None:
+            raise ToolError(MUTATE_STRAY)
+        return
+    _refuse_over_budget(context, _plan_pair(context, args)["jobs"])
+
+
+def _predict_pair(context: ToolContext, args: dict, runner: str) -> dict:
+    plan = _plan_pair(context, args)
+    settings = {key: value for key, value in args.items()
+                if key not in ("mutate", "baseline", "baseline_job", "job", "design")}
+    settings.update(samples=plan["samples"], seed=plan["seed"], group=plan["group"])
+    for key in ("recycles", "steps"):
+        if plan[key] is not None:
+            settings[key] = plan[key]
+    if plan["potentials"]:
+        settings["potentials"] = True
+    options = {**_predict_options(context, settings), "model": runner}
+    try:
+        specs = [validate_spec(build_predict_spec_for_text(
+            plan["text"], plan["name"], {**options, "mutate": plan["wanted"]}))]
+        if plan["send_baseline"]:
+            specs.append(validate_spec(build_predict_spec_for_text(
+                plan["text"], plan["name"], dict(options))))
+    except (ValueError, TypeError) as error:
+        raise ToolError(str(error)) from error
+    if not (specs[0].get("source") or {}).get("mutations"):
+        raise ToolError(MUTATION_NOT_APPLIED)
+    queued: list = []
+    try:
+        # The mutant first: it is the one a server can refuse for what is in it, and a refused
+        # mutant must not leave a wild type spending GPU time on its own.
+        for spec in specs:
+            queued.append(context.jobs.submit(spec))
+    except Exception as error:
+        for job in queued:
+            context.jobs.cancel(job.id)
+        raise ToolError(f"the {'wild type' if queued else 'mutant'} was not sent: "
+                        f"{str(error).rstrip('. ')}."
+                        + (" The mutant that was queued has been cancelled, so it does not run "
+                           "alone." if queued else "")) from error
+    spec, mutant = specs[0], queued[0]
+    base = (queued[1].id if plan["send_baseline"]
+            else (plan["reuse"] or {}).get("job"))
+    catalogue = predict_describe_options()
+    jobs = [base, mutant.id] if base is not None else [mutant.id]
+    out = {
+        "stage": "predict", "from": {"file": plan["name"]}, "model": "Boltz-1", "runner": runner,
+        "mutated": plan["words"], "group": plan["group"], "seed": plan["seed"],
+        "samples": spec["run"]["numDesigns"],
+        "mutant": {"job": mutant.id, "status": mutant.status},
+        "baseline": ({"job": base, "reused": plan["reuse"] is not None,
+                      "status": (plan["reuse"] or {}).get("status") or queued[1].status}
+                     if base is not None else None),
+        "jobs": jobs,
+        "chains": [{"id": c["id"], "type": c["type"],
+                    "from": (c.get("from") or {}).get("chain", ""),
+                    "length": len(c.get("sequence") or ""),
+                    "alignment": bool(c.get("msa"))} for c in spec["chains"]],
+        "notes": spec.get("notes") or [], "thresholds": catalogue["thresholds"],
+        "how_to_read": (
+            "this is a pair made the same way (same seed, chains, samples and recycles), so "
+            "that the only difference between them is the substitution. `wait_for` each job, "
+            "then `compare_mutant` with `baseline` and `mutant` set to these ids: it reads the "
+            "shift against how far two wild-type samples differ. A predicted shift is not a "
+            "stability change, an affinity or an effect on function; Boltz-1 moves little for "
+            "one substitution, so no shift is expected and is not evidence of no effect."),
+        "next": (f"another substitution at these settings: `predict_structure` with `mutate` "
+                 f"and `baseline_job` {base} -- one job, not two" if base is not None else
+                 "the wild type is not sent: a mutant alone has nothing to be compared with "
+                 "until a wild type with this seed is."),
+    }
+    if any(c["type"] == "protein" and not c.get("msa") for c in spec["chains"]):
+        out["no_alignment"] = catalogue["no_msa"]
+    if runner == "mock":
+        out["placeholder"] = True
+        out["warning"] = MOCK_WARNING
+    return out
+
+
 @tool(
     "predict_structure",
-    """Predict the structure of a complex with Boltz-1: protein, DNA, RNA and
-small molecules together, with a confidence for every interface.
+    """Predict the structure of a complex (Boltz-1): the only check here that looks at an interface. Costs GPU. Give a `job` and `design`, or a `file`; `chains` / `binder` and `with_target` (or `entities`) say what is predicted together; `smiles` / `ligands` add small molecules; `cyclic`; `pocket` and `pocket_chain` bias the pocket; `msa` for a natural target (a designed protein needs none); `samples`, `recycles`, `steps`, `potentials`, `seed`, `runner`.
+Read `reading` first. `target_rmsd` over 4 A = the target was not reproduced = NO EVIDENCE, not a failure. ipTM 0.8 and over is confident, under 0.6 is not, between is the grey zone: say that, never round up. Not an affinity; it does not rank by tightness. Boltz-1 has NO TEMPLATES: a miss on both states of a switch proves nothing; use several `samples`.
+`mutate` (`{"A-45": "TRP"}`, `A:L45W`, a list; needs `file`) predicts the mutant AND its wild type: two jobs, same non-zero `seed`, chains, recycles and `samples` (default 2: one wild-type sample cannot show the predictor's own noise), approved and counted as two. `mutate_residue` `scan` first; `wait_for` both; `compare_mutant`. `baseline_job` reuses a finished unmutated prediction of the same file and settings: one job per extra mutant. Never send the same wild type twice.
 
-This is the only tool that says anything about whether two things BIND. A fold
-check says a sequence returns to its own shape; `score_site` says whether a site
-is determined. Neither has seen the interface. Use this on the design you would
-keep, after it has a sequence, before you report it.
-
-Three ways to say what:
-
-`job` and `design` -- a design this deployment made, predicted WITH the target it
-was designed against. The usual one. Works on a `fold` job's design, and on an
-RFdiffusion3 or ESM3 design, which carry a sequence.
-
-`file` -- any structure in the workspace. Its sequences are read off it and the
-answer is compared with it. `chains` picks some of them; `binder` says which are
-the binder, so the interface numbers are about that side.
-
-`entities` -- chains you type, with or without a file: `{"type": "protein",
-"sequence": "..."}`, `dna`, `rna`, or `{"type": "ligand", "ccd": "ATP"}` or
-`"smiles"`. `copies` makes a homo-oligomer. With a `file` they are added to it,
-which is how to ask what a ligand does in a pocket.
-
-HOW TO READ IT. Each design's `reading` is the verdict and says which number it
-is. In order:
-1. `target_rmsd` over 4: the target itself was not reproduced, so nothing about
-   the interface is evidence, for or against. Report it as NO EVIDENCE, not as a
-   failed design.
-2. `binder_iptm` (or `iptm`): 0.8 and over confident, under 0.6 probably not, and
-   between them not evidence either way -- say "grey zone", do not round up.
-3. `ipae` under 10 is the usual bar, and `pose_rmsd` is how far the binder landed
-   from where it was designed to be. Confident and 12 A away means it binds
-   somewhere else.
-NONE OF THESE IS AN AFFINITY. ipTM does not rank how tightly things bind.
-
-NO ALIGNMENT unless you give one. A designed protein has no relatives, so that is
-right for it. A natural target predicted from its sequence alone is often wrong,
-which is what check 1 catches; `msa` takes `{"A": "file.a3m"}`, a workspace file
-whose first sequence is that chain's. This tool cannot fetch one.
-
-`pocket` lists residues a chain should sit against (`A45,A48`). One pocket for one
-chain, within 6 A: that is the model's limit. It also has no templates, no contact
-constraints and no affinity head. A pocket is an instruction, so a prediction that
-obeys one is not evidence that the pocket is right.
-
-Refused on a bare backbone, which would be a prediction of polyglycine. Costs
-GPU.""",
+Playbook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -2802,6 +3089,16 @@ GPU.""",
                                           "Slower. For ligands, mostly."},
             "seed": {"type": "integer"},
             "runner": {"type": "string"},
+            "mutate": {"description": "Residues to change, predicted beside the wild type: "
+                                      "`{\"A-45\": \"TRP\"}`, `\"A:L45W\"` or a list. Needs `file`.",
+                       "anyOf": [{"type": "object"}, {"type": "string"},
+                                 {"type": "array", "items": {"anyOf": [{"type": "object"},
+                                                                        {"type": "string"}]}}]},
+            "baseline": {"type": "boolean",
+                         "description": "With `mutate`: also predict the wild type (default "
+                                        "true). False sends the mutant alone and needs `seed`."},
+            "baseline_job": _job_param("With `mutate`: a finished unmutated prediction of this "
+                                       "file, reused as the wild type; its settings are checked"),
         },
     },
     cost="gpu",
@@ -2809,6 +3106,8 @@ GPU.""",
 def predict_structure(context: ToolContext, args: dict) -> dict:
     runner = _predict_runner(context, args)
     _refuse_predict(context, runner)
+    if _asked_mutation(args):
+        return _predict_pair(context, args, runner)
     options = {**_predict_options(context, args), "model": runner}
     source = str(args.get("file") or "").strip()
     try:
@@ -2851,6 +3150,120 @@ def predict_structure(context: ToolContext, args: dict) -> dict:
     if runner == "mock":
         out["placeholder"] = True
         out["warning"] = MOCK_WARNING
+    return out
+
+
+# ----------------------------------------------------- reading a mutant against its wild type
+
+
+def _moved_rows(rows: list) -> list:
+    return [{key: row.get(key) for key in ("label", "name", "ca", "sidechain", "floor",
+                                           "site_distance")} for row in rows[:SHIFT_MOVED_SHOWN]]
+
+
+def _shift_reply(result: dict) -> dict:
+    """The comparison, cut to what a model can read: no per-residue table, no paint values.
+
+    The rows that moved are capped, with the count of all of them; the limits are always in.
+    """
+    summary, moved, noise, core = result["summary"], result["moved"], result["noise"], result["core"]
+    th = result["thresholds"]
+    return {
+        "verdict": result["verdict"],
+        "mutated": summary["sites"],
+        "samples": {"baseline": summary["baseline_samples"], "mutant": summary["mutant_samples"]},
+        "basis": summary["basis"],
+        "core": {"residues": core["core_residues"], "rmsd": core["core_rmsd"],
+                 "candidates": core["candidates"], "fraction": core["fraction"]},
+        "noise": ({"wild_type_samples": noise["samples"], "spread_median": noise["spread_median"],
+                   "spread_max": noise["spread_max"], "floor_median": summary["floor_median"],
+                   "floor_max": summary["floor_max"]} if noise else None),
+        "largest": summary["max_ca_shift"],
+        "moved": {"local": _moved_rows(moved["local"]), "local_total": len(moved["local"]),
+                  "distal": _moved_rows(moved["distal"]), "distal_total": len(moved["distal"]),
+                  "shown_each": SHIFT_MOVED_SHOWN, "note": moved["note"]},
+        "paired": {"residues": result["pairing"]["paired"],
+                   "fraction": result["pairing"]["fraction"]},
+        "thresholds": {key: th[key] for key in ("shell", "core_cutoff_floor", "core_cutoff_k",
+                                                "min_core", "noise_k", "noise_min",
+                                                "uncalibrated_shift",
+                                                "uncalibrated_sidechain_shift")},
+        "warnings": result["warnings"],
+        "limits": shift_module.LIMITS,
+        "how_to_read": COMPARE_READING,
+    }
+
+
+@tool(
+    "compare_mutant",
+    """Read a mutant prediction against its wild type: what moved after superposing on the part that held still, against how far two wild-type samples differ. Free. `baseline` and `mutant` are the finished jobs `predict_structure` with `mutate` returned; all samples of each are used, best first, and the changed residues are read from the mutant job. Refused by name: an unfinished or failed job, a mutant with no mutations in its source, a baseline that has some, a pair that differs in model, samples, seed, recycles, steps, chains or input file.
+Read `verdict` with `limits`. A predicted shift is not a change in stability, an affinity or an effect on function. Boltz-1 moves little for one substitution: no shift is expected and is NOT evidence of no effect. One wild-type sample cannot show the noise floor (`noise` null). A shift beyond noise is something to check, not a finding.""",
+    {
+        "type": "object",
+        "properties": {
+            "baseline": _job_param("The finished wild-type prediction"),
+            "mutant": _job_param("The finished mutant prediction"),
+        },
+        "required": ["baseline", "mutant"],
+    },
+)
+def compare_mutant(context: ToolContext, args: dict) -> dict:
+    if args.get("baseline") is None or args.get("mutant") is None:
+        raise ToolError("say which two jobs: `baseline` (the wild type) and `mutant`, both "
+                        "finished predictions")
+    base_job, mutant_job = _job(context, args["baseline"]), _job(context, args["mutant"])
+    if base_job.id == mutant_job.id:
+        raise ToolError(f"`baseline` and `mutant` are both job {base_job.id}: a prediction "
+                        "cannot be compared with itself")
+    base, mutant = base_job.to_dict(), mutant_job.to_dict()
+    _finished(base, base_job.id, "wild-type")
+    _finished(mutant, mutant_job.id, "mutant")
+    sites = _mutations_of(mutant)
+    if not sites:
+        raise ToolError(f"the mutant job {mutant_job.id} {COMPARE_NO_MUTATIONS}")
+    if _mutations_of(base):
+        raise ToolError(f"the wild-type job {base_job.id} itself carries mutations "
+                        f"({_mutations_words(_mutations_of(base))}): a wild type is the unmutated "
+                        "sequence. Give a prediction made without `mutate`.")
+    differ, unchecked = _like_for_like(_prediction_facts(base), _prediction_facts(mutant))
+    if differ:
+        raise ToolError(f"not like for like: the wild type (job {base_job.id}) and the mutant "
+                        f"(job {mutant_job.id}) differ in {'; '.join(differ)}. A shift between "
+                        "predictions made differently is that difference and not the "
+                        "substitution. Send the pair again with `predict_structure` and "
+                        "`mutate`, which gives both the same settings.")
+
+    def texts(job, state):
+        out = []
+        for index in _ranked(state):
+            path = job.design_path(index)
+            if path is None or not path.is_file():
+                raise ToolError(f"job {job.id} has no design {index}")
+            out.append(path.read_text())
+        return out
+
+    wild, changed = texts(base_job, base), texts(mutant_job, mutant)
+    chains = (_protein_chains_of(wild[0]), _protein_chains_of(changed[0]))
+    if chains[0] != chains[1]:
+        raise ToolError(f"not like for like: the wild type (job {base_job.id}) has protein chains "
+                        f"{', '.join(chains[0]) or 'none'} and the mutant (job {mutant_job.id}) "
+                        f"{', '.join(chains[1]) or 'none'}. Send the pair again with "
+                        "`predict_structure` and `mutate`.")
+    try:
+        result = shift_module.compare_mutant({
+            "baseline": wild, "mutant": changed,
+            "mutated": [{"chain": m.get("chain"), "number": m.get("number"),
+                         "insertion": m.get("insertion") or ""} for m in sites]})
+    except shift_module.ShiftError as error:
+        raise ToolError(f"not compared: {error}") from error
+    out = _shift_reply(result)
+    out.update(jobs={"baseline": {"job": base_job.id, "samples": len(wild)},
+                     "mutant": {"job": mutant_job.id, "samples": len(changed)}},
+               unchecked=unchecked)
+    if unchecked:
+        out["unchecked_note"] = (
+            f"the jobs do not record {', '.join(unchecked)}, so these were not compared: say so "
+            "rather than calling the pair identical in them.")
     return out
 
 
@@ -2953,40 +3366,10 @@ def dock_guide(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "dock_structures",
-    """Fit proteins you already have into an assembly: RPXDock. A ring from one
-protein (`C5`), a ring onto an axle (`AXLE_1_3_8`), an axle of n copies built into a
-ring's hole (`PLUG_C3`), a dihedral (`D3_3`, `D32`), a cage (`T32`, `O32`, `I32`), a
-sheet (`P6_32`), two proteins against each other (`ASYM`). Rigid bodies, and blind to
-sequence: it finds arrangements whose residue pairs, as positions, are ones the PDB
-has seen. `SCORE` searches nothing and scores an arrangement as it stands.
+    """Fit proteins you already have together into a symmetric arrangement (RPXDock): a ring from a monomer (`architecture`), a ring onto an axle (`AXLE_1_3_8`), axle copies packed into a ring's hole (`PLUG_C3`), a cage, a sheet, one protein against another. `components` are the files; `dry_run: true` first, always: free, and says which ring it found in each component (an oligomer must be given whole, and a PDB entry often is not). The manual is the `dock_guide` tool: read `overview` and `components` first.
+A DOCK IS A SHAPE, NOT A DESIGN: its score is not an energy and compares docks of the same parts only; a runner-up within 10% means several arrangements fit: report that. The tables see helices only: near-zero `helix` on a component means nothing to score, not "cannot assemble". Then `fold_design(job, design)` designs the new interface. No GPU; free where RPXDock is installed. Settings: `num_docks`, `table`, `beam`, `apart`, `clash`, `radius`, `slide`, `flat`, `lie_flat`, `max_height`, `max_trim`, `trim_ends`, `termini_within`, `score_ss`, `several`, `function`, `leave_out`, `contact_weight`, `pair_weight`, `keep_clashes`, `runner`.
 
-This is the tool for PUTTING PARTS TOGETHER. `find_placement` searches by shape and
-is faster and cruder; `make_ring` copies about an axis without asking whether the
-copies touch; RFdiffusion3's `rotor` designs a ring to fit an axle, where this fits a
-ring you have.
-
-`components` in the architecture's order: `{"file": "trimer.pdb"}` or
-`{"job": 8, "design": 0}`. An oligomer must be the WHOLE oligomer -- `T32` wants all
-three chains of the trimer, then both of the dimer -- because its axis is found from
-its copies. Options on each: `chains` ("ABC"), `site` ("A10-40,A55", the only
-residues that may be in the interface), `flip` (false keeps that end up).
-
-CALL IT WITH `dry_run: true` FIRST. It is free and instant, and says which ring was
-found in each component, or why none was. Then without it, `wait_for`, and:
-
-1. `reading` is one sentence. `clashes` should be 0.
-2. `score` is NOT an energy and no value of it means a design will assemble. It
-   compares docks of the same parts, with the same table, and nothing else. When
-   `next` is within 10% of it, several arrangements fit and saying so is the result.
-3. The default table sees HELICES ONLY. `helix` near 0 on a component means the
-   search had nothing to score, not that the protein cannot assemble.
-4. To know what a score is worth, `SCORE` a known interface or dock a decoy.
-
-Then `fold_design(job, design)`, which designs the new interface, holds the rest and
-ties the copies. A dock is a shape until that has been done; never report one as a
-design. `dock_guide` is the manual.
-
-Free and local where RPXDock is installed. No GPU.""",
+Playbook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -3714,47 +4097,12 @@ def symmetry_axis(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "place_ion",
-    """Put an ion in the coordinates, so the tools that need one have one.
+    """Put an ion in the coordinates: every reader here reads the ion off the file (`metal_site` refuses a file with none; PLACER `ligand` and RFdiffusionAA need one in it). Free, instant. Writes one atom into a new file: no model chose that point, nothing was docked, no side chain moved: say so.
 
-Everything here that reads a metal site reads it from the file: `metal_site`
-refuses a structure with no ion in it, `score_site`'s ligand protocol
-re-predicts a ligand that is already there and cannot dock a new one, and an
-RFdiffusion3 or RFdiffusionAA spec names a residue the file has to contain. But
-a backbone comes back from a model that cannot see ligands, so the site it was
-asked to hold has no metal in it -- and until now the only way to get a
-coordinated ion was to find a deposited structure that happened to have one.
-That is why the record holds a measurement of E-cadherin's calcium and none of
-a design's.
+`at` is read ATOM BY ATOM (unlike other selections): name the atoms meant to coordinate, `"(resi 20,22,24 and name OD1) or (resi 26 and name O)"`; the ion lands at their centroid. `position=[x, y, z]` only for a point a tool gave you in THIS file's frame, never typed from memory. `ion` (`CA`, `ZN`, ...), `name` the output file.
+A clashing placement is refused naming the atoms and the floor each broke (O/N/S down to 1.71 A for calcium-oxygen, everything else 2.5 A). A refused `position` returns the nearest clear point and the donors within 3 A: read them ("NO donor atom" = you were not near a site). Clear means POSSIBLE; whether the shell is any good is `metal_site`.
 
-This writes ONE atom as a HETATM record -- correct element column, residue name
-and chain -- into a new workspace file, and returns where it went, what is
-nearest to it, and how many donor atoms are within 3 angstroms. It designs
-nothing, docks nothing and moves no side chain: the point is the one you named.
-
-Say where in one of two ways, never both:
-
-    at         a selection whose centroid the ion goes to. Atom by atom, which
-               is NOT how the other tools read a selection and is the whole
-               point: "(resi 20,22,24 and name OD1) or (resi 26 and name O)"
-               means those four oxygens. Residue labels as a LIST -- ["A20",
-               "A22"] -- mean whole residues, backbone included.
-    position   an explicit [x, y, z] in angstroms, for a point measured
-               somewhere else: the middle of a pore, a point on an axis.
-
-Name the coordinating ATOMS, not their residues. On calmodulin's first EF hand
-the centroid of the six coordinating oxygens lands 0.38 A from where the
-crystal puts the calcium, and `metal_site` reads the result at coordination
-number 6, bond-valence sum 2.2, inside CheckMyMetal's acceptable band. The
-centroid of the same five residues taken whole lands 1.69 A from one of their
-own oxygens -- impossible, and refused.
-
-A placement that clashes is refused and the message names the atoms, with the
-distance and the floor each one broke. There are two floors, because an ion is
-not a protein atom: O, N and S are refused only below the distance at which one
-bond would carry the ion's whole formal charge (1.71 A for calcium-oxygen),
-since a donor at 2.4 A is the point of the exercise; everything else is refused
-below 2.5 A. Clear means the placement is possible. Whether the shell is any
-good is `metal_site`'s question, on the file this writes.""",
+Playbook `ion-site-tools`; the former full manual: `tool-manuals-switch-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -3799,50 +4147,12 @@ def place_ion(context: ToolContext, args: dict) -> dict:
     return reply
 @tool(
     "metal_site",
-    """Is this ion actually coordinated, and does its shell reach BOTH sides?
+    """Is this ion actually coordinated, and would it close a hinge? Free, no GPU, no approval: donors with elements and distances, coordination number and a bond-valence sum (Brese & O'Keeffe 1991), read against the CheckMyMetal band for calcium (1.7 to 2.3); every other ion gets the sum with NO band (compare it with the formal charge yourself). An ion with no parameters is refused by name, and so is `FE`.
 
-The instrument for the thresholds this brief has been quoting at you. Calcium
-wants six to eight oxygens at about 2.4 angstroms and CheckMyMetal reads a site
-by bond-valence sum -- and until now nothing here computed a bond-valence sum,
-a coordination number, or which side of a hinge the donors came from, so a
-design reported the distances that `fixedAtoms` had pinned and called that
-intact coordination geometry. Free, no GPU, no approval.
+`across` is the argument to care about: name one side of the hinge and `across_split` says how many PROTEIN donors come from each side. A shell with every donor on one side cannot close a hinge however well it coordinates; that is the first line of the verdict. Waters never count towards spanning. `cutoff` (3.0 A) is the donor radius.
+It cannot say whether the ion BINDS (geometry only, no affinity here) nor whether the geometry was an input (`fixedAtoms` live in the job, not the file): it says so every time; go and look. The file must already contain the ion: `place_ion`.
 
-`across` is the argument that matters and the reason to reach for this tool.
-Name one side of the boundary -- the selection language, so `resi 1-75` or
-`chain A` -- and `across_split` says how many PROTEIN donors fall either side
-of it. **A shell with every donor on one side cannot close a hinge however
-well it coordinates.** It will have a perfect bond-valence sum, a textbook
-coordination number and ideal distances, and it will hold nothing together.
-That is the first line of the verdict, before any other number. Waters are
-counted apart and never count towards spanning: a water is not the other side
-of a hinge, and a designed backbone has none.
-
-`bond_valence_sum` is the sum of exp((R0 - Ri) / B) over the donors, B = 0.37,
-R0 per ion-donor pair from Brese & O'Keeffe (1991), which supplements Brown &
-Altermatt (1985). It lands near the ion's formal charge when the site is built
-right: too low and the shell is too far out or too sparse, too high and the
-donors are packed closer than that ion holds them. For CALCIUM the reply reads
-it against CheckMyMetal's published band -- 1.7 to 2.3 acceptable, 1.4 to 2.6
-borderline. For every other ion the sum is reported WITHOUT a band, because
-CheckMyMetal's bands are set per ion and are not a fixed fraction of the formal
-charge, so calcium's cannot be scaled across. Compare it with the formal charge
-yourself and say that is what you did.
-
-An ion with no parameters here is refused by name rather than scored with a
-neighbour's R0, and `FE` is refused because it does not say which iron it is.
-Both because a sum computed with the wrong R0 looks exactly like one computed
-with the right one.
-
-What it does NOT tell you: whether the ion binds. A geometrically ideal shell
-is geometry. There is no affinity number in this build, and whether the site
-forms at all, what the ion pays to shed its water, and what the protein pays to
-hold the donors in place are free energies that are not in these coordinates.
-Nor can it tell whether the geometry is an INPUT: if the ion and its donors
-were held by `fixedAtoms` or `motifAtoms`, these distances are the ones that
-were pinned and the tool is measuring its own input. That is a run setting and
-lives in the job, not in the file, so go and look before reading any of this as
-a property of the design.""",
+Playbook `ion-site-tools`; the former full manual: `tool-manuals-switch-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -3917,31 +4227,26 @@ def pore_profile(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "compare_states",
-    """What moved between two states of one design, and whether the part that
-was supposed to hold still did.
+    """What moved between two states of one design, and whether the part
+that was supposed to hold still did.
 
-Give the two structures and `hold_still` -- a selection for the part that is not
-meant to move, which for a switch is the core. That argument is the whole value
-of this tool. Superposed on everything instead, two states report their motion
-smeared over the entire molecule, and a designed open state comes back in the
-model's own frame, so that offset is normally far larger than the change it is
-hiding. "The latch moves 14 Å and the core moves 0.3" is a mechanism; "everything
-moves 6 Å" is two models that were never properly compared.
+NOT for two deposited states of a real protein: this pairs by residue number and
+needs the core named, and two PDB entries of one protein rarely give you either.
+Use `conformational_shift` (and `other_states` to find the second entry).
 
-Read `rmsd_over_held` first: if the part you held still has an rmsd of more than
-a couple of angstroms, it is not holding still and every displacement below is
-measured against a frame that does not fit. Then `moves_most` and
-`residues_under_1A`: a large motion in a few residues with most of the molecule
-under an angstrom is a localised change, which is what a mechanism looks like.
+Give the two structures and `hold_still`, a selection for the part that is not
+meant to move -- the core, for a switch. That argument is the whole value of
+this tool: superposed on everything instead, a designed open state comes back in
+the model's own frame and that offset is far larger than the change it hides.
+Read `rmsd_over_held` first (more than a couple of angstroms and the frame does
+not fit), then `moves_most` and `residues_under_1A`. Check `unpaired` before any
+of it: two states numbered differently pair almost nothing and report a tiny
+motion, which reads as "it barely moves" rather than as "these were never
+compared", and is the quiet failure here.
 
-Check `unpaired` before anything else, though. Two states numbered differently
-pair almost nothing and report a tiny motion -- which reads as "it barely moves"
-rather than as "these were never compared", and is the quiet failure here.
-
-A person can see this rather than read it: the viewer's Motion tab has a "Two
-states" landscape that pairs the same way and puts a slider on it, so they can
-drag the latch open and watch. Say so when you report -- the numbers are the
-evidence and the slider is the picture.""",
+The viewer's Motion tab puts a slider on the same comparison -- the numbers are
+the evidence and the slider is the picture. Full manual
+`tool-manuals-switch-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -3969,42 +4274,438 @@ def compare_states(context: ToolContext, args: dict) -> dict:
         raise ToolError(str(error)) from error
 
 
+# ------------------------------------------- known conformational shifts
+#
+# Three tools for two DEPOSITED states of one protein, where none of
+# `compare_states`' assumptions hold: two PDB entries of one enzyme rarely
+# agree on numbering, nobody reading 4AKE knows the core is
+# 1-29+68-117+161-214, and a straight line between two crystal structures takes
+# every atom through a chord instead of an arc. docs/conformational-shift.md is
+# the long form.
+#
+# The arithmetic is `web/src/agent/core.js` through the node bridge, not a port:
+# one implementation, so the agent and the panel cannot report two different
+# angles for one pair. What the core cannot do is reach the network, so the
+# curated table is read off disk here and the RCSB sequence search runs here,
+# and both arrive in the request already answered.
+
+# The same twenty-protein table `web/src/core/knownstates.js` reads in the page,
+# located the way `skills.py` locates `web/skills/`: one file, two languages.
+KNOWN_STATES_FILE = Path(__file__).resolve().parent.parent / "web" / "data" / "known-states.json"
+
+# A PDB id as the RCSB issues them: four characters, the first a digit.
+PDB_ID = re.compile(r"^[0-9][A-Za-z0-9]{3}$")
+
+# Below about 90% identity two entries are two proteins, not two states of one.
+PARTNER_IDENTITY = 0.9
+PARTNER_EVALUE = 1.0
+PARTNER_LIMIT = 10
+
+# The sentences both agents say. `tools/check_agent.mjs` lifts these out of this
+# file and out of `web/src/agent/tools.js` and compares them character for
+# character: an agent that refuses one way on a laptop and another way on the
+# website is two agents.
+SHIFT_NEEDS_TWO_STATES = (
+    "`from` and `to` are the two states to compare, each either a structure file in the "
+    "workspace or a four-character PDB id like 4AKE, which is fetched and cached. Only one "
+    "was named. `other_states` finds the second state when you have the first.")
+
+SHIFT_STATE_UNKNOWN = (
+    "is neither a file here nor a four-character PDB id. Name a structure in the workspace "
+    "(`list_library` lists every name that works), or a PDB id like 4AKE.")
+
+SHIFT_FRACTION_RANGE = (
+    "`fraction` is where along the path to write a frame: 0 is the `from` state as deposited, "
+    "1 is the `to` state, 0.5 is the midpoint. A number outside 0 to 1 is not a frame of this "
+    "path. It is not a time and not a reaction coordinate.")
+
+OTHER_STATES_NEEDS_SUBJECT = (
+    "`other_states` needs something to ask about: `pdb_id`, the entry you have (e.g. 4AKE), or "
+    "`file`, a structure in the workspace whose sequence is searched. It was given neither.")
+
+
+def _known_states() -> dict | None:
+    """The curated table, or None if this checkout does not have it.
+
+    Not fatal: without the table the RCSB search still answers, and a missing
+    file is said in the reply rather than raised. The page degrades the same way.
+    """
+    try:
+        return json.loads(KNOWN_STATES_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _search_partners(sequence: str, *, of: str = "", limit: int = PARTNER_LIMIT,
+                     identity_cutoff: float = PARTNER_IDENTITY) -> list[dict]:
+    """Other deposited entries of this sequence, most identical first.
+
+    The mirror of `searchPartners` in `web/src/io/partners.js`, written in
+    urllib because the page has `fetch` and this does not. Same service, same
+    cutoffs, same keys in each row, so `other_states` composes one answer out of
+    either. Matching nothing is not an error: it is the answer, and it comes
+    back as an empty list for the core to say in words.
+    """
+    value = re.sub(r"\s+", "", str(sequence or "")).upper()
+    if len(value) < 10:
+        raise ToolError(f"{len(value)} residues is too short for a sequence search")
+    if not re.fullmatch(r"[A-Z]+", value):
+        raise ToolError("that is not a one-letter protein sequence; it has characters that are "
+                        "not residues")
+    rows = min(limit * 3 + 10, 200)
+    found = _post_json(RCSB_SEARCH, {
+        "query": {"type": "terminal", "service": "sequence",
+                  "parameters": {"value": value, "sequence_type": "protein",
+                                 "identity_cutoff": identity_cutoff,
+                                 "evalue_cutoff": PARTNER_EVALUE}},
+        "return_type": "polymer_entity",
+        "request_options": {"paginate": {"start": 0, "rows": rows},
+                            "results_verbosity": "verbose"},
+    })
+
+    by_entry: dict[str, dict] = {}
+    for row in found.get("result_set") or []:
+        identifier = str(row.get("identifier") or "").upper()
+        pdb_id, _, entity = identifier.partition("_")
+        if not pdb_id:
+            continue
+        best = None
+        for service in row.get("services") or []:
+            for node in service.get("nodes") or []:
+                for match in node.get("match_context") or []:
+                    try:
+                        identity = float(match.get("sequence_identity"))
+                    except (TypeError, ValueError):
+                        continue
+                    if best is None or identity > best["identity"]:
+                        best = {"identity": identity,
+                                "evalue": match.get("evalue"),
+                                "aligned": match.get("alignment_length"),
+                                "mismatches": match.get("mismatches")}
+        if best is None:
+            continue
+        have = by_entry.get(pdb_id)
+        if have is None:
+            by_entry[pdb_id] = {"pdb_id": pdb_id,
+                                "entity_ids": [entity] if entity else [], **best}
+            continue
+        if entity and entity not in have["entity_ids"]:
+            have["entity_ids"].append(entity)
+        if best["identity"] > have["identity"]:
+            have.update(best)
+
+    ranked = sorted(by_entry.values(),
+                    key=lambda hit: (-hit["identity"], hit["pdb_id"]))[:limit]
+    wanted = str(of or "").strip().upper()
+    out = []
+    for hit in ranked:
+        # One entry document failing is not the search failing: the row stays
+        # with its fields left null and the note says which are missing.
+        meta = _get_json(RCSB_ENTRY.format(id=hit["pdb_id"]), quiet=True) or {}
+        info = meta.get("rcsb_entry_info") or {}
+        is_query = bool(wanted) and hit["pdb_id"] == wanted
+        notes = []
+        if is_query:
+            notes.append("this is the entry the sequence came from, not another state")
+        if not meta:
+            notes.append("the RCSB would not serve this entry document, so its title and "
+                         "ligands are missing")
+        out.append({
+            "pdb_id": hit["pdb_id"],
+            "identity": hit["identity"],
+            "title": str((meta.get("struct") or {}).get("title") or "").strip() or None,
+            "method": ", ".join(str(e.get("method") or "") for e in meta.get("exptl") or [])
+                      or None,
+            "resolution": (info.get("resolution_combined") or [None])[0],
+            "ligands": [c for c in info.get("nonpolymer_bound_components") or [] if c] or None,
+            "chains": info.get("deposited_polymer_entity_instance_count"),
+            "released": str((meta.get("rcsb_accession_info") or {})
+                            .get("initial_release_date") or "")[:10] or None,
+            "entity_ids": hit["entity_ids"],
+            "evalue": hit.get("evalue"),
+            "aligned": hit.get("aligned"),
+            "mismatches": hit.get("mismatches"),
+            "is_query": is_query,
+            "note": "; ".join(notes),
+        })
+    return out
+
+
+def _longest_protein_sequence(text: str, name: str) -> str:
+    """The one-letter sequence of the longest protein chain, through the core.
+
+    `headless.summary` rather than a parser here: the sequence that is searched
+    has to be the sequence the viewer would show, and two parsers is two answers
+    about where a chain starts.
+    """
+    try:
+        found = headless.summary(text, name=name)
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+    best = ""
+    for chain in found.get("chains") or []:
+        sequence = str(chain.get("sequence") or "")
+        if len(sequence) > len(best):
+            best = sequence
+    return best
+
+
+def _shift_state(context: ToolContext, value, role: str) -> tuple[str, str]:
+    """(filename, text) for one of the two states: a workspace file, or a PDB id.
+
+    The workspace is tried first, so a file the campaign made wins over an entry
+    of the same name; a four-character id that is nowhere here is fetched from
+    the RCSB and cached, which is what `open_structure` would have done.
+    """
+    asked = str(value or "").strip()
+    if not asked:
+        raise ToolError(SHIFT_NEEDS_TWO_STATES)
+    try:
+        safe = _name(asked)
+    except ToolError:
+        safe = ""
+    if safe:
+        mine = _workspace_name(context, safe)
+        if mine is not None:
+            return mine, context.campaign.read_file(mine)
+        found = _borrow(context, safe)
+        if found is not None:
+            name, text, _origin = _settle(context, found)
+            context.campaign.write_file(name, text)
+            return name, text
+    if PDB_ID.match(asked):
+        try:
+            text, filename = fetch(asked, context.config.cache_dir,
+                                   *context.config.structure_dirs)
+        except FetchError as error:
+            raise ToolError(str(error)) from error
+        context.campaign.write_file(filename, text)
+        return filename, text
+    raise ToolError(f"`{role}`: {asked!r} {SHIFT_STATE_UNKNOWN}")
+
+
+def _shift_arguments(context: ToolContext, args: dict) -> dict:
+    """The arguments the two shift tools share, resolved once."""
+    if not str(args.get("from") or "").strip() or not str(args.get("to") or "").strip():
+        raise ToolError(SHIFT_NEEDS_TWO_STATES)
+    from_name, from_text = _shift_state(context, args.get("from"), "from")
+    to_name, to_text = _shift_state(context, args.get("to"), "to")
+    chains = args.get("chains")
+    if chains is not None and not isinstance(chains, dict):
+        raise ToolError("`chains` is `{from: \"A\", to: \"A\"}` -- which chain of each state to "
+                        "compare, not a list")
+    return {"from_text": from_text, "to_text": to_text,
+            "from_name": from_name, "to_name": to_name,
+            "hold_still": args.get("hold_still"),
+            "chains": chains, "pair_by": args.get("pair_by")}
+
+
+# Kept short on purpose: every turn of every campaign pays for this schema,
+# whatever the goal is. The procedure lives in the `known-conformational-shift`
+# playbook, which is loaded only when a goal asks for it.
+_SHIFT_SHARED_PARAMS = {
+    "from": {"type": "string",
+             "description": "One state: a workspace file, or a PDB id like 4AKE (fetched "
+                            "and cached)"},
+    "to": {"type": "string",
+           "description": "The other state, the same way. `other_states` finds it"},
+    "hold_still": {"type": "string",
+                   "description": "Selection to measure against. Left out, the largest "
+                                  "rigid part is FOUND and held"},
+    "chains": {"type": "object",
+               "description": "{from: 'A', to: 'A'} -- needed when the two states are two "
+                              "chains of ONE deposit, or a curated row names a chain",
+               "properties": {"from": {"type": "string"}, "to": {"type": "string"}}},
+    "pair_by": {"type": "string", "enum": ["auto", "sequence", "number"],
+                "description": "auto (default) aligns by sequence, falling back to residue "
+                               "number; sequence refuses instead; number is the old path"},
+}
+
+
+@tool(
+    "other_states",
+    """The other deposited state of a protein, if there is one. Free, no GPU.
+`pdb_id` (the entry you have, e.g. 4AKE) or `file` (a workspace structure).
+
+`curated` is twenty proteins checked against the deposited titles and the
+literature: what moves in a sentence, the chain to compare, a published number
+only where a source is named. Absence from it says nothing -- a short list, not
+a survey. `same_sequence` is every RCSB entry of this sequence, and identity
+says the same protein and NEVER a different conformation: only pairing says
+which, and the entry that differs MOST is the best candidate.
+
+"There is no other state deposited" is one of the answers, it is in `answer`,
+and saying it is the job. No angle, no domains, no path here -- those are
+`conformational_shift`. Playbook `known-conformational-shift`; full manual
+`tool-manuals-shift-reference`.""",
+    {
+        "type": "object",
+        "properties": {
+            "pdb_id": {"type": "string", "description": "The entry you have, e.g. 4AKE"},
+            "file": {"type": "string",
+                     "description": "A workspace structure instead of an id; if its name is "
+                                    "a PDB id the curated table is checked too"},
+            "search": {"type": "boolean",
+                       "description": "Ask the RCSB for other entries of this sequence "
+                                      "(default true). False reaches no network"},
+            "limit": {"type": "integer",
+                      "description": f"How many same-sequence entries, 1-50 "
+                                     f"(default {PARTNER_LIMIT})"},
+        },
+    },
+)
+def other_states(context: ToolContext, args: dict) -> dict:
+    asked = str(args.get("pdb_id") or "").strip()
+    file_name = str(args.get("file") or "").strip()
+    if not asked and not file_name:
+        raise ToolError(OTHER_STATES_NEEDS_SUBJECT)
+
+    text = ""
+    name = ""
+    if file_name:
+        name = _name(file_name)
+        text = _text(context, name)
+        if not asked:
+            # `4ake.cif`, `4AKE.pdb`, `4ake` -- the stem is the id when it looks
+            # like one, so a file opened by id still finds its curated row.
+            stem = re.sub(r"\.(cif|pdb|ent|mmcif|gz)$", "", name, flags=re.I)
+            if PDB_ID.match(stem):
+                asked = stem
+
+    wants_search = args.get("search") is not False
+    searched = None
+    search = "not asked"
+    if wants_search:
+        if not text and asked:
+            try:
+                text, name = fetch(asked, context.config.cache_dir,
+                                   *context.config.structure_dirs)
+            except FetchError as error:
+                # Not fatal: the curated answer, if there is one, stands alone.
+                search = f"{asked} could not be fetched to read its sequence ({error})"
+        if not text:
+            if search == "not asked":
+                search = "nothing to take a sequence from"
+        else:
+            sequence = _longest_protein_sequence(text, name or "structure.pdb")
+            if not sequence:
+                search = "this structure has no protein chain to search with"
+            else:
+                try:
+                    searched = _search_partners(
+                        sequence, of=asked,
+                        limit=_limit(args.get("limit"), PARTNER_LIMIT, 50))
+                    search = "done"
+                except ToolError as error:
+                    search = str(error)
+
+    try:
+        return headless.other_states(pdb_id=asked, known=_known_states(),
+                                     searched=searched, search=search)
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
+    "conformational_shift",
+    """What moved between two DEPOSITED states of one protein: the rigid
+parts, the hinge, the axis and the angle. Free, no GPU. `from` and `to` are
+workspace files or PDB ids; `other_states` finds the second one.
+
+Use this and NOT `compare_states` for real deposits: that one pairs by residue
+number and needs the core named, and two PDB entries of one protein rarely give
+you either. Here pairing is by SEQUENCE, crystallographic copies are collapsed
+(4AKE against 1ANK is 7.2 A of hinge over one copy, 22.3 A of crystal packing
+over both), and the rigid parts are FOUND. Read `paired.residues` first -- a
+pairing that caught almost nothing makes every number below meaningless -- then
+each domain's `fit_rmsd`, then `warnings`. ONE domain is a legitimate answer,
+and so is an empty `hinges`.
+
+WHAT IT DOES NOT PROVE: an interpolation between two measured endpoints. Report
+"the LID rotates 54.5 degrees between these two deposits". Do NOT report that
+the protein passes through these conformations, that this is how it opens, in
+what order anything happens, or how long it takes: no trajectory, no free
+energy, no barrier, no timescale, and a real transition may go round another
+way. Give a person the viewer's slider (Motion tab). Playbook
+`known-conformational-shift`; full manual `tool-manuals-shift-reference`.""",
+    {
+        "type": "object",
+        "properties": copy.deepcopy(_SHIFT_SHARED_PARAMS),
+        "required": ["from", "to"],
+    },
+    cost="cpu",
+)
+def conformational_shift(context: ToolContext, args: dict) -> dict:
+    try:
+        return headless.conformational_shift(**_shift_arguments(context, args))
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+
+
+@tool(
+    "shift_frame",
+    """Write one intermediate frame of the path between two states to the
+workspace as a structure file, so a shift is composable rather than a picture:
+the file goes to `stereochemistry`, `structure_energy` or `measure_structure`.
+Free, no GPU. `conformational_shift`'s arguments plus `fraction`.
+
+AN INTERMEDIATE FRAME IS A GEOMETRIC CONSTRUCTION, SO MEASURING IT TELLS YOU
+ABOUT THE CONSTRUCTION AND NOT ABOUT THE PROTEIN. A clash or a strained bond at
+fraction 0.5 is a property of the interpolation between two crystal structures:
+not a barrier, no claim that any protein has this shape. Only fractions 0 and 1
+are measured structures and only those are worth scoring. A copy set aside, a
+ligand and the waters ride rigidly with the part that holds still. Playbook
+`known-conformational-shift`; full manual `tool-manuals-shift-reference`.""",
+    {
+        "type": "object",
+        "properties": {
+            **copy.deepcopy(_SHIFT_SHARED_PARAMS),
+            "fraction": {"type": "number",
+                         "description": "Where along the path: 0 is `from` as deposited, "
+                                        "1 is `to`, 0.5 the midpoint"},
+            "method": {"type": "string", "enum": ["screw", "linear"],
+                       "description": "screw (default) carries each rigid part along its "
+                                      "own axis; linear is the straight line, for comparison"},
+            "name": {"type": "string",
+                     "description": "What to call the file (default "
+                                    "`shift-<from>-<to>-<percent>.pdb`)"},
+        },
+        "required": ["from", "to", "fraction"],
+    },
+    cost="cpu",
+)
+def shift_frame(context: ToolContext, args: dict) -> dict:
+    try:
+        fraction = float(args.get("fraction"))
+    except (TypeError, ValueError):
+        raise ToolError(SHIFT_FRACTION_RANGE) from None
+    if not 0 <= fraction <= 1:
+        raise ToolError(SHIFT_FRACTION_RANGE)
+    shared = _shift_arguments(context, args)
+    try:
+        built = headless.shift_frame(fraction=fraction, method=args.get("method"), **shared)
+    except HeadlessError as error:
+        raise ToolError(str(error)) from error
+    out = _name(args.get("name") or _shift_frame_name(
+        shared["from_name"], shared["to_name"], fraction))
+    path = context.campaign.write_file(out, built.pop("pdb"))
+    return {"file": path.name, **built}
+
+
+def _shift_frame_name(from_name: str, to_name: str, fraction: float) -> str:
+    """`shift-4ake-1ank-050.pdb`: the two endpoints and where between them."""
+    def stem(value: str) -> str:
+        return re.sub(r"[^A-Za-z0-9]+", "", Path(value).stem).lower()[:12] or "state"
+    return f"shift-{stem(from_name)}-{stem(to_name)}-{round(fraction * 100):03d}.pdb"
+
+
 @tool(
     "switch_evidence",
-    """Whether one sequence reaches BOTH states of a switch, each under the
-condition that is supposed to select it. This is the screen a two-state design
-passes or fails on, and `compare_states` is not it: that one compares two
-backbones, which is geometry and says nothing about a sequence.
+    """Whether one sequence reaches both states: the last gate before reporting a two-state design, and the one that is about YOUR design (`compare_states` compares two files: geometry). Free, no GPU. Inputs: `states` (the two files), `predictions` (each with its `condition` and `expect`: predictions of the sequence under each condition, several samples each, from `predict_structure`), `decoys`, `hold_still`.
+Returns `sc_rmsd_switch`, the WORSE state's number (over 5 A is not evidence; never lead with the state that worked), and `selects_expected` (each condition must pick its own state: two predictions that merely differ are not a switch). `decoys` = a screen that has been shown to reject something (the site mutated out, a scrambled sequence of the same composition, or the states swapped): without one the reply says it has not shown it can fail.
+`not_computed` carries two limits into the report: Boltz-1 has no templates (a prediction on neither state may only mean nothing told it what to aim at), and reaching both states is compatibility, not a switch (the coupling is a free energy not computed here).
 
-Give the two designed endpoints as `states`, each with a name you choose
-(`closed`, `open`, `apo`, `holo` -- whatever the design means). Then give
-`predictions`: structures predicted FROM THE DESIGNED SEQUENCE, each tagged with
-the `condition` it was predicted under and the state you `expect` that condition
-to produce. Several per condition, because one sample cannot be told apart from
-a lucky one. `predict_structure` is where they come from -- the sequence alone
-for the apo condition, the sequence plus the ligand for the holo one.
-
-THE NUMBER IS `sc_rmsd_switch`, AND IT IS THE WORSE STATE'S. A sequence that
-folds confidently with the ligand and badly without it has not switched; it has
-folded one way. Reporting the better state is the single commonest way a
-two-state campaign convinces itself, so this returns one number and it is the
-bad one. Over 5 A is not evidence; `sc_tm_switch` under 0.8 likewise.
-
-`selects_expected` is the other half: each condition has to land nearer ITS OWN
-state. Two predictions that merely differ are not a switch, and a pair that
-differ in the wrong direction is evidence against.
-
-`decoys` is a control you should give every time -- the same comparison run on
-something that ought to fail, which is how you find out whether this screen can
-fail at all. Three that cost one more prediction each: the designed sequence
-with the site mutated out, a scrambled sequence, or the same predictions scored
-against the states swapped. Without one the reply says so, and that caveat
-belongs in your report.
-
-What it cannot say is in `not_computed` every time, and the first line is the
-one to carry: reaching both states is COMPATIBILITY with both, not a switch. The
-free energy that decides which state is actually occupied, and how much of the
-population is in the other, is not computed anywhere in this build.""",
+Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -4105,53 +4806,12 @@ def switch_evidence(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "stereochemistry",
-    """Is the backbone strained, do atoms sit on top of each other, and is
-anything buried with nothing to bond to? The check a reviewer makes first, and
-the one this build had no answer for. Free of GPU, no approval.
+    """Is the backbone strained, do atoms overlap, are buried polars unsatisfied? Run it on a design that has a SEQUENCE, on the PREDICTED structure, not the backbone. Free, no GPU. `interface={"between": <one lobe>, "and": <the other>}` splits buried polars into those buried by the closure.
 
-READ THIS BEFORE QUOTING ANYTHING FROM IT. There is no MolProbity and no Phenix
-in this build, so there is **no clashscore, no Ramachandran outlier percentage
-and no rotamer outlier percentage** in the reply, and those words are not used.
-A clashscore is defined over explicit hydrogens that `reduce` adds and radii
-that come with `probe`; an outlier is defined against reference distributions
-over thousands of deposited structures. Neither is here. What IS here is the
-geometry those definitions are computed from:
+READ `side_chains` FIRST: a bare backbone (every engine here returns poly-glycine) has no side chains to fail a test, and the reply says NOTHING TO CHECK instead of zeros: do not work around it. `torsions` are measured and flagged only where no reference is needed (no Ramachandran or rotamer verdict exists here); `overlaps` is NOT a clashscore (no hydrogens); buried unsatisfied polars under-count (no angles). `backends` says which canonical tools answered. `probe` (after `reduce`) gives the clashscore and `cctbx` gives Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ, with mmtbx's overall MolProbity score when both answer; each runs only where installed (`how_to_install` names the command) and was checked against wwPDB on deposited X-ray structures only, never on a design. PyRosetta has never run here. An absent backend is a row that says so; nothing is substituted for its number. Thresholds are conventions and are echoed back (`min_overlap`, `bond_separation`, `buried_atom_sasa`, `hbond_distance`, `cis_limit`, `twist_limit`, `eclipsed_limit`); `limit` caps rows.
+A design tripping none of the flags passed this tool and nothing else: never "the stereochemistry is clean".
 
-    torsions     phi, psi, omega and chi1-chi4, measured. Flagged only where a
-                 flag needs no reference data: a cis or twisted peptide bond, a
-                 positive phi at a non-glycine, a chi1 off every staggered
-                 position. Every threshold is echoed and every one is a
-                 convention, not a measurement.
-    overlaps     non-bonded heavy atoms whose van der Waals spheres overlap by
-                 more than `min_overlap`, as a count and per 1000 atoms. Ions
-                 are excluded (a metal sits closer than any van der Waals sum to
-                 what coordinates it -- that is `metal_site`'s question), and
-                 polar pairs at hydrogen-bonding distance are listed apart
-                 rather than counted, because a hydrogen bond overlaps those
-                 spheres by construction.
-    buried       nitrogens and oxygens that are buried and have no partner of
-    unsats       the opposite kind nearby. The backbone half reads the same
-                 Kabsch & Sander hydrogen bonds the secondary-structure
-                 assignment computes, not a second criterion.
-
-`interface: {between, and}` is the question a hinge poses: two selections, as
-`measure_interface` takes them, and the buried polars split into the ones buried
-wherever they are and the ones buried BY THE CLOSURE -- exposed when the other
-lobe is taken away. Those are the ones the closed state pays for, and the ones
-a reviewer asks about first.
-
-`backends` says what the canonical numbers would need and reports each absent
-with the one command that would get it: `probe` or `phenix.molprobity` for a
-clashscore, PyRosetta for interface dG and its own buried unsats. **Nothing is
-substituted while a backend is absent.** Neither has ever run in this project.
-
-THE TRAP, and it is the reason to read `side_chains` first: a backbone with no
-side chains cannot fail a side-chain test. Every design engine here returns
-poly-glycine, so a design before `fold_design` has no chi angles, no side-chain
-polars and almost nothing to overlap -- and a reply full of zeros reads as a
-pass. The reply says NOTHING TO CHECK instead, and the verdict leads with it.
-Run this after sequence design, and on the predicted structure rather than on
-the backbone, if you want it to mean anything.""",
+Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -4212,6 +4872,12 @@ def stereochemistry(context: ToolContext, args: dict) -> dict:
             continue
         if row["id"] == "probe":
             row.update(stereo_backends.clashscore(text))
+        elif row["id"] == "cctbx":
+            # After `probe`, so the overall MolProbity score can use its clashscore.
+            probe_row = next((r for r in rows if r["id"] == "probe"), {})
+            row.update(geometry_backend.geometry(
+                text, clashscore=probe_row.get("clashscore") if probe_row.get("ran") else None,
+                worst=10))
         elif row["id"] == "rosetta":
             row.update(stereo_backends.rosetta_report(text))
 
@@ -4222,58 +4888,194 @@ def stereochemistry(context: ToolContext, args: dict) -> dict:
         raise ToolError(str(error)) from error
 
 
+# ------------------------------------------------------------- relax and energy
+#
+# OpenMM runs in the sibling `simulations` repository, never here: assay_bridge.py is
+# the whole of this side of it. The two tools below are cost "long", not "gpu": the
+# thing at stake is the person's laptop (a long run heats it and takes its memory),
+# not money, and a campaign told "do not ask me" must not approve one for itself.
+# `free_when` makes the common case, a run of seconds, need no click at all.
+
+ASSAY_TOOLS = ("relax_structure", "structure_energy")
+
+ASSAY_READING = (
+    "OpenMM, AMBER14 force field, GBn2 implicit water, on this computer's CPU. The energies are "
+    "in OpenMM's kJ/mol (kcal/mol beside them), not Rosetta's units and not a binding energy, "
+    "and mean something only as a DIFFERENCE between two runs whose `settings` and `engine` "
+    "agree (`comparable_when`). The structure is energy-minimised from the file's own "
+    "coordinates with hydrogens added, so a large drop from `energy_before` is mostly clashes "
+    "and strain being removed, not a better design. Ions, ligands and waters were dropped: "
+    "read `findings` for what. Never report a relax as evidence that a design folds or binds.")
+
+
+def _assay_error(error: Exception) -> ToolError:
+    return ToolError(str(error))
+
+
+def _assay_settings(name: str, arguments: dict) -> tuple[str, int]:
+    """(restrain, seed) as asked, or a refusal. Only what has been run is allowed."""
+    restrain = arguments.get("restrain", "heavy" if name == "relax_structure" else "none")
+    if name == "relax_structure" and restrain not in assay_bridge.RESTRAIN:
+        raise ToolError(f"`restrain` is one of {', '.join(assay_bridge.RESTRAIN)}; "
+                        f"{restrain!r} is not. (`heavy` holds every heavy atom near where it "
+                        "started, `none` lets the structure move wherever the force field "
+                        "takes it.)")
+    seed = arguments.get("seed", 1)
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 1:
+        raise ToolError("`seed` is a whole number, 1 or more: it places the hydrogens, and "
+                        "the same seed gives the same file. (0, which means random in the "
+                        "engine, is not allowed here: a result nobody can repeat.)")
+    return str(restrain), seed
+
+
+def _assay_numbers(context: ToolContext, name: str, arguments: dict):
+    """(file, text, estimate, limit in minutes) for a call, or a ToolError saying why not."""
+    file = _name(arguments.get("file"))
+    text = _text(context, file)
+    kind = "relax" if name == "relax_structure" else "energy"
+    try:
+        found = assay_bridge.estimate(text, kind)
+    except assay_bridge.AssayError as error:
+        raise _assay_error(error) from error
+    given = arguments.get("max_minutes")
+    if given is None:
+        limit = (assay_bridge.CEILING_MINUTES if assay_bridge.needs_request(found)
+                 else assay_bridge.DEFAULT_LIMIT_MINUTES)
+        return file, text, found, float(limit)
+    if isinstance(given, bool) or not isinstance(given, (int, float)) \
+            or not 1 <= given <= assay_bridge.CEILING_MINUTES:
+        raise ToolError(f"`max_minutes` is a number of minutes from 1 to "
+                        f"{assay_bridge.CEILING_MINUTES}; {given!r} is not.")
+    if found["seconds"] > given * 60:
+        raise ToolError(
+            f"by estimate this takes about {found['minutes']:g} minutes ({found['atoms']:,} "
+            f"atoms), which is more than the {given:g} you allowed. Raise `max_minutes` (the "
+            f"most is {assay_bridge.CEILING_MINUTES}) or leave it out; or do not run it on "
+            "this computer.")
+    return file, text, found, float(given)
+
+
+def _assay_is_long(context: ToolContext, name: str, arguments: dict) -> bool:
+    _, _, found, limit = _assay_numbers(context, name, arguments)
+    return assay_bridge.needs_request(found) or limit > assay_bridge.DEFAULT_LIMIT_MINUTES
+
+
+def _refuse_assay_before_asking(context: ToolContext, name: str, arguments: dict) -> None:
+    problem = assay_bridge.ready()
+    if problem:
+        raise ToolError(problem)
+    _assay_settings(name, arguments)
+    _assay_numbers(context, name, arguments)
+
+
+def _assay_request_text(context: ToolContext, name: str, arguments: dict) -> str:
+    """What the person is shown when they are asked to accept a long run."""
+    try:
+        _, _, found, limit = _assay_numbers(context, name, arguments)
+    except ToolError as error:
+        return f"This runs OpenMM on this computer, and cannot be sized: {error}"
+    what = "relaxes" if name == "relax_structure" else "scores"
+    return (f"This {what} {_name(arguments.get('file'))} with OpenMM on THIS computer, not on "
+            f"AWS: an estimated {found['minutes']:g} minutes for {found['atoms']:,} atoms. It "
+            f"is stopped if it is still going after {limit:g} minutes, and nothing is returned "
+            "for a run that is stopped. A run this long heats a laptop and takes its memory. "
+            + ("This size was not measured, so the estimate is a guess that assumes it grows "
+               "faster than the atom count." if not found["measured"] else
+               "This size has been measured here, and the estimate is on the generous side."))
+
+
+def _relaxed_name(source: str) -> str:
+    return f"{source.rsplit('.', 1)[0]}-relaxed.pdb"
+
+
+_ASSAY_PARAMETERS = {
+    "file": {"type": "string", "description": "A PDB file in the workspace"},
+    "seed": {"type": "integer",
+             "description": "Places the hydrogens; the same seed gives the same file. Default 1."},
+    "max_minutes": {"type": "number",
+                    "description": "Time limit, 1 to 60. Left out: 10, or 60 where the estimate "
+                                   "is over 10 (which is then a request the person accepts or "
+                                   "rejects). A run still going at the limit is stopped, not "
+                                   "returned."},
+}
+
+
+@tool(
+    "relax_structure",
+    """Relax a structure: energy-minimise it with OpenMM (AMBER14, GBn2 implicit water, CPU, in the sibling `simulations` repository) and write the relaxed copy to the workspace as `<file>-relaxed.pdb`. It removes clashes and strain. With `restrain: heavy` (default) every heavy atom stays within a fraction of an angstrom of where it was; `none` lets it move freely (more strain removed, more drift). Seconds to a minute or two for a protein of a hundred residues.
+
+NOT Rosetta and NOT a binding energy. Energies are OpenMM kJ/mol (kcal/mol beside them) and mean something only as a difference between runs with identical `settings` and `engine`; the same input run twice differs by tens of kJ/mol unrestrained (a few kJ/mol with `restrain: heavy`), so two designs close in energy are not distinguishable from one run each. Ions, ligands and waters are always dropped: a metal-site design is relaxed apo, and `findings` names what went. Only deposited crystal structures have been run through it; a poly-glycine backbone runs, with a warning, and tells you little. `judged` is pass, fail or incomplete, and a fail still returns the structure with the failing check.
+
+Runs on THIS computer. If the estimate is over 10 minutes the call stops for the person to accept or reject it; a run still going at `max_minutes` is stopped and returned as an error. Refused by name where the simulations repository is not installed. Use `structure_energy` to score a structure without moving it.
+
+Playbook `relax-and-energy`.""",
+    {
+        "type": "object",
+        "properties": {
+            **_ASSAY_PARAMETERS,
+            "restrain": {"type": "string", "enum": list(assay_bridge.RESTRAIN),
+                         "description": "Which atoms are held near their start: `heavy` "
+                                        "(default), `backbone`, `ca`, or `none`."},
+            "name": {"type": "string",
+                     "description": "What to call the relaxed copy (default `<file>-relaxed.pdb`)"},
+        },
+        "required": ["file"],
+    },
+    cost="long",
+    free_when=lambda context, args: not _assay_is_long(context, "relax_structure", args),
+)
+def relax_structure(context: ToolContext, args: dict) -> dict:
+    source, text, found, limit = _assay_numbers(context, "relax_structure", args)
+    restrain, seed = _assay_settings("relax_structure", args)
+    out = _name(args.get("name") or _relaxed_name(source))
+    if out == source:
+        raise ToolError(f"`{out}` is the file being relaxed, and a copy that replaced its source "
+                        "would leave nothing to compare it with. Give it another name.")
+    try:
+        done = assay_bridge.relax(text, source, restrain=restrain, seed=seed, limit_minutes=limit)
+    except assay_bridge.AssayError as error:
+        raise _assay_error(error) from error
+    path = context.campaign.write_file(out, _carry(context, done.pop("pdb"), source))
+    return {"file": path.name, "from": source, **done, "reading": ASSAY_READING}
+
+
+@tool(
+    "structure_energy",
+    """The OpenMM energy of a structure as it stands, with hydrogens added and nothing moved: `energy_total` split into van der Waals, Coulomb and solvation terms (AMBER14, GBn2 implicit water, CPU, in the sibling `simulations` repository), plus a clash count. Use it to compare a design before and after an edit, or a relax's input against its output, under identical settings. Seconds.
+
+NOT Rosetta and NOT a binding energy: OpenMM kJ/mol (kcal/mol beside them), meaningful only as a difference between runs whose `settings` and `engine` agree, and noisy by tens of kJ/mol between identical runs, so a small difference is no evidence. Ions, ligands and waters are dropped (read `findings`). Only deposited crystal structures have been run through it. A structure that has not been relaxed scores badly for reasons of coordinates, not design: relax first with `relax_structure` if the question is about the design.
+
+Runs on THIS computer, with the same ten-minute rule and `max_minutes` as `relax_structure`. Refused by name where the simulations repository is not installed.
+
+Playbook `relax-and-energy`.""",
+    {
+        "type": "object",
+        "properties": dict(_ASSAY_PARAMETERS),
+        "required": ["file"],
+    },
+    cost="long",
+    free_when=lambda context, args: not _assay_is_long(context, "structure_energy", args),
+)
+def structure_energy(context: ToolContext, args: dict) -> dict:
+    source, text, found, limit = _assay_numbers(context, "structure_energy", args)
+    _, seed = _assay_settings("structure_energy", args)
+    try:
+        done = assay_bridge.energy(text, source, seed=seed, limit_minutes=limit)
+    except assay_bridge.AssayError as error:
+        raise _assay_error(error) from error
+    done.pop("pdb", None)
+    return {"file": source, **done, "reading": ASSAY_READING}
+
+
 @tool(
     "coupling_plan",
-    """How this design would be TESTED, with binding and motion measured as one
-event rather than observed separately. For an ion-gated hinge, after
-`metal_site` and `switch_evidence`: those two passing is exactly the result that
-reads as coupling and is not -- a protein that binds zinc and a protein that
-hinges are two findings. Free of GPU, no approval.
+    """The experiment that would show a two-state ion design's binding and motion are ONE event, written down before there is anything to measure. Run it when about to report a two-state ion design, with the same `states` and `predictions` you gave `switch_evidence`, plus `ion`, `across`, `hold_still`. Free.
 
-It returns two kinds of thing and never lets them be read as one kind:
+Required, with no default (each moves every result that depends on it): `r0` (your dye pair's Forster distance in A: a pair NAMED instead of measured is refused), `reach` (how far the dye sits from its residue), `kd_tolerance_fold` (set before the titration, not after).
+COMPUTED: which residue pairs across the hinge would report the motion as a distance a dye pair could see; per condition a RANGE of distance and efficiency; `separable` (true only when the two ranges, each widened by `reach`, do not touch); a control pair inside `hold_still` that must NOT separate; the donor-disrupting mutant's sequence. NOT COMPUTED: `controls`, seven bench measurements all `required_not_run`; `decision_rule` says coupling may be claimed only when all hold.
+No populations: `separable` means a few widened ranges do not touch and nothing more. It does not say the mutant loses the site (a prediction for the bench).
 
-COMPUTED, from the predictions already in the workspace. Which residue pairs
-across the hinge would report the motion as a distance change a dye pair could
-see, and which would not, with the reason. Per condition it gives the RANGE of
-r over the samples and the range of transfer efficiency 1/(1 + (r/r0)^6) -- a
-range, never a single value, because a single value is what a population
-measurement is not. `separable` is true only when the two conditions' widened
-efficiency intervals do not touch, and when they touch the overlap is reported
-instead: the pessimistic reading, the same discipline as `switch_evidence`
-returning the worse state's number. It also picks a CONTROL pair inside
-`hold_still` that must NOT separate, and lists the donor-disrupting mutant's
-sequence and the two predictions it needs.
-
-NOT COMPUTED: `controls`, the measurements a bench scientist has to make, every
-row marked `required_not_run` -- binding by a method that is not this readout,
-the same protein apo and with metal, the mutant, chelator reversal and
-re-addition, unfolding, aggregation, and whether the metal acts on the dyes.
-`decision_rule` says coupling may be claimed only when all of those hold
-together, including that the titration's apparent constant agrees with the
-independent binding constant within `kd_tolerance_fold`.
-
-THREE NUMBERS ARE REQUIRED AND HAVE NO DEFAULT, because each moves every result
-that depends on it: `r0`, the Forster distance of the dye pair you mean to use,
-in angstroms; `reach`, how far the dye can sit from the residue it is attached
-to, which is the whole allowance for the C-beta proxy; and
-`kd_tolerance_fold`, the agreement you will accept between the two binding
-constants -- set before the titration, not after. A dye pair BY NAME is refused
-rather than looked up: this build ships no dye table and nothing has read one
-into it, the same refusal `metal_site` makes for an ion it has no parameters
-for.
-
-`across` and `hold_still` are required too. A pair that does not span `across`
-is two residues on one lobe, which move together; the control pair comes out of
-`hold_still` and is the one control this tool can place for you.
-
-What it cannot do is the point. There are no populations in it -- the real
-measurement is a distance distribution over many molecules and what this has is
-a handful of predicted structures, so `separable` means those widened ranges do
-not touch and nothing more. No affinity, no free energy, nothing about whether
-the metal binds, and no claim whatever that the mutant loses the site: that is
-the PRE-REGISTERED PREDICTION of the experiment. The reply is a checklist for a
-bench scientist to review, not a validated protocol, and it says so in
-`not_computed` every time.""",
+Playbook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -4414,42 +5216,10 @@ def coupling_plan(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "site_competition",
-    """Does the key actually throw the latch off? The check for a LOCKR-style
-switch, and for anything else where two things compete for one site.
+    """Does the key actually throw the latch off? For a LOCKR-style switch: does a key peptide compete for the same groove the latch sits in. Free, no GPU. `core` and `latch` are SELECTIONS (a latch is a stretch of the same chain as its core: `chain A and resi 100-130`), `key` the peptide, `open_file` the opened state, `cutoff`, `skip_adjacent` (the peptide bond latch-to-core is not packing), `modes`.
+`groove_overlap` is the decisive number: if the key touches under about a third of the core surface the latch sits on, the two are not competing for one site and no affinity tuning will make it switch. `not_computed` says every time that the free-energy comparison (key tighter than the tethered latch) was not computed: carry it into the report.
 
-Give the caged state -- `file`, with `core` and `latch` as selections -- and the
-key-bound state as `open_file` with `key`. Selections, not chain ids: a latch is
-usually a stretch of the same chain as the core it is caged against, which is
-why `measure_interface` and `normal_modes` now take selections too.
-
-**What this settles.** `groove_overlap` is the decisive one: how much of the
-core surface the latch sits on the key also touches. If the key binds a
-different face there is no competition and the switch cannot work by this
-mechanism, whatever either interface looks like on its own -- and that is
-knowable before anything is expressed or any GPU is spent. Under about 0.3 is a
-redesign of the key, not a tuning problem.
-
-**What it only suggests.** `contact_ratio`, which of the two makes more
-contacts. Buried contact tracks affinity across similar interfaces and does not
-decide it. Read it as a direction, never as an ordering.
-
-**What it does not compute, and you must not imply it did.** The binding free
-energies the design actually turns on. There is no energy function in this
-build unless PyRosetta is installed locally. And even with one the comparison
-is not simply ΔΔG against ΔΔG: the latch is *tethered* to the core by a loop and
-the key is free in solution, so the latch competes at a high effective
-concentration that the key has to beat on top of any affinity difference. That
-term is a property of the linker, it is not in the coordinates, and ignoring it
-flatters the design. The reply says all of this in `not_computed`; carry it into
-anything you report.
-
-It also returns `motion`: what it costs to lift the latch straight off in the
-elastic network, and how much of that motion the softest modes account for. A
-latch the model cannot move is not a latch however good the interface is.
-
-Run it on bare backbones with `cutoff: 8`. Two helices pack with their axes
-about 10 angstroms apart, so with no side chains on them the closest Cα pair is
-5 to 6 angstroms and the default 4.5 sees nothing at all.""",
+Playbook `latch-key-switch`; the former full manual: `tool-manuals-design-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -4505,67 +5275,13 @@ def site_competition(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "find_placement",
-    """Where does this part go? Sweep the arrangement and score every one, rather
-than guessing one and checking it.
+    """Where does this part go? Sweep the arrangement and score every one, instead of guessing one and checking it: `place`, done properly. Every radius x turn x rise is scored by the packing measure the rotational landscape uses and the best clash-free one is written out, ready for `fold_design`. Free, no GPU. Same frame as `place` and `residue_geometry`: a radius out from the axis, an angle round it, a rise along it.
 
-`place` puts a part at one radius, turn and rise and counts the clashes there.
-Its own description then says "sweep the radius and keep the smallest that
-clears" -- which is this, done properly: every combination scored by the same
-packing measure the rotational landscape uses, ranked, and the best clash-free
-one written out as a file ready for fold_design.
+`move` names the part (chains or a selection); `radius`, `turn`, `rise` set the ranges (a part whose centroid is on the axis, such as a ring, has no radius to sweep; give `rise` for anything that must sit at a height); `axis`; `keep` the rows returned; `name` the output file.
+`require` puts YOUR criterion in the sweep, tested on every arrangement before the ranking: a list of `{between, and, max_distance | min_distance | min_contacts, cutoff}`, each side a chain id, a selection, or residue labels as a LIST (["A41"]). Without it the best packing says what fits, not whether your two carboxylates share a calcium: do not read `top` and measure rows by hand.
+Read `best_clear` (null: nothing clear; widen the radius or add a rise), `top` and `top_is` (several within a few per cent = the score is not deciding), `clash_free`, and with `require` the `required` block (`across_the_sweep`). It is arrangement, not design: nothing about the interface is chosen until `fold_design`.
 
-Said in the frame a motor is described in, which is the frame `place` and
-`residue_geometry` both use: a radius out from the axis, an angle round it, a
-rise along it.
-
-Defaults sweep the radius from a little inside where the part sits to well
-outside it, and a whole turn at 15 degrees. Two things to know about that.
-A part whose centroid is already *on* the axis -- a ring, as opposed to a stator
-standing off one -- has its radius left alone, because sweeping it would shift
-the whole ring sideways off its own axle; the reply says when it did this.
-And `rise` defaults to nothing, so give it for anything that has to sit at a
-particular height: a stator against a membrane-embedded rotor is clear only at
-the right height, and a sweep that holds the height fixed cannot find that.
-
-What comes back: `best_clear` is the answer -- the best-packing arrangement with
-no clashes -- and `top` is the ranking, which is worth reading rather than
-skipping. Several arrangements within a few per cent of each other means the
-score is not deciding and something else should; one clear winner is a result.
-`clash_free` out of `arrangements` says how much of the space was even
-available.
-
-`require` is how you make your own criteria decide, instead of reading the
-shortlist and measuring each row by hand. Give the conditions the arrangement
-has to meet and every one of them is tested on EVERY arrangement in the sweep,
-before the ranking:
-
-    require: [{"between": ["A45"], "and": ["B12"], "max_distance": 6},
-              {"between": "chain A and resi 30-60", "and": "chain B",
-               "min_contacts": 20}]
-
-Each side is named the way `measure_interface` names one: chain ids ("B"), a
-selection ("chain A and resi 30-60"), or a list of residue labels
-(["A45", "A47"]) -- a single residue is a LIST, not the string "A45". Then
-`max_distance` (they come at least this close), `min_distance` (they stay at
-least this far apart) and `min_contacts` (this many heavy-atom pairs within
-`cutoff`, 4.5 A by default) -- at least one, in any combination. Distances are
-the closest approach between heavy atoms, measured exactly at any separation.
-
-With `require` given, `best_clear` means the best-packing arrangement that is
-clash-free AND meets everything; `top` ranks only those, and `top_is` says so.
-Read `required` either way: each entry carries how many arrangements met it, and
-`across_the_sweep` -- the closest, the furthest and the most contacts any
-arrangement in the whole sweep reached. When nothing passes, that is which
-condition excluded it and by how much, so the next call is a decision rather
-than another guess. A side must be wholly on the part that moves or wholly on
-the part that stays; both sides on one part is a constant, and the reply says so
-rather than filtering on it.
-
-This is arrangement, not design. The score is geometry -- buried area against
-overlap, arbitrary units, lower is better packed -- so it says which
-arrangements *fit*, and nothing at all about whether an interface designed there
-would bind. Nothing has been designed when this returns: the file it writes is
-the parts moved, and giving it a sequence is fold_design's job.""",
+Playbook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -4642,102 +5358,12 @@ def find_placement(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "normal_modes",
-    """Which way this structure bends most easily, where it hinges, and whether
-the joint you think you built is the joint you built.
+    """Which way a structure bends most easily, where it hinges, and whether the joint you think you built is the joint you built. An elastic network over the Ca atoms (equal springs within `cutoff`, 15 A): seconds, no GPU, no money. Call it before committing a GPU, and on a design that came back (`scan_landscape` holds both parts rigid and cannot see a bend).
 
-An elastic network model: one node per residue, equal springs between every
-pair within 15 angstroms, nothing else. Cheap -- a second, no GPU, no money --
-and the lowest few modes of such a network are the large collective motions a
-protein actually makes. That is the whole of what it is good for, and it is a
-lot, because a mechanism is specified by a motion and nothing else here could
-look at a motion before building the thing.
+Read `collectivity` first (near 0 = a loop flapping, not a mechanism). For a collective mode `hinges` are the pivot; `moves_most`, `per_chain`; `pivot_centroid` and `hinge_axis` (`explained` says whether the mode is a rotation there). `parts` (selections) adds `per_part`. `hinge: {fixed, moving, pivot}` asks whether two lobes of ONE chain hinge about a place you name (never cut the chain): per mode `turn` (`direction`, `point`, `pitch`, `kind`) is the axis for a `group_rotation` potential; read `requested.best_mode_overlap` and `reads_as`, never `requested.overlap`; give `axis` to test a design against its intended hinge. `moving` (chains or a selection) adds `joint`: `slide_over_turn` well under 1 = prismatic, well over 1 = revolute, near 1 = neither.
+Check `converged` and `unconverged` first (raise `iterations`, 140 for calmodulin). Not a force field: eigenvalues are ratios (`stiffness_vs_softest`), never energies.
 
-**Where it hinges.** Read `collectivity` first. Near 1 is a whole-domain
-motion; near 0 is one loop or a terminus flapping, which is not a mechanism
-however soft it is. For a collective mode, `hinges` are the residues that stay
-still while their neighbours move -- the pivot -- and `moves_most` and
-`per_chain` say which parts swing. That is where a joint goes, and it is a far
-better place to put one than a guess.
-
-**About which axis.** Each mode carries `pivot_centroid`, the centre of its
-hinges, and `hinge_axis`: the rotation of one side of that point against the
-other that best fits the mode's displacement field -- `direction`, `point` (the
-centroid, so the object is an `axis` you can hand straight back), and
-`explained`, the share of the motion of the residues that move most that this
-one turn accounts for. Near 1 is a clean hinge; 0.3 is a hinge with a lot else
-going on; near 0 is a mode that is not a rotation there. It is FITTED, not
-measured from any symmetry, and its sign means nothing. `pivot_centroid` and
-`hinge_axis.direction` are the `origin` and the axis a `group_rotation`
-potential needs. A mode with no hinges has neither.
-
-**Parts that are not chains.** `per_chain` cannot see two lobes of one monomer.
-Give `parts` -- a list of selections, read the way `moving` is -- and every mode
-gains `per_part`, each part's mean displacement over the mean of the whole
-network, the number `per_chain` gives for a chain. The reply's `parts` says what
-each was read as.
-
-**A hinge inside one chain.** Give `hinge` -- three selections on the chain as it
-is, none of it cut or relabelled -- to ask whether two lobes of ONE chain hinge
-about a place you name:
-
-    hinge: {fixed: "resi 1-75", moving: "resi 82-146", pivot: "resi 76-81"}
-
-The question put to the modes is the two lobes turning against each other about
-the pivot's centroid, counter-rotating by default (`share` 0.5: the moving lobe
-+1/2, the fixed lobe -1/2; `share` 1 turns the moving lobe and holds the fixed
-one still). Residues in neither lobe are not moved. The reply's `hinge` block
-gives, for every mode: how much each lobe moves (`moves`, the number `per_chain`
-gives) and how much it deforms (`deforms`, the share of its own motion that is
-not a rigid motion of the lobe -- 0 is a rigid body); `overlap`, how much of the
-requested turn that mode holds; and `turn`, the screw axis of the two lobes' own
-relative motion in that mode, MEASURED rather than fitted: `direction`, `point`,
-`pivot_offset` (how far it passes from the pivot you named), `pitch` (0 is a pure
-hinge) and `kind` (a twist of the chain on itself, or a bend across it). That
-`turn` is each mode's pivot and axis: `point` and `direction` are the `origin`
-and the axis a `group_rotation` potential needs.
-
-Read `requested.best_mode_overlap`, not `requested.overlap`. Two rigid lobes turn
-against each other about almost any axis through the pivot at little cost, so the
-modes together hold most of a turn about ANY axis -- a made-up one scored 0.99 on
-calmodulin. `typical_axis` is what other axes through the same pivot score, and
-an axis is singled out only when it beats that. With no `axis` given it is
-fitted from the modes (the axis of the mode in which the lobes turn most like
-rigid bodies), so its overlap is the most the modes could say about their own
-hinge; pass the `axis` the design means to ask a question they did not write.
-The overlaps are taken with the rigid-body part of the requested motion removed
-(`rigid_share` says how much that was): a lobe turned about a point also moves
-its own centre, no mode can hold that and it costs nothing, so left in it makes
-a clean hinge read low. On a few hundred residues pass `iterations` 140 -- at the
-default, calmodulin's third-softest mode was missing outright -- and the block
-says NOT READ YET while any mode is unconverged.
-
-**Whether it is a joint.** Give `moving` -- the chains that are supposed to move
--- and the reply gains a `joint` block. It costs a rigid slide of those chains
-along the axis and a rigid turn of them about it, and `slide_over_turn` is the
-ratio: well under 1 is prismatic (it slides -- a piston), well over 1 is
-revolute (it turns -- a bearing), and near 1 means neither and the part is just
-loosely in contact. For `moving` that is whole chains the axis is the assembly's
-measured symmetry axis. For a stretch of one chain there is no symmetry to
-measure, so the axis is FITTED: the hinge axis of the mode in which that part
-turns most like a rigid body, with which mode and how well said in `axis.source`
--- or pass `axis` to measure about another. When no mode's hinge axis describes
-that part's motion above chance (a cosine under 0.1) nothing is fitted, and the
-reply says that instead of reading a verdict off a noise axis. `slide_overlap` and `turn_overlap` say how much of each
-motion the modes account for: near 1 means the structure's own cheapest motion
-is the one you asked about, which is what a designed joint looks like.
-
-Use it **before** committing a GPU to anything. A scaffold whose softest modes
-pivot in the wrong place is a scaffold to fix now rather than after a fold
-check. And use it on a design that came back, where it answers a question
-`scan_landscape` cannot: that scan holds both parts rigid, so it can say an
-orientation is blocked and cannot say the part bends out of the way instead.
-
-What it is not: a force field. The eigenvalues are in units of an unset spring
-constant, so they are *ratios* -- `stiffness_vs_softest` is the readable one --
-and never energies, frequencies in wavenumbers, or anything comparable with a
-measurement. Check `unconverged`: a mode listed there was not resolved by the
-subspace and its numbers mean nothing; raise `iterations` or ask for fewer
-modes.""",
+Playbook `bend-and-joint-check`; every field and its caveat: `tool-manuals-motion-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -4945,34 +5571,10 @@ def measure_interface(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "merge_structures",
-    """Put several workspace files into ONE file, each placed where you say.
+    """Put several workspace files into ONE file, each placed where you say: how a machine is assembled from parts designed separately (an axle from one run, a ring from another). `parts`: each `{file, chains, turn, rise, shift, copies, axis, as_chain}`: `turn` degrees about the axis, `rise` and `shift` translations, `copies` written several times round the axis. The reply gives the chain ids each part ended up with (every later call names them) and the clash count.
+`as_chain: "A"` writes parts as ONE chain (two lobes for `link_lobes` or a linker diffusion): renumbered from 1, the next part at the next hundred; `linker_contig_example` gives the contig. Arrangement only: nothing docked, no interface designed until `fold_design`, nothing known about the site until `score_site`.
 
-This is the step that assembles a machine out of parts designed separately.
-Everything else here moves chains around inside a file that already holds them:
-`place` arranges what is there, `make_ring` repeats one subunit. Neither can
-put an axle designed in one run through a ring designed in another, and until
-now nothing could -- a component-by-component build had no way to become an
-assembly.
-
-Each part names a `file`, optionally which `chains` of it to take, and how to
-put it: `turn` degrees about the axis, `rise` angstroms along it, `shift` for
-an explicit translation, and `copies` to write it several times arranged round
-the axis (the same arrangement make_ring makes, so one part of a merge can be a
-ring without building it separately). The axis defaults to z through the
-origin; give `axis` per part to use another.
-
-`as_chain` writes the part as ONE chain of that letter instead of keeping its
-own chains. Two lobes designed apart are two chains in a merged file, and a
-linker cannot be diffused between two chains: give both `as_chain: "A"` and they
-become one chain, numbered so nothing repeats and with room between them --
-`A1-74` and `A101-166` -- so a contig like `A1-74/12-12/A101-166` builds a
-12-residue linker between them. Parts that share a chain must be next to each
-other in `parts`. The reply's `chains` gives the numbers each has.
-
-Coordinates, sequences and atoms are kept exactly as they are -- nothing is
-docked and no interface is designed. The reply says which chain ids each part
-ended up with, because every later call names them, and carries the clash count
-so you can tell an assembly from an interpenetration.""",
+Playbook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -5057,50 +5659,12 @@ def merge_structures(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "link_lobes",
-    """Join two lobes with a linker diffused between them, and get ONE chain back.
+    """Join two lobes with a linker diffused between them and get ONE chain back (RFdiffusion builds an output chain from one input chain, so two placed chains cannot be diffused between). Both lobes come back exactly as they went in, every atom, nothing moved. A GPU job needing approval, unless `dry_run: true` (free: writes the lobes file, returns `gap`, the contig and the numbering).
 
-Two domains designed apart, placed where they belong, are two chains, and a
-chain is the one thing RFdiffusion cannot diffuse between: it builds an output
-chain from one input chain. This writes both lobes as one chain, measures the
-gap, writes the contig, and runs the job. What comes back is a single
-continuous chain -- the first lobe, the linker, the second lobe -- with both
-lobes exactly as they went in, every atom, side chains included, and nothing
-moved.
+`lobes`: two entries in the order the chain runs (the first's LAST residue joins the second's FIRST), each `{file, chains, attach, turn, rise, shift, axis}`; `attach` is checked, not chosen, and must be a chain end. `length` (the linker): a value under the shortest that can span the gap (n residues reach at most (n+1) x 3.8 A) is refused with the numbers; left out it is the shortest spanning at most 80% of its reach: a number from geometry, not a measured optimum. `num_designs`, `seed`, `options`, `runner`, `name`.
+Numbering is kept (lobe one, linker, lobe two); `numbering` and each lobe's `offset` convert a number from its own file. A ligand or ion in a lobe is not carried (`not_carried`). Then `fold_design` designs only the linker (lobes held): a linker that came back is a backbone, not shown to fold or to hold the lobes in place.
 
-`lobes` is the two, in the order the chain runs: the first lobe's LAST residue
-is joined to the second's FIRST. To join the other ends, put them the other way
-round. Each is one chain of a file (`chains`, when the file has several -- two
-placed lobes in one file are just `chains: "A"` and `chains: "B"`). `attach` is
-the residue the linker joins and is there to be checked: it must be the end
-being joined, because a linker is drawn from the end of a chain and this does
-not cut a lobe. If it is not, the reply says what would have to go. Lobes sit
-where their files have them; `turn`, `rise`, `shift` and `axis` place one the way
-merge_structures does.
-
-THE NUMBERS. Consecutive alpha carbons are at most 3.8 A apart, so n linker
-residues cannot span more than (n + 1) x 3.8 A however they fold. The reply's
-`gap` is the distance, that reach, and the shortest `length` that can span it; a
-shorter one is refused with those numbers before anything is run. Leave `length`
-out and it is chosen so the linker spans at most 80% of its reach -- a number from
-the geometry, not a measured optimum, and `gap.tight` says when a length you asked
-for needs a chain that is all but straight.
-
-STABLE NUMBERING. The room between the lobes is exactly the linker, so the design
-comes back under the numbers it was sent under: lobe one A1-74, linker A75-86,
-lobe two A87-152, in `numbering`. Each lobe's `offset` turns a number in its own
-file into the one it has here. One length per job -- for several, submit several;
-`num_designs` gives different linkers of the same length.
-
-Coming back: `wait_for`, then `assemble_complex` on the job for the whole chain
-as a workspace file, or `save_result`. Each design's `metrics` has `held` (where
-each lobe came from and where it is) and `built` (the linker). Ligands and ions
-in a lobe are not carried: RFdiffusion holds protein only, and `not_carried` lists
-them.
-
-`dry_run: true` does everything but the job: it writes the lobes file and
-returns the gap, the contig and the numbering, free, so the lobes can be measured
-(`measure_structure` with `split` and `against`) and the length chosen before a
-card is booked. Otherwise this is a GPU job and needs approval.""",
+Playbook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -5224,30 +5788,24 @@ def link_lobes(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "scan_landscape",
-    """Turn one part of an assembly against the other through a full revolution
-and score every step: the energy landscape of a rotation. Returns a scan id --
-use wait_for, then scan_status for the curve and its descriptors (barrier,
-minima, period). This is what says whether a designed motor has a direction and
-a stepping pattern, or is just two parts that touch. Minutes of CPU on this
-machine; no GPU and no money.
+    """Turn one part of an assembly against the other through a full
+revolution and score every step: the energy landscape of a rotation. Returns a
+scan id -- use wait_for, then scan_status for the curve and its descriptors
+(barrier, minima, period). This is what says whether a designed motor has a
+direction and a stepping pattern, or is just two parts that touch. Minutes of
+CPU; no GPU and no money.
 
 It scans the axis as well as the angle: give `rise_min`, `rise_max` and
-`rise_step` and every (angle, rise) pair is scored, which is the surface a
-rotor that also translates moves on. Do give it for anything that is meant to
-slide rather than only turn -- a piston, a sleeve, a telescoping strut. The
-slide is the only coordinate those have, and without a rise sweep the reply has
-no axial force, no axial stiffness and no travel in it, which is to say nothing
-about the mechanism you asked about.
+`rise_step` and every (angle, rise) pair is scored. Do give them for anything
+meant to slide rather than only turn -- a piston, a sleeve, a telescoping strut
+-- because the slide is the only coordinate those have, and without a rise sweep
+the reply has no axial force, no axial stiffness and no travel in it.
 
 `backend` decides what the number means. `geometric` is packing and always
-works. `rosetta` is an interface energy in REU and needs PyRosetta, which
-`landscape_backends` will tell you about -- it is a free non-commercial
-download, installed with `python3 -m proteincad.landscape setup-rosetta`. With
-rosetta you can add `repack: true`, which rebuilds the side chains at every
-point; that is what makes the result an energy comparable with a published
-ddG rather than another reading of the steric wall, and it is why it costs
-10-60 s per point instead of under one. A geometric scan cannot establish
-rotational dynamics on its own, and should not be described as if it had.""",
+works; `rosetta` is an interface energy in REU and needs PyRosetta
+(`landscape_backends` says how). A geometric scan cannot establish rotational
+dynamics on its own and should not be described as if it had. Full manual
+`tool-manuals-motion-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -5336,42 +5894,10 @@ def scan_landscape(context: ToolContext, args: dict) -> dict:
 
 @tool(
     "scan_status",
-    """A landscape scan: progress while it runs, and when it is done the curve
-plus the two readings of it. Ask for `points` only if you need the raw curve;
-these two blocks are the answer.
+    """A landscape scan: progress while it runs and, when done, the curve plus its two readings (ask for `points` only for the raw curve). `descriptors` = the shape: minima, depth, the barrier out of each, `period` against `expected_period`, `period_matches_symmetry`, `clash_free_fraction`, `asymmetry` (forward against reverse barrier: a ratchet against a bearing). `mechanics` = the same curve differentiated: `peak_torque`, `stroke`, `steps_per_turn`, `work_per_step`, stiffness, and with a swept rise an axial force and a travel. Units are a.u.: compare within one design only, never as pN.
+Every stiffness and barrier is a rigid-body upper bound; a geometric scan shows packing wells, not a driven turn, a direction or a torque. Check `placeholder_input` on every reply.
 
-`descriptors` is the shape of the curve: where the minima are, how deep, the
-barrier out of each one, the period, whether that period matches the symmetry,
-and `asymmetry` -- forward barrier against reverse, which is what makes a
-landscape a ratchet rather than a bearing.
-
-`mechanics` is the same curve differentiated, and it is what a mechanism is
-specified in:
-
-    peak_torque        minus the steepest slope, and the angle it is at
-    stroke             degrees from one deep well to the next: the step size
-    steps_per_turn     how many of those a revolution has
-    work_per_step      what it costs to leave a well -- the minimum any fuel
-                       driving this has to deliver per step
-    mean_stiffness     curvature at the bottom of a well: the torsional spring
-    axial              the same three along the axis instead of about it --
-                       force_peak, stiffness and travel, in Angstroms. Only
-                       present if the scan was given a rise range. This is the
-                       block a piston or a sleeve is judged on.
-    physical           the same numbers in pN nm and pN, and null unless the
-                       scan was scored in kcal/mol
-
-Read `unit` before quoting any of it. A geometric scan is in arbitrary units,
-where ratios between orientations of one design are real and the absolute
-numbers are not -- so "deep wells 45 degrees apart, three times stiffer than
-the shallow ones" is supportable and "12 pN nm of torque" is not. `physical` is
-null exactly when you must not make that second claim. Every number is also a
-rigid-body derivative: nothing repacked, so stiffnesses and barriers are upper
-bounds.
-
-When `complete` is false, `why` says what was missing -- usually that the scan
-has not finished, so the angles are not yet an even grid to differentiate on.
-Wait for it rather than reporting the shape without the slope.""",
+Playbook `rotary-motor-axle-ring`; the former full manual: `tool-manuals-motion-reference`.""",
     {
         "type": "object",
         "properties": {
@@ -5427,7 +5953,10 @@ the next turn reads.""",
         "properties": {
             "text": {"type": "string"},
             "kind": {"type": "string",
-                     "enum": ["plan", "finding", "decision", "dead-end", "note"]},
+                     "enum": ["plan", "finding", "decision", "dead-end", "note", "gap"],
+                     "description": "`gap` is a tool or argument you needed and did not "
+                                    "have, written so the person can hand it on as it "
+                                    "stands: see the report-a-tool-gap playbook."},
         },
         "required": ["text"],
     },
@@ -5470,6 +5999,45 @@ def read_record(context: ToolContext, args: dict) -> dict:
     if earlier is None or earlier.get("self"):
         return context.campaign.digest()
     return _recall(earlier)
+
+
+@tool(
+    "list_skills",
+    """The playbooks there are: procedures that worked on earlier campaigns, each
+with the goals it is for and the tools it uses. Free. The ones that match the goal
+at the start are already loaded for you; this is for when the work turns into
+something else half way (a ring that needs a hinge, a design that needs checking).""",
+    {"type": "object", "properties": {}},
+)
+def list_skills(context: ToolContext, args: dict) -> dict:
+    return skills.listing()
+
+
+@tool(
+    "load_skill",
+    """Load one playbook, by name from `list_skills`: the tools in order, what to read
+in each answer, what to do when a gate fails, and which campaign it was learned
+from. Free. Load it before the first design call of a kind of work, not after the
+first failure -- the failures are why it was written.""",
+    {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "The playbook's name, as `list_skills` "
+                                                      "gives it"},
+        },
+        "required": ["name"],
+    },
+)
+def load_skill(context: ToolContext, args: dict) -> dict:
+    found = skills.loaded(str(args.get("name") or ""))
+    if found is None:
+        raise ToolError(f"no playbook called {args.get('name')!r}. There are: "
+                        f"{', '.join(sorted(skills.load_all())) or 'none'}")
+    seen = context.campaign.state.setdefault("skills", [])
+    if found["name"] not in seen:
+        seen.append(found["name"])
+        context.campaign.save()
+    return found
 
 
 # --------------------------------------------------------------------- helpers

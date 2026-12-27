@@ -1,0 +1,285 @@
+{
+  "note": "Known conformational pairs: two PDB entries of the same protein caught in two states. Every entry here was checked against the RCSB before it was written down -- both ids fetched from data.rcsb.org, both one-letter sequences compared (near-identical or the pair was dropped), and the state label taken from the entry title, the deposited ligands, or a named paper. A `published` block appears only where a number was read in a source that is named in it; most entries have none, which is normal. Nothing here is a trajectory: two crystal structures are two measured endpoints, and the path between them is a construction, not a mechanism.",
+  "entries": [
+    {
+      "id": "adenylate-kinase",
+      "protein": "Adenylate kinase",
+      "organism": "Escherichia coli",
+      "mechanism": "Two small lids fold down over ATP and AMP like fingers closing round a coin, then open again to release the two ADP products.",
+      "states": [
+        {"pdb_id": "4AKE", "chain": "A", "label": "open", "ligand": null, "note": "unligated; the asymmetric unit holds two copies, chains A and B"},
+        {"pdb_id": "1AKE", "chain": "A", "label": "closed", "ligand": "Ap5A", "note": "Ap5A is a single inhibitor spanning both substrate sites"},
+        {"pdb_id": "1ANK", "chain": "A", "label": "closed", "ligand": "AMP, AMP-PNP", "note": "the two real substrate sites filled separately"}
+      ],
+      "hold_still": "chain A and resi 1-29+60-121+160-214",
+      "published": {
+        "what": "backbone RMSD between the open and closed states, naming 4AKE and 1AKE",
+        "value": "about 7 A",
+        "source": "Beckstein, Denning, Perilla & Woolf, J Mol Biol 2009 (PMID 19751742, doi 10.1016/j.jmb.2009.09.009): 'The root mean square distance (RMSD) of the backbone atoms between the closed and the open states (as exemplified by the pdb structures 1AKE and 4AKE) is about 7 A.'"
+      },
+      "source": "PDB titles read: 4AKE 'ADENYLATE KINASE'; 1ANK 'THE CLOSED CONFORMATION OF A HIGHLY FLEXIBLE PROTEIN: THE STRUCTURE OF E. COLI ADENYLATE KINASE WITH BOUND AMP AND AMPPNP'; 1AKE 'STRUCTURE OF THE COMPLEX BETWEEN ADENYLATE KINASE FROM ESCHERICHIA COLI AND THE INHIBITOR AP5A REFINED AT 1.9 ANGSTROMS RESOLUTION'. Muller, Schlauderer, Reinstein & Schulz, Structure 4:147 (1996), PMID 8805521, solved unligated 4AKE and compared it with the same enzyme ligated with an inhibitor mimicking both substrates. Domain boundaries from Beckstein et al. 2009, Figure 1: CORE residues 1-29, 60-121, 160-214; NMP 30-59; LID 122-159. All three entries are one 214-residue chain, sequences identical (RCSB polymer entity 1)."
+    },
+    {
+      "id": "calmodulin",
+      "protein": "Calmodulin",
+      "organism": "Xenopus laevis (1CFD) and Homo sapiens (1CLL); the two deposited sequences are identical over all 148 residues",
+      "mechanism": "Four calcium ions prise open the helix bundles at each end of the dumbbell, turning two buried hydrophobic patches into two sticky grips that catch a target helix.",
+      "states": [
+        {"pdb_id": "1CFD", "chain": "A", "label": "calcium-free", "ligand": null, "note": "solution NMR, not crystallography: one deposited model, and the linker between the two lobes is flexible in solution rather than the helix a crystal shows"},
+        {"pdb_id": "1CLL", "chain": "A", "label": "calcium-bound", "ligand": "Ca (all four sites filled)", "note": "X-ray, 1.7 A, four calcium ions deposited; the central linker is modelled as one continuous helix in this crystal"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1CFD 'CALCIUM-FREE CALMODULIN'; 1CLL 'CALMODULIN STRUCTURE REFINED AT 1.7 ANGSTROMS RESOLUTION'. Kuboniwa et al., Nat Struct Biol 2:768 (1995), PMID 7552748, for apo calmodulin: 'two small globular domains separated by a flexible linker, with no stable, direct contacts between the two domains'. No angle is quoted in either abstract, so none is given here. Comparing an NMR model with a crystal structure will move the central linker for reasons that are partly method, not calcium."
+    },
+    {
+      "id": "maltose-binding-protein",
+      "protein": "Maltose/maltodextrin-binding protein",
+      "organism": "Escherichia coli",
+      "mechanism": "The two lobes close over the bound sugar like a Venus flytrap, and the shut form is what the transporter in the membrane recognises.",
+      "states": [
+        {"pdb_id": "1OMP", "chain": "A", "label": "open", "ligand": null, "note": "unliganded"},
+        {"pdb_id": "1ANF", "chain": "A", "label": "closed", "ligand": "maltose"}
+      ],
+      "published": {
+        "what": "rigid-body hinge bending between the two domains, unliganded against maltose-bound, plus the twist",
+        "value": "approximately 35 degrees of hinge bending and an 8 degree twist of one domain relative to the other",
+        "source": "Sharff, Rodseth, Spurlino & Quiocho, Biochemistry 31:10657 (1992), PMID 1420181: 'The unliganded structure shows a rigid-body \"hinge-bending\" between the two globular domains by approximately 35 degrees, relative to the maltose-bound structure... In addition, there is an 8 degrees twist of one domain relative to the other domain.'"
+      },
+      "source": "PDB titles read: 1OMP 'CRYSTALLOGRAPHIC EVIDENCE OF A LARGE LIGAND-INDUCED HINGE-TWIST MOTION BETWEEN THE TWO DOMAINS OF THE MALTODEXTRIN-BINDING PROTEIN...'; 1ANF 'MALTODEXTRIN BINDING PROTEIN WITH BOUND MALTOSE'. 1OMP is the unliganded structure of Sharff et al. 1992 (PMID 1420181). Sequences identical, 370 residues."
+    },
+    {
+      "id": "lao-binding-protein",
+      "protein": "Lysine/arginine/ornithine-binding protein (LAO)",
+      "organism": "Salmonella typhimurium",
+      "mechanism": "Two lobes held apart by a pair of short strands swing into contact round a single amino acid, and the paper argues the ligand does not push them shut so much as catch them shut.",
+      "states": [
+        {"pdb_id": "2LAO", "chain": "A", "label": "open", "ligand": null, "note": "unliganded"},
+        {"pdb_id": "1LST", "chain": "A", "label": "closed", "ligand": "lysine"}
+      ],
+      "published": {
+        "what": "what the lobe movement is made of -- a backbone torsion change, NOT a domain rotation angle",
+        "value": "a 52 degree rotation of a single backbone torsion angle in the first connecting strand, with smaller distributed changes in three torsions of the second",
+        "source": "Oh, Pandit, Kang, Nikaido, Gokcen, Ames & Kim, J Biol Chem 268:11348 (1993), PMID 8496186: 'The large movement of the lobes is a consequence of a 52 degrees rotation of a single backbone torsion angle in the first connecting strand and of distributed smaller changes of three backbone torsion angles of the second connecting strand.'"
+      },
+      "source": "Both entries carry the same title, 'THREE-DIMENSIONAL STRUCTURES OF THE PERIPLASMIC LYSINE-, ARGININE-, ORNITHINE-BINDING PROTEIN WITH AND WITHOUT A LIGAND', so the states were told apart by the deposited ligands: 1LST has a free lysine, 2LAO has no non-polymer entity at all. Oh et al. 1993, PMID 8496186: 'The two lobes are far apart in the unliganded structure, but in contact with each other in the lysine-liganded structure.' 2LAO's 238 residues are an exact prefix of 1LST's 239."
+    },
+    {
+      "id": "glutamine-binding-protein",
+      "protein": "Glutamine-binding protein (GlnBP)",
+      "organism": "Escherichia coli",
+      "mechanism": "Glutamine drops into the cleft between two lobes and two short hinges let the lobes fold together around it, burying the ligand completely.",
+      "states": [
+        {"pdb_id": "1GGG", "chain": "A", "label": "open", "ligand": null, "note": "ligand-free; the asymmetric unit holds two copies, chains A and B"},
+        {"pdb_id": "1WDN", "chain": "A", "label": "closed", "ligand": "glutamine"}
+      ],
+      "published": {
+        "what": "the hinge torsion changes on ligand binding -- again torsions, not a domain rotation angle",
+        "value": "41.1 degrees in the phi angle of Gly89 and 34.3 degrees in the psi angle of Glu181",
+        "source": "Sun, Rose, Wang & Hsiao, J Mol Biol 278:219 (1998), PMID 9571045: 'The most significant changes are 41.1 degrees in the phi angle of Gly89 and 34.3 degrees in the psi angle of Glu181 from the first and the second hinge of the protein, respectively.'"
+      },
+      "source": "PDB titles read: 1GGG 'GLUTAMINE BINDING PROTEIN OPEN LIGAND-FREE STRUCTURE'; 1WDN 'GLUTAMINE-BINDING PROTEIN', which has a free glutamine as its only non-polymer entity. Sun et al. 1998, PMID 9571045, reports the closed complex and 'a large-scale movement of the two hinges connecting the two globular domains upon ligand binding'. Sequences identical, 226 residues."
+    },
+    {
+      "id": "ribose-binding-protein",
+      "protein": "D-ribose-binding protein",
+      "organism": "Escherichia coli",
+      "mechanism": "The two lobes hinge apart to let a ribose in and shut again to carry it, and this protein was caught at several different degrees of open.",
+      "states": [
+        {"pdb_id": "1URP", "chain": "A", "label": "open", "ligand": null, "note": "ligand-free; four independent molecules in the asymmetric unit (chains A-D), and the paper reports three distinct open forms across this entry and 1BA2 (a D67R mutant), so which opening angle chain A shows is not settled here"},
+        {"pdb_id": "2DRI", "chain": "A", "label": "closed", "ligand": "ribose"}
+      ],
+      "published": {
+        "what": "opening of the three ligand-free forms relative to the ribose-bound protein",
+        "value": "43 degrees, 50 degrees and 64 degrees; the least open (43 degrees) is argued to dominate in solution",
+        "source": "Bjorkman & Mowbray, J Mol Biol 279:651 (1998), PMID 9641984: 'Three open, ligand-free forms of the Escherichia coli ribose-binding protein were observed here by X-ray crystallographic studies. They are opened by 43 degrees, 50 degrees and 64 degrees with respect to the ligand-bound protein reported previously.'"
+      },
+      "source": "PDB titles read: 1URP 'D-RIBOSE-BINDING PROTEIN FROM ESCHERICHIA COLI', primary citation Bjorkman & Mowbray 1998 'Multiple open forms of ribose-binding protein trace the path of its conformational change' (PMID 9641984), no non-polymer entity; 2DRI 'PROBING PROTEIN-PROTEIN INTERACTIONS: THE RIBOSE BINDING PROTEIN IN BACTERIAL TRANSPORT AND CHEMOTAXIS', with beta-D-ribopyranose bound. Bjorkman et al., J Biol Chem 269:30206 (1994), PMID 7982928, identifies the 1.6 A wild-type structure, which is 2DRI, as the reference the mutants were compared against. Sequences identical, 271 residues."
+    },
+    {
+      "id": "lactoferrin",
+      "protein": "Lactoferrin",
+      "organism": "Homo sapiens",
+      "mechanism": "Each lobe grips an iron ion between two domains that swing shut on it, and in the iron-free protein the front lobe is hanging wide open.",
+      "states": [
+        {"pdb_id": "1LFH", "chain": "A", "label": "open", "ligand": "none (iron-free; one chloride ion is modelled)", "note": "apolactoferrin: the N-lobe cleft is wide open, but the C-lobe cleft is closed and empty, so one half of this molecule is in neither state"},
+        {"pdb_id": "1LFG", "chain": "A", "label": "closed", "ligand": "Fe, carbonate", "note": "diferric: both lobes loaded"}
+      ],
+      "published": {
+        "what": "domain rotation that opens the N-lobe binding cleft in apolactoferrin",
+        "value": "53 degrees",
+        "source": "Anderson, Baker, Norris, Rumball & Baker, Nature 344:784 (1990), PMID 2330032: 'In this structure the N-lobe binding cleft is wide open, following a domain rotation of 53 degrees, mediated by the pivoting of two helices and flexing of two interdomain polypeptide strands. Remarkably, the C-lobe cleft is closed, but unliganded.'"
+      },
+      "source": "PDB titles read: 1LFH 'MOLECULAR REPLACEMENT SOLUTION OF THE STRUCTURE OF APOLACTOFERRIN, A PROTEIN DISPLAYING LARGE-SCALE CONFORMATIONAL CHANGE'; 1LFG 'Structure of diferric human lactoferrin', whose non-polymer entities are Fe(III) and carbonate. The 53 degree figure and the open-N-lobe/closed-C-lobe asymmetry are from the 2.8 A apolactoferrin structure of Anderson et al. 1990 (PMID 2330032). Sequences 691 residues, differing at 2 positions."
+    },
+    {
+      "id": "citrate-synthase",
+      "protein": "Citrate synthase",
+      "organism": "Gallus gallus",
+      "mechanism": "A small domain swings down onto the large one to seal the two substrates into a closed chamber before they are joined, then lifts to let the citrate out.",
+      "states": [
+        {"pdb_id": "5CSC", "chain": "A", "label": "open", "ligand": null, "note": "an entire dimer in the asymmetric unit, chains A and B; grown from solutions containing reaction products, so the open form is not an artefact of having nothing bound"},
+        {"pdb_id": "1CSC", "chain": "A", "label": "closed", "ligand": "carboxymethyl-CoA, L-malate", "note": "one of four isomorphous ternary complexes that the paper reports as closed"}
+      ],
+      "published": null,
+      "source": "Liao, Karpusas & Remington, Biochemistry 30:6031 (1991), PMID 2043641, PDB 5CSC, title 'Crystal structure of an open conformation of citrate synthase from chicken heart at 2.8-A resolution', and from its abstract: 'Both \"open\" and \"closed\" crystal forms of the chicken heart enzyme grow from the same drop.' Karpusas, Holland & Remington, Biochemistry 30:6024 (1991), PMID 2043640, PDB 1CSC: 'The structures show that both L-malate and D-malate bind in a very similar way in the presence of acetylCoA and that the enzyme conformation is \"closed\".' The widely quoted 18-19 degree small-domain rotation was NOT found in either primary abstract and is therefore left out. Both entries are 433 residues, sequences identical. The often-paired 1CTS is pig and 3CTS, the closed chicken model of Remington et al. 1982, has a poly-UNK sequence, so neither is used here."
+    },
+    {
+      "id": "haemoglobin",
+      "protein": "Haemoglobin A",
+      "organism": "Homo sapiens",
+      "mechanism": "Oxygen binding at one haem pulls on the iron, and the two alpha-beta halves of the tetramer rotate against each other, which is how the four sites tell each other that oxygen has arrived.",
+      "states": [
+        {"pdb_id": "2HHB", "chain": "A", "label": "deoxy (T state)", "ligand": "haem, no oxygen", "note": "the whole alpha2beta2 tetramer is in the file: chains A and C are alpha, B and D are beta"},
+        {"pdb_id": "1HHO", "chain": "A", "label": "oxy (R state)", "ligand": "O2, haem", "note": "the deposited coordinates are one alpha-beta dimer only; the tetramer is completed by crystal symmetry, so the quaternary rotation cannot be seen from the asymmetric unit alone"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 2HHB 'THE CRYSTAL STRUCTURE OF HUMAN DEOXYHAEMOGLOBIN AT 1.74 ANGSTROMS RESOLUTION'; 1HHO 'STRUCTURE OF HUMAN OXYHAEMOGLOBIN AT 2.1 ANGSTROMS RESOLUTION'. Sequences identical (alpha 141, beta 146 residues). The T/R names are the quaternary states, not the ligation state -- the PDB itself has an entry titled 'Oxy T State Haemoglobin' (1GZX) -- and the structural analysis of the T to R change is Baldwin & Chothia, J Mol Biol 129:175 (1979), PMID 39173, whose abstract is not published, so no angle is quoted here."
+    },
+    {
+      "id": "hiv-1-protease",
+      "protein": "HIV-1 protease",
+      "organism": "Human immunodeficiency virus 1",
+      "mechanism": "Two beta-hairpin flaps clamp down over the tunnel through the middle of the enzyme, trapping whatever is in it against the two catalytic aspartates.",
+      "states": [
+        {"pdb_id": "1HHP", "chain": "A", "label": "semi-open", "ligand": null, "note": "free enzyme; one monomer in the file, the dimer completed by the crystallographic two-fold. BRU isolate: differs from 1HVR at 2 of 99 positions (I3V, C95A)"},
+        {"pdb_id": "1HVR", "chain": "A", "label": "closed", "ligand": "XK263 (cyclic urea)", "note": "both monomers present, chains A and B"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1HHP 'THE THREE-DIMENSIONAL STRUCTURE OF THE ASPARTYL PROTEASE FROM THE HIV-1 ISOLATE BRU'; 1HVR 'RATIONAL DESIGN OF POTENT, BIOAVAILABLE, NONPEPTIDE CYCLIC UREAS AS HIV PROTEASE INHIBITORS'. The state labels are Hornak, Okur, Rizzo & Simmerling, PNAS 103:915 (2006), PMID 16418268: 'the unliganded protease undergoes multiple conversions between the \"closed\" and \"semiopen\" forms observed in crystal structures of inhibitor-bound and unliganded protease, respectively', and their Figure 1 names these two entries -- '(A) Free HIV-PR with semiopen conformation of flaps (PDB ID code 1HHP). (B) Inhibitor-bound HIV-PR with closed flaps (PDB ID code 1HVR).' A fully open flap conformation is seen in simulation, not in either of these crystals."
+    },
+    {
+      "id": "dna-polymerase-beta",
+      "protein": "DNA polymerase beta",
+      "organism": "Homo sapiens",
+      "mechanism": "The thumb closes onto the incoming nucleotide only once it has paired correctly with the template, which is how the enzyme checks its work before committing.",
+      "states": [
+        {"pdb_id": "1BPX", "chain": "A", "label": "open", "ligand": "gapped DNA", "note": "binary complex; the DNA chains (T, P, D) are the same in both entries"},
+        {"pdb_id": "1BPY", "chain": "A", "label": "closed", "ligand": "gapped DNA, ddCTP, Mg", "note": "ternary complex"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1BPX 'DNA POLYMERASE BETA/DNA COMPLEX'; 1BPY 'HUMAN DNA POLYMERASE BETA COMPLEXED WITH GAPPED DNA AND DDCTP'. Sawaya, Prasad, Wilson, Kraut & Pelletier, Biochemistry 36:11205 (1997), PMID 9287163: 'Upon binding ddCTP to the binary gap complex, the thumb subdomain rotates into the closed conformation... In the product nicked DNA complex, the thumb returns to the open conformation as in the gapped binary DNA complex.' No thumb angle is given in that abstract; the 90 degrees in it is the kink in the DNA, not the thumb. Protein sequences identical, 335 residues (RCSB polymer entity 4 in both)."
+    },
+    {
+      "id": "serca-calcium-pump",
+      "protein": "Sarcoplasmic reticulum Ca2+-ATPase (SERCA1a)",
+      "organism": "Oryctolagus cuniculus",
+      "mechanism": "Losing its two calcium ions makes the pump's three cytoplasmic domains gather into a single compact head, and that movement is passed down into the membrane, where half the helices rearrange and the ions are let go on the far side.",
+      "states": [
+        {"pdb_id": "1SU4", "chain": "A", "label": "E1 with calcium", "ligand": "Ca", "note": "two calcium ions in the transmembrane sites"},
+        {"pdb_id": "1IWO", "chain": "A", "label": "E2 without calcium", "ligand": "thapsigargin", "note": "stabilised by the inhibitor thapsigargin; two copies in the file, chains A and B"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1SU4 'Crystal structure of calcium ATPase with two bound calcium ions'; 1IWO 'Crystal structure of the SR Ca2+-ATPase in the absence of Ca2+'. Toyoshima & Nomura, Nature 418:605 (2002), PMID 12167852: 'the structure of this ion pump at 3.1 A resolution in a Ca(2+)-free (E2) state... shows large conformation differences from that in E1Ca(2+). Three cytoplasmic domains gather to form a single headpiece, and six of the ten transmembrane helices exhibit large-scale rearrangements.' Sequences identical, 994 residues."
+    },
+    {
+      "id": "aspartate-transcarbamoylase",
+      "protein": "Aspartate carbamoyltransferase (ATCase)",
+      "organism": "Escherichia coli",
+      "mechanism": "The whole twelve-chain enzyme stretches along its three-fold axis and its two catalytic trimers twist against each other, turning the low-activity form into the active one.",
+      "states": [
+        {"pdb_id": "6AT1", "chain": "A", "label": "T state", "ligand": null, "note": "unligated; the asymmetric unit is one third of the molecule -- catalytic chains A and C, regulatory chains B and D -- so the elongation along the three-fold axis needs the whole assembly, not this file alone"},
+        {"pdb_id": "8ATC", "chain": "A", "label": "R state", "ligand": "PALA (N-phosphonacetyl-L-aspartate)", "note": "same one-third asymmetric unit"}
+      ],
+      "published": {
+        "what": "gross conformational changes of the T to R transition",
+        "value": "elongation of the molecule along its threefold axis by 12 A, reorientation of the catalytic trimers by 10 degrees, and rotation of the regulatory dimers about the molecular twofold axis by 15 degrees",
+        "source": "Ke, Lipscomb, Cho & Honzatko, J Mol Biol 204:725 (1988), PMID 3066911, which reports the refinement of the R state complexed with PALA (8ATC): 'The gross conformational changes of the T to R transition are confirmed, including the elongation of the molecule along its threefold axis by 12 A, the relative reorientation of the catalytic trimers C3 by 10 degrees, and the rotation of the regulatory dimers R2 about the molecular twofold axis by 15 degrees.' The T state in that comparison is the CTP complex, not the unligated 6AT1 used here."
+      },
+      "source": "The RCSB entity descriptions name the states outright: 6AT1 entity 1 is 'ASPARTATE CARBAMOYLTRANSFERASE (T STATE), CATALYTIC CHAIN' and 8ATC entity 1 is 'ASPARTATE CARBAMOYLTRANSFERASE (R STATE), CATALYTIC CHAIN'. 6AT1's title is 'STRUCTURAL CONSEQUENCES OF EFFECTOR BINDING TO THE T STATE OF ASPARTATE CARBAMOYLTRANSFERASE. CRYSTAL STRUCTURES OF THE UNLIGATED AND ATP-, AND CTP-COMPLEXED ENZYMES AT 2.6-ANGSTROMS RESOLUTION' (Stevens et al., Biochemistry 1990) and it carries no nucleotide, only zinc, so it is the unligated one of that set. Sequences identical in both chain types (catalytic 310, regulatory 153 residues)."
+    },
+    {
+      "id": "alcohol-dehydrogenase",
+      "protein": "Liver alcohol dehydrogenase",
+      "organism": "Equus caballus",
+      "mechanism": "The catalytic domain slides across the cleft towards the coenzyme domain when NAD binds, shutting the substrate in next to the zinc.",
+      "states": [
+        {"pdb_id": "8ADH", "chain": "A", "label": "open (apo)", "ligand": "Zn", "note": "one subunit in the file; the enzyme is a dimer"},
+        {"pdb_id": "6ADH", "chain": "A", "label": "closed (holo)", "ligand": "NAD, Zn", "note": "triclinic ternary complex; both subunits present, chains A and B"}
+      ],
+      "published": {
+        "what": "rigid-body rotation of the catalytic domain taking the apoenzyme to the holoenzyme",
+        "value": "10 degrees",
+        "source": "Colonna-Cesari, Perahia, Karplus, Eklund, Branden & Tapia, J Biol Chem 261:15273 (1986), PMID 3771574: 'Superposition of the apoenzyme and holoenzyme crystal structures is used to determine a rigid rotation axis for closing of the cleft. It is shown that a rigid body transformation of the apoenzyme to the holoenzyme structure corresponds to a 10 degrees rotation of the catalytic domain about this axis.' The same paper notes the motion is a slide rather than a least-motion closure."
+      },
+      "source": "The RCSB entity descriptions name the states: 8ADH entity 1 is 'APO-LIVER ALCOHOL DEHYDROGENASE' and 6ADH entity 1 is 'HOLO-LIVER ALCOHOL DEHYDROGENASE'. Titles read: 8ADH 'INTERDOMAIN MOTION IN LIVER ALCOHOL DEHYDROGENASE. STRUCTURAL AND ENERGETIC ANALYSIS OF THE HINGE BENDING MODE'; 6ADH 'STRUCTURE OF TRICLINIC TERNARY COMPLEX OF HORSE LIVER ALCOHOL DEHYDROGENASE AT 2.9 ANGSTROMS RESOLUTION'. Sequences identical, 374 residues."
+    },
+    {
+      "id": "h-ras",
+      "protein": "H-Ras p21",
+      "organism": "Homo sapiens",
+      "mechanism": "The third phosphate of GTP pulls two surface loops tight against it, and losing that phosphate lets them slacken -- the difference between a switch that is on and one that is off.",
+      "states": [
+        {"pdb_id": "4Q21", "chain": "A", "label": "GDP (off)", "ligand": "GDP, Mg"},
+        {"pdb_id": "5P21", "chain": "A", "label": "GTP analogue (on)", "ligand": "GppNHp, Mg", "note": "the modelled 166 residues are an exact prefix of 4Q21's 189, so the two differ in construct length, not in sequence"}
+      ],
+      "hold_still": "chain A and resi 1-29+39-59+77-166",
+      "published": {
+        "what": "where the two states differ",
+        "value": "residues 30 to 38 (switch I) and residues 60 to 76 (switch II); the differences span more than 40 A and are induced by the gamma-phosphate",
+        "source": "Milburn, Tong, deVos, Brunger, Yamaizumi, Nishimura & Kim, Science 247:939 (1990), PMID 2406906: 'The most significant differences are localized in two regions: residues 30 to 38 (the switch I region) in the second loop and residues 60 to 76 (the switch II region) consisting of the fourth loop and the short alpha-helix that follows the loop.' The hold_still selection above is simply the rest of the modelled chain -- everything outside those two published ranges."
+      },
+      "source": "PDB titles read: 4Q21 'MOLECULAR SWITCH FOR SIGNAL TRANSDUCTION: STRUCTURAL DIFFERENCES BETWEEN ACTIVE AND INACTIVE FORMS OF PROTOONCOGENIC RAS PROTEINS', with GDP and Mg bound; 5P21 'REFINED CRYSTAL STRUCTURE OF THE TRIPHOSPHATE CONFORMATION OF H-RAS P21 AT 1.35 ANGSTROMS RESOLUTION', with the non-hydrolysable analogue GppNHp. Milburn et al. 1990 (PMID 2406906) state the mapping: 'When the protein is in its GTP complexed form it is active in signal transduction, whereas it is inactive in its GDP complexed form.'"
+    },
+    {
+      "id": "rhodopsin",
+      "protein": "Rhodopsin",
+      "organism": "Bos taurus",
+      "mechanism": "A photon straightens the retinal buried in the middle of the receptor, one helix tilts outward, and a crevice opens on the inside of the cell for the G protein to reach into.",
+      "states": [
+        {"pdb_id": "1U19", "chain": "A", "label": "dark state", "ligand": "11-cis-retinal", "note": "two copies in the file, chains A and B"},
+        {"pdb_id": "3PQR", "chain": "A", "label": "metarhodopsin II (active)", "ligand": "all-trans-retinal", "note": "chain B is an 11-residue C-terminal peptide of the transducin alpha subunit bound in the open crevice, not part of the receptor"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1U19 'Crystal Structure of Bovine Rhodopsin at 2.2 Angstroms Resolution'; 3PQR 'Crystal structure of Metarhodopsin II in complex with a C-terminal peptide derived from the Galpha subunit of transducin'. Choe, Kim, Park, Morizumi, Pai, Krauss, Hofmann, Scheerer & Ernst, Nature 471:651 (2011), PMID 21389988, for what changes: 'further activating steps, including an outward tilt of TM6 and formation of a large cytoplasmic crevice for uptake of the interacting C terminus of the Galpha subunit'. No angle or distance is given in that abstract. Receptor sequences 349 and 348 residues, differing at 1 position."
+    },
+    {
+      "id": "ef-tu",
+      "protein": "Elongation factor Tu",
+      "organism": "Thermus aquaticus",
+      "mechanism": "When GTP is cut to GDP the three domains of the factor fall apart into a quite different arrangement, and a short helix in the effector region unwinds into a hairpin -- which is how the factor lets go of the tRNA it was carrying.",
+      "states": [
+        {"pdb_id": "1EFT", "chain": "A", "label": "GTP form", "ligand": "GppNHp, Mg"},
+        {"pdb_id": "1TUI", "chain": "A", "label": "GDP form", "ligand": "GDP", "note": "intact factor, three copies in the file (chains A, B, C); the earlier GDP structures were trypsin-cleaved fragments missing this region"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1EFT 'THE CRYSTAL STRUCTURE OF ELONGATION FACTOR EF-TU FROM THERMUS AQUATICUS IN THE GTP CONFORMATION'; 1TUI 'INTACT ELONGATION FACTOR TU IN COMPLEX WITH GDP'. Polekhina, Thirup, Kjeldgaard, Nissen, Lippmann & Nyborg, Structure 4:1141 (1996), PMID 8939739: 'The C-terminal part of the effector region of EF-Tu-GDP is a beta hairpin; in EF-Tu-GTP, this region forms an alpha helix. This conformational change is not a consequence of crystal packing.' Both entries are Thermus aquaticus, 405 residues, 99% identical -- the commonly paired E. coli 1EFC is only 72% identical to 1EFT and is a different species, so it is not used here."
+    },
+    {
+      "id": "groel",
+      "protein": "GroEL chaperonin",
+      "organism": "Escherichia coli",
+      "mechanism": "The ring of subunits that GroES caps swings its top domains up and round, doubling the cavity underneath and turning its sticky inner surface into a water-loving chamber a protein can fold in.",
+      "states": [
+        {"pdb_id": "1OEL", "chain": "A", "label": "unliganded", "ligand": null, "note": "one seven-subunit ring in the asymmetric unit, chains A-G"},
+        {"pdb_id": "1AON", "chain": "A", "label": "GroES-bound (cis ring)", "ligand": "ADP, Mg", "note": "the whole asymmetric complex: GroEL chains A-G are the cis ring, H-N the trans ring, O-U are GroES. Compare one subunit against one subunit -- a whole-file pairing would match 7 chains into 14 identical ones arbitrarily"}
+      ],
+      "published": null,
+      "source": "PDB titles read: 1OEL 'CONFORMATIONAL VARIABILITY IN THE REFINED STRUCTURE OF THE CHAPERONIN GROEL AT 2.8 ANGSTROM RESOLUTION' (Braig et al., Nat Struct Biol 1995, PMID 8846220), which has no non-polymer entity at all; 1AON 'CRYSTAL STRUCTURE OF THE ASYMMETRIC CHAPERONIN COMPLEX GROEL/GROES/(ADP)7'. Xu, Horwich & Sigler, Nature 388:741 (1997), PMID 9285585: 'Elevation and twist of the apical domains double the volume of the central cavity and bury hydrophobic peptide-binding residues in the interface with GroES'; no angles are given in that abstract, so none are given here. Which ring is cis was checked rather than assumed: in 1AON, ADP and Mg are deposited only in chains A-G (RCSB non-polymer entity instances), and those are also the seven chains whose centroids sit about 79 A from the GroES ring against 143 A for chains H-N. Sequences 547 residues, 99% identical."
+    },
+    {
+      "id": "glucokinase",
+      "protein": "Glucokinase (hexokinase IV)",
+      "organism": "Homo sapiens",
+      "mechanism": "Glucose binding reorganises the two halves of this enzyme wholesale, and because a single chain must reorganise before it can act, the enzyme responds to rising sugar like a sensor rather than like an ordinary catalyst.",
+      "states": [
+        {"pdb_id": "1V4S", "chain": "A", "label": "glucose-bound (active)", "ligand": "alpha-D-glucose, allosteric activator MRK", "note": "2.3 A; the activator occupies the allosteric site this paper reports"},
+        {"pdb_id": "1V4T", "chain": "A", "label": "glucose-free (inactive)", "ligand": null, "note": "3.4 A, sulfate and sodium only; widely called the super-open form, but that term was not found in the paper's abstract and is not used here"}
+      ],
+      "published": null,
+      "source": "Both entries are titled 'Crystal structure of human glucokinase', so the states were told apart by the deposited ligands -- 1V4S contains alpha-D-glucopyranose, 1V4T contains none -- together with Kamata, Mitsuya, Nishimura, Eiki & Nagata, Structure 12:429 (2004), PMID 15016359: 'we report the crystal structures of glucokinase in its active and inactive forms, which demonstrate that global conformational change, including domain reorganization, is induced by glucose binding'. Sequences 455 and 451 residues, 99% identical over the overlap."
+    },
+    {
+      "id": "f1-atpase-beta",
+      "protein": "F1-ATPase catalytic beta subunit",
+      "organism": "Bos taurus",
+      "mechanism": "The three catalytic subunits of this motor were caught in one crystal in three different shapes, each holding a different nucleotide or none, which is a snapshot of three points of the same cycle at once.",
+      "states": [
+        {"pdb_id": "1BMF", "chain": "F", "label": "AMP-PNP bound (beta-TP)", "ligand": "AMP-PNP, Mg", "note": "two states of this entry are two chains of ONE file, not two entries: load 1BMF once and compare chain F with chain E"},
+        {"pdb_id": "1BMF", "chain": "E", "label": "empty (beta-E)", "ligand": null},
+        {"pdb_id": "1BMF", "chain": "D", "label": "ADP bound (beta-DP)", "ligand": "ADP, Mg"}
+      ],
+      "published": null,
+      "source": "PDB title read: 1BMF 'BOVINE MITOCHONDRIAL F1-ATPASE'. Abrahams, Leslie, Lutter & Walker, Nature 370:621 (1994), PMID 8065448: 'In the crystal structure of bovine mitochondrial F1-ATPase determined at 2.8 A resolution, the three catalytic beta-subunits differ in conformation and in the bound nucleotide.' Which beta chain holds what was read off the deposited non-polymer entity instances rather than assumed: AMP-PNP is in chains A, B, C (the alpha subunits) and F; ADP is in chain D alone; chain E has neither. The beta subunits are entity 2, chains D, E and F, so F is the AMP-PNP (TP) subunit, D the ADP (DP) subunit and E the empty one. The paper does not use the words open and closed in its abstract, so the labels here are the nucleotide, not a shape."
+    }
+  ]
+}

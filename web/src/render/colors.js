@@ -40,7 +40,7 @@ const HYDROPATHY = {
   GLN: -3.5, ASP: -3.5, ASN: -3.5, LYS: -3.9, ARG: -4.5,
 };
 
-const RESIDUE_PALETTE = {
+export const RESIDUE_PALETTE = {
   ALA: 0x8cd17d, ARG: 0x4f9dff, ASN: 0x5fd68a, ASP: 0xff6b6b, CYS: 0xffd166,
   GLN: 0x5fd68a, GLU: 0xff6b6b, GLY: 0xd8d8d8, HIS: 0x7fb3ff, ILE: 0x8cd17d,
   LEU: 0x8cd17d, LYS: 0x4f9dff, MET: 0xffd166, PHE: 0xc792ea, PRO: 0xffa94d,
@@ -57,6 +57,8 @@ export const COLOR_SCHEMES = [
   { id: 'hydrophobicity', label: 'Hydrophobicity' },
   { id: 'bfactor', label: 'B-factor / pLDDT' },
   { id: 'opening', label: 'Unfolding energy', needs: 'opening' },
+  { id: 'domains', label: 'Rigid domains', needs: 'morph' },
+  { id: 'displacement', label: 'Distance moved', needs: 'morph' },
   { id: 'kind', label: 'Molecule type' },
   { id: 'uniform', label: 'Single colour' },
 ];
@@ -73,6 +75,112 @@ function openingColor(t) {
   return clamped < 0.5
     ? lerpHex(0xd43d3d, 0xf7c744, clamped * 2)
     : lerpHex(0xf7c744, 0x2f6fd0, (clamped - 0.5) * 2);
+}
+
+/**
+ * A predicted shift: pale for nothing, through gold and orange to red at the top
+ * of the scale. One sequential ramp, and not the B-factor or the unfolding one --
+ * three maps that can be on screen together should not share a palette.
+ */
+export const SHIFT_STOPS = [0xaebdca, 0xffe08a, 0xff8a3d, 0xd0213f];
+
+export function shiftColor(t) {
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0));
+  const scaled = clamped * (SHIFT_STOPS.length - 1);
+  const k = Math.min(SHIFT_STOPS.length - 2, Math.floor(scaled));
+  return lerpHex(SHIFT_STOPS[k], SHIFT_STOPS[k + 1], scaled - k);
+}
+
+/**
+ * The rigid parts of a conformational shift: one colour per domain, the
+ * reference first.
+ *
+ * The reference domain is the part that holds still, so it gets the calm blue
+ * and the parts that move get the warm colours -- which is the picture, before
+ * any number is read: one lobe swings, the rest does not. Index 0 is always the
+ * reference, whichever id it has, so "the blue one is the core" stays true for a
+ * decomposition whose largest domain is not numbered 1.
+ */
+export const DOMAIN_PALETTE = [
+  0x4f9dff, 0xff8f3a, 0x5fd68a, 0xc792ea, 0xffd166, 0xf78fb3, 0x7fdbca,
+];
+
+/** Linker, hinge residues, anything in no domain at all. */
+export const LINKER_COLOR = 0x6b7280;
+
+/**
+ * How far each residue travels between the two states: pale for still, through
+ * teal and blue to violet at the top of the scale.
+ *
+ * A fourth sequential ramp, and deliberately none of the other three. A
+ * B-factor map, an unfolding map, a predicted shift and a measured displacement
+ * are four different statements, and two of them can be on screen at the same
+ * time; sharing a palette would invite reading one as the other.
+ */
+export const DISPLACEMENT_STOPS = [0xe3e9f0, 0x7fdbca, 0x4f9dff, 0xc792ea];
+
+/**
+ * The top of the displacement scale, in Angstroms, and it does not move.
+ *
+ * Absolute, like the predicted-shift scale and for the same reason: stretched
+ * to its own maximum, a pair whose largest motion is 1.5 A of crystallographic
+ * noise is painted exactly as hot as adenylate kinase's lid at 26 A, and the
+ * colour then says nothing except "this is the biggest number in this file".
+ * Fifteen Angstroms is a domain motion; anything past it saturates and the
+ * panel prints the real figure beside the ramp.
+ */
+export const DISPLACEMENT_TOP = 15;
+
+export function domainColor(id, reference = 1) {
+  if (!id) return LINKER_COLOR;
+  if (id === reference) return DOMAIN_PALETTE[0];
+  // Keep slot 0 for the reference: the moving domains take the rest in order.
+  const rank = id > reference ? id - 1 : id;
+  return DOMAIN_PALETTE[1 + ((rank - 1) % (DOMAIN_PALETTE.length - 1))];
+}
+
+export function displacementColor(t) {
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0));
+  const scaled = clamped * (DISPLACEMENT_STOPS.length - 1);
+  const k = Math.min(DISPLACEMENT_STOPS.length - 2, Math.floor(scaled));
+  return lerpHex(DISPLACEMENT_STOPS[k], DISPLACEMENT_STOPS[k + 1], scaled - k);
+}
+
+/**
+ * What the two morph schemes read, per structure.
+ *
+ * `opening` and `shift` are handed their values through `ctx`, because the view
+ * that owns the structure also owns those numbers. A conformational shift
+ * belongs to neither structure on its own -- it is a statement about a PAIR --
+ * so there is nowhere in a StructureView for it to live, and the panel that
+ * builds it (ui/motion.js) is not allowed to reach into the renderer. So it is
+ * registered here, against the structure being painted, and the scheme looks it
+ * up. A WeakMap, so closing a structure forgets its colouring with it.
+ *
+ *   setMorphColoring(structure, {
+ *     domain,        // Int16Array per residue index: 0 linker, else a domain id
+ *     reference,     // the id of the domain that holds still
+ *     displacement,  // Float32Array per residue index, in A; NaN = not paired
+ *     top,           // the top of the displacement scale
+ *   })
+ *
+ * `ctx.morphColoring` wins where it is given, so a test -- or a view that one
+ * day carries its own -- can paint without touching module state at all.
+ */
+const MORPH_COLORING = new WeakMap();
+
+export function setMorphColoring(structure, coloring) {
+  if (!structure) return null;
+  if (!coloring) {
+    MORPH_COLORING.delete(structure);
+    return null;
+  }
+  MORPH_COLORING.set(structure, coloring);
+  return coloring;
+}
+
+export function morphColoring(structure) {
+  return (structure && MORPH_COLORING.get(structure)) || null;
 }
 
 /** Grey for a residue with no measurement -- a proline, or an unscored chain. */
@@ -216,6 +324,61 @@ export function computeAtomColors(structure, scheme, ctx = {}) {
             ? openingColor(0)
             : openingColor((value - lo) / (hi - lo));
         }
+        for (let i = res.start; i <= res.end; i++) write(i, hex);
+      }
+      break;
+    }
+    case 'shift': {
+      // `shiftValues` is one number per residue index, in ångströms and already
+      // capped at the top of the scale (what compareMutant in core/shift.js
+      // returns), null where nothing was measured. Absolute, not stretched to the
+      // largest value: a prediction whose biggest shift is sampling noise must not
+      // be painted as hot as one that really moved. A structure with no values
+      // keeps chain colours, as 'opening' does.
+      const values = ctx.shiftValues;
+      if (!values || !values.length) {
+        out.set(computeAtomColors(structure, 'chain', ctx));
+        break;
+      }
+      const top = ctx.shiftMax > 0 ? ctx.shiftMax : 3;
+      for (const res of structure.residues) {
+        const value = values[res.index];
+        const hex = value === null || value === undefined || !Number.isFinite(value)
+          ? NO_VALUE : shiftColor(value / top);
+        for (let i = res.start; i <= res.end; i++) write(i, hex);
+      }
+      break;
+    }
+    case 'domains': {
+      // One colour per rigid part, grey for the linker. The panel's domain list
+      // carries the same swatches, so "the orange one turns 54.5 degrees" is
+      // read off the structure rather than looked up.
+      const coloring = ctx.morphColoring || morphColoring(structure);
+      if (!coloring || !coloring.domain) {
+        out.set(computeAtomColors(structure, 'chain', ctx));
+        break;
+      }
+      const reference = coloring.reference || 0;
+      for (const res of structure.residues) {
+        const hex = domainColor(coloring.domain[res.index] || 0, reference);
+        for (let i = res.start; i <= res.end; i++) write(i, hex);
+      }
+      break;
+    }
+    case 'displacement': {
+      // Angstroms travelled between the two states, on the fixed scale above --
+      // not stretched to this pair's own maximum. A residue that was never
+      // paired is grey rather than given the bottom of the scale: not measured
+      // is not the same as did not move.
+      const coloring = ctx.morphColoring || morphColoring(structure);
+      if (!coloring || !coloring.displacement) {
+        out.set(computeAtomColors(structure, 'chain', ctx));
+        break;
+      }
+      const top = coloring.top > 0 ? coloring.top : DISPLACEMENT_TOP;
+      for (const res of structure.residues) {
+        const value = coloring.displacement[res.index];
+        const hex = Number.isFinite(value) ? displacementColor(value / top) : NO_VALUE;
         for (let i = res.start; i <= res.end; i++) write(i, hex);
       }
       break;

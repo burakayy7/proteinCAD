@@ -288,6 +288,55 @@
       "cost": "none"
     },
     {
+      "name": "mutate_residue",
+      "description": "Swap a residue's side chain for another on the fixed backbone and say whether the new one fits, in milliseconds. Free, no GPU. `changes`: `{\"A-45\": \"TRP\"}`, `A:L45W` or a list (one of the 20; refused by name otherwise, the wild type too). Writes a copy `<file>-L45W.pdb` (or `name`) and answers per change: `clash_count`, `worst_overlap`, `clashes`, `contacts` lost and gained, `rotamer`, `warnings`, `flags`. `scan` (a residue, `A-45`) ranks the 19 alternatives by fit and writes NO file: do it before spending a prediction.\nA MODEL, not a prediction: one side chain on a backbone that does not move, hydrogens dropped, nothing folded or relaxed; it says nothing about stability, binding or function. Do not spend a prediction on a substitution the scan says clashes unless the person asked; if none fits, say so and stop. PDB or mmCIF in, PDB out.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "A structure in the workspace"
+          },
+          "changes": {
+            "description": "What to change: `{\"A-45\": \"TRP\"}`, `\"A:L45W\"` or `\"A-45-TRP\"`, or a list of them",
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "object"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "scan": {
+            "type": "string",
+            "description": "Instead: a residue, `A-45`, to rank the 19 alternatives at. Writes nothing."
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call the copy (default `<file>-L45W.pdb`)"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "cost": "none"
+    },
+    {
       "name": "sequence_identity",
       "description": "How much of one structure's sequence is the same as another's, position for position:\na design against its parent, or one design against another. Residues are paired by the number\nthe files give them, so it is exact for anything made from the other by sequence design or\npartial diffusion, and it refuses -- rather than aligns -- two chains that are neither\nnumbered alike nor the same length. Free, and instant. The reply carries the identity, the\npositions that differ, and what to make of it; chains are paired by id unless you name them.",
       "parameters": {
@@ -593,7 +642,7 @@
     },
     {
       "name": "fold_design",
-      "description": "Take a backbone on to stage two: design a sequence for it with ProteinMPNN\n-- or LigandMPNN, see `sequencer` -- and fold that sequence back to see whether\nit returns to the shape asked for. This is where the numbers that say whether a\ndesign worked come from -- rmsd_to_backbone and plddt. Under 2 A with pLDDT\nabove 80 is the usual bar.\n\nTakes either a `job` and `design`, or any `file` in the workspace -- including\none you assembled yourself with make_ring or assemble_complex, which is the only\nway an assembly you built gets a sequence. With a file, `chains` says which to\ndesign and everything else is held fixed and seen: for a rotor on an axle,\ndesign the ring and let the axle keep its own sequence.\n\n`tie` makes every designed chain come back with the SAME sequence. A ring is N\ncopies of one subunit, so tie it -- untied, N copies get N different sequences,\nwhich is not a homo-oligomer and cannot be expressed from one gene.\n\n`tie_groups` is `tie` for an assembly of more than one protein: a list of chain\ngroups, each of which comes back with one shared sequence, independent of the\nothers. A C8 axle threaded through a C4 rotor is TWO proteins -- pass\n`[[\"A\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\",\"H\"], [\"I\",\"J\",\"K\",\"L\"]]` and you get two\nsequences, one per component, each a proper homo-oligomer. `tie` alone would\ndemand a single sequence for all twelve chains, which is a different molecule\nfrom the one you designed, and no tie at all returns twelve different ones.\nUse this whenever you are sequencing an assembly rather than a single part.\n\n`membrane` takes the reply from the `membrane` tool and designs for the\nbilayer: residues in the hydrophobic core are pushed toward the aliphatics and\nhard away from buried charge, and the headgroup bands toward tryptophan and\ntyrosine. Without it a transmembrane rotor is designed as though it were\nsoluble, which is the single commonest way an ion-driven motor comes out\nunable to sit in a membrane at all.\n\n`states` designs ONE sequence for the same backbone in SEVERAL conformations,\ninstead of `file`. A motor needs two shapes: an ion-driven rotor has a\nprotonated state and a deprotonated one with different preferred angles, and\nthe sequence has to be the same in both because it is one protein. Designing\nagainst either shape alone gives a sequence that is optimal for that one and\narbitrary in the other. Pass `[{\"file\": ..., \"chains\": [...]}, ...]` -- the\nchains are tied position by position in the order given, so corresponding\nchains must be listed in the same order and be the same length. Two states are\nthe usual case and not a limit: three or more tie the same way.\n\nEach state takes a `weight`, default 1, and THIS is what makes a switch. The\ntied decoding sums the states' logits before it picks a residue, and the weight\nis that state's coefficient in that sum. All-positive weights ask for a sequence\nthat suits every state at once -- COMPATIBILITY, which is not a switch and is\nthe thing most often mistaken for one. A NEGATIVE weight asks the sequence to\ndisfavour that conformation, and the magnitude is how much. For a hinge that\nshould sit closed, pass the closed state at 1 and the open state at something\nnegative:\n`states=[{\"file\": closed, \"weight\": 1}, {\"file\": open, \"weight\": -0.5}]`.\nA weight as negative as the positive one asks a sequence to fit one state and\nactively break the other, which for two similar states is near a contradiction.\nMeasured on a 40-degree calmodulin hinge, 30 Nov 2026, as the weight on the\nsecond state went +1, 0, -0.5, -1: the sequence's margin between the two states\nrose 0.0060, 0.0146, 0.0601, 0.0906, so the weight does act and its sign is not\ninverted -- but its own design score went 0.938, 0.971, 1.184, 3.545, and only\n-1 beat its shuffled control, by +0.0613 against 0.0559 of noise. At -0.5 the\ndesign showed no preference that shuffling its own residues did not show.\nSo the useful range is narrow and the cost is steep: read `preference` on each\ndesign, never the weight, to say whether a sequence prefers a state.\n`weights` and `weights_by_state` come back in the reply, so report what was\nasked for rather than what was meant.\n\nWeights need `sequencer: proteinmpnn`. LigandMPNN runs here through Foundry's\nsampler, which ties chains by name and takes no per-chain coefficient, so a\nweighted job naming it is refused rather than quietly returning a compatibility\nsequence. That is a real cost for an ion site, which LigandMPNN is otherwise the\nright model for: the way round it is an unweighted LigandMPNN pass to see the\nion and a weighted ProteinMPNN pass for the preference, read together.\n\nEvery design of a multi-state job carries `preference`, which is the\nmeasurement the weight does not make for itself. It scores that design against\neach state ON ITS OWN FILE -- so it is the one number here the states sharing a\nfile cannot distort -- and reports `states` (one score each), `prefers` (the\nstate the sequence actually suits, lowest score winning), `margin` (how far\nclear of the next), `control` (the same margin for several shuffles of the same\nsequence, mean and spread) and `realized` = margin - control margin, with a\n`verdict` in words.\n\nRead `realized`, not `margin`. The control holds composition fixed and destroys\nthe arrangement, so a margin the control reproduces belongs to the two\nbackbones -- one conformation is simply easier to write any sequence for -- and\nnot to the design. `verdict` says `within noise` when `realized` does not clear\nthe control's scatter plus the decoding-order spread, and that is the common\ncase: say so rather than quoting the margin.\n\nThe number is a mean negative log likelihood per residue, lower better. It is\nNOT a free energy, not an affinity and not a fold check, and it comes from the\nsame model family that chose the sequence -- a model preferring its own output\nis the weakest evidence there is, which is why the control is beside it. For a\nLigandMPNN design it carries a `caveat`: the scorer is ProteinMPNN, which\ncannot see the ion, so the number is backbone preference only.\n\n`tie_groups` entries take the same weights, in the object form\n`{\"chains\": [...], \"weights\": [...]}` -- one per chain, in the chains' order,\nfor designing against an alternative packing of an assembly.\n\n`sequencer` chooses the model that picks the amino acids. ProteinMPNN is given\na backbone and nothing else, so a pocket built around a haem, an ion or a strand\nof DNA is sequenced as though it were empty. `ligandmpnn` sees the ligands, metal\nions and nucleic acid in the file and chooses the residues around them with them\nin view: name it for anything RFdiffusionAA or RFdiffusion3 built around a\nligand, for an ion site, and for a protein that binds DNA. `auto` (the default)\nis LigandMPNN where the structure has something for it to see and the machine\nhas it, and ProteinMPNN otherwise -- `source` on every design says which ran, and\n`sequencer_note` says so when it was not the one the structure called for. With\nnothing bound LigandMPNN is not better, only different: it is a smaller\nneighbourhood, and `auto` does not choose it then.\n\n`noise` is the coordinate noise, in angstroms, that the LigandMPNN checkpoint was\ntrained with: 0.05, 0.1 (the default), 0.2 or 0.3. A low one follows the exact\nbackbone it is given; a high one tolerates a backbone that is not exact, which is\nwhat a diffusion model draws. `side_chain_context` lets it see the side chains of\nevery residue that is held and not only their backbone -- use it when `hold`\nnames an active site. Both are LigandMPNN's own, and naming ProteinMPNN with\neither is refused.\n\nRead `mpnn_confidence` and `ligand_confidence` as the model's own confidence in\nthe sequence it chose, from 0 to 1, the second over the residues at the ligand.\nThey are not a fold check and not an affinity, and one number does not compare\nacross the two models. `ligand_bound_residues` counts residues bonded to a ligand\n-- a histidine on a haem iron -- which LigandMPNN takes as part of the ligand and\nso keeps as they were. `hold` residues are kept, with ONE rule for ties: a\nresidue held in only some of the chains of a tie group would be redesigned, with\nnothing to say so, so that is refused -- hold the same positions in every chain\nof the tie, or none.\n\nThe `ligandmpnn` runner is LigandMPNN on this machine, free, and it chooses\nsequences and does NOT fold them: every design comes back `folded: false` with\nthe reason. When nothing here can fold, `fold_design` over a ligand design goes\nthere; the check that the sequence returns to its backbone is then a second job\non a runner with a GPU.\n\n`score_site` runs stage three on each design as it is made, instead of\nafterwards: PLACER rebuilds the side chains at the site and the spread comes\nback as `site_prmsd` on the same design as the fold's own numbers, so the two\ncan be read together and ranked together. Use it whenever the point of the\ndesign is a site -- a pocket, an active site, a residue that is meant to do\nsomething -- because the fold check says nothing whatsoever about side chains,\nand a designed pocket otherwise passes stage two with no number on it at all.\nThe site is the hotspots this design was aimed at unless `score_residue` or\n`score_ligand` names another one. Read `site_prmsd` the way `score_site` says\nto read prmsd: under 2.0 trustworthy, up to 4.0 with plddt over 0.8\nacceptable, above that the model is saying it does not know. It is part of this\njob, so it needs no second approval and costs no second queue slot. Costs\nGPU.",
+      "description": "Stage two: design a sequence for a backbone (ProteinMPNN, or LigandMPNN: `sequencer`) and fold it back to see whether it returns to the shape asked for. `rmsd_to_backbone` and `plddt` are the numbers that say a design worked (usual bar: under 2 A, pLDDT over 80). Costs GPU.\n\nInput: a `job` and `design`, or any `file` in the workspace (including an assembly you built: the only way it gets a sequence). With a file, `chains` is what is designed and everything else is held, fixed and seen. `hold` keeps residues, with one rule for ties: a residue held in only some of the chains of a tie would be redesigned silently, so it is refused: hold the same positions in every chain of the tie, or none. Copies: `tie` = one sequence for every designed chain (a ring is N copies of one subunit: untied they get N sequences and cannot be made from one gene); `tie_groups` = one shared sequence per group of chains, for an assembly of several proteins (a C8 axle in a C4 rotor is two groups). `membrane` takes the `membrane` tool's reply and designs for the bilayer.\n`states` designs ONE sequence for several conformations (each `{\"file\", \"chains\", \"weight\"}`, same chain order and length). All-positive weights are COMPATIBILITY; a negative weight asks for a preference; neither is evidence of one: read `preference.realized` and its `verdict`, never the weight or the margin. Weights need `sequencer: proteinmpnn`.\n`sequencer`: `auto` (the default) picks LigandMPNN where the structure has a ligand, ion or nucleic acid for it to see, else ProteinMPNN; `source` on each design says which ran. `mpnn_confidence` and `ligand_confidence` are the model's own confidence: not a fold check, not an affinity. The `ligandmpnn` RUNNER is free and does NOT fold (`folded: false`): a sequence and no check.\n`score_site: true` runs stage three as each design is made (`site_prmsd`, read like `score_site`: under 2.0 trustworthy): use it whenever the point is a site, because the fold check says nothing whatsoever about side chains. It is part of this job: no second approval, no second queue slot.\n\nWhich numbers mean what, the weight measurements, the hosted LigandMPNN states and every setting: playbooks `sequence-and-site-checks` and `two-state-sequence-design`; this tool's whole former manual is `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -801,7 +850,7 @@
     },
     {
       "name": "score_site",
-      "description": "Stage three: is the site actually a site? Runs PLACER over a\nneighbourhood of a structure many times and reports what the ensemble did.\n\nThis is the only thing here that says anything about a SIDE CHAIN. The fold\ncheck says the sequence folds to the backbone it was designed for -- it says\nnothing about whether the hole in the middle of it holds anything. Two\nquestions this answers and nothing else does:\n\n`residue` -- the `pocket` protocol. Name a residue, as `chain-number` (`A-149`),\nand the side chains around it are rebuilt fifty times over. The spread is the\nanswer: a designed pocket whose rotamers come back fifty different ways is not a\npocket. Needs no ligand, so it works on any design that has a sequence.\n\n`ligand` -- the `ligand` protocol. Name a ligand that is ALREADY in the\nstructure, as `HEM` or `B-HEM-500`, and its pose is re-predicted with everything\nelse held fixed. Says whether the pose is determined by the pocket or merely\ndrawn in it.\n\nPLACER CANNOT DOCK A NEW MOLECULE. There is no SMILES input and no way to hand\nit a ligand that is not already in the coordinates. If the pocket is empty, use\n`residue` and score the side chains instead.\n\nHow to read the answer, which is in the reply as `thresholds`: `prmsd` is the\nmodel's own predicted deviation in angstroms and is the one to use. Under 2.0 is\ntrustworthy. Up to 4.0 is acceptable IF `plddt` and `plddt_pde` are above 0.8.\nAbove 4.0 the model is telling you it does not know -- report that as the\nfinding, not as a failure of the tool. `confident` is the share of the ensemble\nthat came in under 2.0, which is the figure to quote for a site.\n\nREFUSED ON A BARE BACKBONE, with that reason. PLACER predicts side chains and a\nbackbone is all glycine, so it would return a confident number about nothing.\nRun `fold_design` first, then score the design it produced.\n\nFree when this deployment has the local `placer` runner -- PLACER's weights are\n61 MB and it runs on a CPU, so it is the one real model here that costs nothing.\nCosts GPU otherwise.",
+      "description": "Stage three: is the site actually determined? PLACER rebuilds side chains (`residue`: one, rebuilt 50 times) or re-predicts a ligand already in the file (`ligand`) and reports the spread. Use it whenever the point is a site (a pocket, an active site, any claim a residue does something): the fold check says nothing about side chains. Input: a `file`, or a `job` and `design`. `samples`, `keep`, `rerank`, `mutate`, `fixed_ligand`, `exclude_solvent`, `mode`, `runner`. Free where PLACER is installed locally; on the hosted site it runs on a GPU or cardless machine. Neither `residue` nor `ligand` is required: either will do.\nReading `prmsd`: 2.0 is the line for trustworthy; up to 4.0 with plddt over 0.8 is acceptable; above that the model is saying it does not know: a finding, not a failure to retry.\nRefused by name: PLACER CANNOT DOCK a molecule that is not in the coordinates (no SMILES; for an empty pocket score the side chains instead); a BARE BACKBONE (no side chains: `fold_design` first); a lone atom such as calcium (the refusal names the residues holding it; score one with `residue`).\nBest: `fold_design(job, score_site=True)` scores every design as it is made (`site_prmsd`).\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -898,7 +947,7 @@
     },
     {
       "name": "predict_structure",
-      "description": "Predict the structure of a complex with Boltz-1: protein, DNA, RNA and\nsmall molecules together, with a confidence for every interface.\n\nThis is the only tool that says anything about whether two things BIND. A fold\ncheck says a sequence returns to its own shape; `score_site` says whether a site\nis determined. Neither has seen the interface. Use this on the design you would\nkeep, after it has a sequence, before you report it.\n\nThree ways to say what:\n\n`job` and `design` -- a design this deployment made, predicted WITH the target it\nwas designed against. The usual one. Works on a `fold` job's design, and on an\nRFdiffusion3 or ESM3 design, which carry a sequence.\n\n`file` -- any structure in the workspace. Its sequences are read off it and the\nanswer is compared with it. `chains` picks some of them; `binder` says which are\nthe binder, so the interface numbers are about that side.\n\n`entities` -- chains you type, with or without a file: `{\"type\": \"protein\",\n\"sequence\": \"...\"}`, `dna`, `rna`, or `{\"type\": \"ligand\", \"ccd\": \"ATP\"}` or\n`\"smiles\"`. `copies` makes a homo-oligomer. With a `file` they are added to it,\nwhich is how to ask what a ligand does in a pocket.\n\nHOW TO READ IT. Each design's `reading` is the verdict and says which number it\nis. In order:\n1. `target_rmsd` over 4: the target itself was not reproduced, so nothing about\n   the interface is evidence, for or against. Report it as NO EVIDENCE, not as a\n   failed design.\n2. `binder_iptm` (or `iptm`): 0.8 and over confident, under 0.6 probably not, and\n   between them not evidence either way -- say \"grey zone\", do not round up.\n3. `ipae` under 10 is the usual bar, and `pose_rmsd` is how far the binder landed\n   from where it was designed to be. Confident and 12 A away means it binds\n   somewhere else.\nNONE OF THESE IS AN AFFINITY. ipTM does not rank how tightly things bind.\n\nNO ALIGNMENT unless you give one. A designed protein has no relatives, so that is\nright for it. A natural target predicted from its sequence alone is often wrong,\nwhich is what check 1 catches; `msa` takes `{\"A\": \"file.a3m\"}`, a workspace file\nwhose first sequence is that chain's. This tool cannot fetch one.\n\n`pocket` lists residues a chain should sit against (`A45,A48`). One pocket for one\nchain, within 6 A: that is the model's limit. It also has no templates, no contact\nconstraints and no affinity head. A pocket is an instruction, so a prediction that\nobeys one is not evidence that the pocket is right.\n\nRefused on a bare backbone, which would be a prediction of polyglycine. Costs\nGPU.",
+      "description": "Predict the structure of a complex (Boltz-1): the only check here that looks at an interface. Costs GPU. Give a `job` and `design`, or a `file`; `chains` / `binder` and `with_target` (or `entities`) say what is predicted together; `smiles` / `ligands` add small molecules; `cyclic`; `pocket` and `pocket_chain` bias the pocket; `msa` for a natural target (a designed protein needs none); `samples`, `recycles`, `steps`, `potentials`, `seed`, `runner`.\nRead `reading` first. `target_rmsd` over 4 A = the target was not reproduced = NO EVIDENCE, not a failure. ipTM 0.8 and over is confident, under 0.6 is not, between is the grey zone: say that, never round up. Not an affinity; it does not rank by tightness. Boltz-1 has NO TEMPLATES: a miss on both states of a switch proves nothing; use several `samples`.\n`mutate` (`{\"A-45\": \"TRP\"}`, `A:L45W`, a list; needs `file`) predicts the mutant AND its wild type: two jobs, same non-zero `seed`, chains, recycles and `samples` (default 2: one wild-type sample cannot show the predictor's own noise), approved and counted as two. `mutate_residue` `scan` first; `wait_for` both; `compare_mutant`. `baseline_job` reuses a finished unmutated prediction of the same file and settings: one job per extra mutant. Never send the same wild type twice.\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1069,10 +1118,85 @@
           },
           "runner": {
             "type": "string"
+          },
+          "mutate": {
+            "description": "Residues to change, predicted beside the wild type: `{\"A-45\": \"TRP\"}`, `\"A:L45W\"` or a list. Needs `file`.",
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "object"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "baseline": {
+            "type": "boolean",
+            "description": "With `mutate`: also predict the wild type (default true). False sends the mutant alone and needs `seed`."
+          },
+          "baseline_job": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "With `mutate`: a finished unmutated prediction of this file, reused as the wild type; its settings are checked. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
           }
         }
       },
       "cost": "gpu"
+    },
+    {
+      "name": "compare_mutant",
+      "description": "Read a mutant prediction against its wild type: what moved after superposing on the part that held still, against how far two wild-type samples differ. Free. `baseline` and `mutant` are the finished jobs `predict_structure` with `mutate` returned; all samples of each are used, best first, and the changed residues are read from the mutant job. Refused by name: an unfinished or failed job, a mutant with no mutations in its source, a baseline that has some, a pair that differs in model, samples, seed, recycles, steps, chains or input file.\nRead `verdict` with `limits`. A predicted shift is not a change in stability, an affinity or an effect on function. Boltz-1 moves little for one substitution: no shift is expected and is NOT evidence of no effect. One wild-type sample cannot show the noise floor (`noise` null). A shift beyond noise is something to check, not a finding.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "baseline": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The finished wild-type prediction. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
+          },
+          "mutant": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The finished mutant prediction. The job's id, exactly as `submit_design`, `fold_design` or `list_jobs` returned it. On the hosted site that is a long id -- 32 characters, like `305b87db358b46c186e58417452b512d` -- and never a small number: `1` is not a job there. A copy running on a computer numbers its jobs 1, 2, 3."
+          }
+        },
+        "required": [
+          "baseline",
+          "mutant"
+        ]
+      },
+      "cost": "none"
     },
     {
       "name": "dock_guide",
@@ -1101,7 +1225,7 @@
     },
     {
       "name": "dock_structures",
-      "description": "Fit proteins you already have into an assembly: RPXDock. A ring from one\nprotein (`C5`), a ring onto an axle (`AXLE_1_3_8`), an axle of n copies built into a\nring's hole (`PLUG_C3`), a dihedral (`D3_3`, `D32`), a cage (`T32`, `O32`, `I32`), a\nsheet (`P6_32`), two proteins against each other (`ASYM`). Rigid bodies, and blind to\nsequence: it finds arrangements whose residue pairs, as positions, are ones the PDB\nhas seen. `SCORE` searches nothing and scores an arrangement as it stands.\n\nThis is the tool for PUTTING PARTS TOGETHER. `find_placement` searches by shape and\nis faster and cruder; `make_ring` copies about an axis without asking whether the\ncopies touch; RFdiffusion3's `rotor` designs a ring to fit an axle, where this fits a\nring you have.\n\n`components` in the architecture's order: `{\"file\": \"trimer.pdb\"}` or\n`{\"job\": 8, \"design\": 0}`. An oligomer must be the WHOLE oligomer -- `T32` wants all\nthree chains of the trimer, then both of the dimer -- because its axis is found from\nits copies. Options on each: `chains` (\"ABC\"), `site` (\"A10-40,A55\", the only\nresidues that may be in the interface), `flip` (false keeps that end up).\n\nCALL IT WITH `dry_run: true` FIRST. It is free and instant, and says which ring was\nfound in each component, or why none was. Then without it, `wait_for`, and:\n\n1. `reading` is one sentence. `clashes` should be 0.\n2. `score` is NOT an energy and no value of it means a design will assemble. It\n   compares docks of the same parts, with the same table, and nothing else. When\n   `next` is within 10% of it, several arrangements fit and saying so is the result.\n3. The default table sees HELICES ONLY. `helix` near 0 on a component means the\n   search had nothing to score, not that the protein cannot assemble.\n4. To know what a score is worth, `SCORE` a known interface or dock a decoy.\n\nThen `fold_design(job, design)`, which designs the new interface, holds the rest and\nties the copies. A dock is a shape until that has been done; never report one as a\ndesign. `dock_guide` is the manual.\n\nFree and local where RPXDock is installed. No GPU.",
+      "description": "Fit proteins you already have together into a symmetric arrangement (RPXDock): a ring from a monomer (`architecture`), a ring onto an axle (`AXLE_1_3_8`), axle copies packed into a ring's hole (`PLUG_C3`), a cage, a sheet, one protein against another. `components` are the files; `dry_run: true` first, always: free, and says which ring it found in each component (an oligomer must be given whole, and a PDB entry often is not). The manual is the `dock_guide` tool: read `overview` and `components` first.\nA DOCK IS A SHAPE, NOT A DESIGN: its score is not an energy and compares docks of the same parts only; a runner-up within 10% means several arrangements fit: report that. The tables see helices only: near-zero `helix` on a component means nothing to score, not \"cannot assemble\". Then `fold_design(job, design)` designs the new interface. No GPU; free where RPXDock is installed. Settings: `num_docks`, `table`, `beam`, `apart`, `clash`, `radius`, `slide`, `flat`, `lie_flat`, `max_height`, `max_trim`, `trim_ends`, `termini_within`, `score_ss`, `several`, `function`, `leave_out`, `contact_weight`, `pair_weight`, `keep_clashes`, `runner`.\n\nPlaybook `sequence-and-site-checks`; the former full manual: `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1666,7 +1790,7 @@
     },
     {
       "name": "place_ion",
-      "description": "Put an ion in the coordinates, so the tools that need one have one.\n\nEverything here that reads a metal site reads it from the file: `metal_site`\nrefuses a structure with no ion in it, `score_site`'s ligand protocol\nre-predicts a ligand that is already there and cannot dock a new one, and an\nRFdiffusion3 or RFdiffusionAA spec names a residue the file has to contain. But\na backbone comes back from a model that cannot see ligands, so the site it was\nasked to hold has no metal in it -- and until now the only way to get a\ncoordinated ion was to find a deposited structure that happened to have one.\nThat is why the record holds a measurement of E-cadherin's calcium and none of\na design's.\n\nThis writes ONE atom as a HETATM record -- correct element column, residue name\nand chain -- into a new workspace file, and returns where it went, what is\nnearest to it, and how many donor atoms are within 3 angstroms. It designs\nnothing, docks nothing and moves no side chain: the point is the one you named.\n\nSay where in one of two ways, never both:\n\n    at         a selection whose centroid the ion goes to. Atom by atom, which\n               is NOT how the other tools read a selection and is the whole\n               point: \"(resi 20,22,24 and name OD1) or (resi 26 and name O)\"\n               means those four oxygens. Residue labels as a LIST -- [\"A20\",\n               \"A22\"] -- mean whole residues, backbone included.\n    position   an explicit [x, y, z] in angstroms, for a point measured\n               somewhere else: the middle of a pore, a point on an axis.\n\nName the coordinating ATOMS, not their residues. On calmodulin's first EF hand\nthe centroid of the six coordinating oxygens lands 0.38 A from where the\ncrystal puts the calcium, and `metal_site` reads the result at coordination\nnumber 6, bond-valence sum 2.2, inside CheckMyMetal's acceptable band. The\ncentroid of the same five residues taken whole lands 1.69 A from one of their\nown oxygens -- impossible, and refused.\n\nA placement that clashes is refused and the message names the atoms, with the\ndistance and the floor each one broke. There are two floors, because an ion is\nnot a protein atom: O, N and S are refused only below the distance at which one\nbond would carry the ion's whole formal charge (1.71 A for calcium-oxygen),\nsince a donor at 2.4 A is the point of the exercise; everything else is refused\nbelow 2.5 A. Clear means the placement is possible. Whether the shell is any\ngood is `metal_site`'s question, on the file this writes.",
+      "description": "Put an ion in the coordinates: every reader here reads the ion off the file (`metal_site` refuses a file with none; PLACER `ligand` and RFdiffusionAA need one in it). Free, instant. Writes one atom into a new file: no model chose that point, nothing was docked, no side chain moved: say so.\n\n`at` is read ATOM BY ATOM (unlike other selections): name the atoms meant to coordinate, `\"(resi 20,22,24 and name OD1) or (resi 26 and name O)\"`; the ion lands at their centroid. `position=[x, y, z]` only for a point a tool gave you in THIS file's frame, never typed from memory. `ion` (`CA`, `ZN`, ...), `name` the output file.\nA clashing placement is refused naming the atoms and the floor each broke (O/N/S down to 1.71 A for calcium-oxygen, everything else 2.5 A). A refused `position` returns the nearest clear point and the donors within 3 A: read them (\"NO donor atom\" = you were not near a site). Clear means POSSIBLE; whether the shell is any good is `metal_site`.\n\nPlaybook `ion-site-tools`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1713,7 +1837,7 @@
     },
     {
       "name": "metal_site",
-      "description": "Is this ion actually coordinated, and does its shell reach BOTH sides?\n\nThe instrument for the thresholds this brief has been quoting at you. Calcium\nwants six to eight oxygens at about 2.4 angstroms and CheckMyMetal reads a site\nby bond-valence sum -- and until now nothing here computed a bond-valence sum,\na coordination number, or which side of a hinge the donors came from, so a\ndesign reported the distances that `fixedAtoms` had pinned and called that\nintact coordination geometry. Free, no GPU, no approval.\n\n`across` is the argument that matters and the reason to reach for this tool.\nName one side of the boundary -- the selection language, so `resi 1-75` or\n`chain A` -- and `across_split` says how many PROTEIN donors fall either side\nof it. **A shell with every donor on one side cannot close a hinge however\nwell it coordinates.** It will have a perfect bond-valence sum, a textbook\ncoordination number and ideal distances, and it will hold nothing together.\nThat is the first line of the verdict, before any other number. Waters are\ncounted apart and never count towards spanning: a water is not the other side\nof a hinge, and a designed backbone has none.\n\n`bond_valence_sum` is the sum of exp((R0 - Ri) / B) over the donors, B = 0.37,\nR0 per ion-donor pair from Brese & O'Keeffe (1991), which supplements Brown &\nAltermatt (1985). It lands near the ion's formal charge when the site is built\nright: too low and the shell is too far out or too sparse, too high and the\ndonors are packed closer than that ion holds them. For CALCIUM the reply reads\nit against CheckMyMetal's published band -- 1.7 to 2.3 acceptable, 1.4 to 2.6\nborderline. For every other ion the sum is reported WITHOUT a band, because\nCheckMyMetal's bands are set per ion and are not a fixed fraction of the formal\ncharge, so calcium's cannot be scaled across. Compare it with the formal charge\nyourself and say that is what you did.\n\nAn ion with no parameters here is refused by name rather than scored with a\nneighbour's R0, and `FE` is refused because it does not say which iron it is.\nBoth because a sum computed with the wrong R0 looks exactly like one computed\nwith the right one.\n\nWhat it does NOT tell you: whether the ion binds. A geometrically ideal shell\nis geometry. There is no affinity number in this build, and whether the site\nforms at all, what the ion pays to shed its water, and what the protein pays to\nhold the donors in place are free energies that are not in these coordinates.\nNor can it tell whether the geometry is an INPUT: if the ion and its donors\nwere held by `fixedAtoms` or `motifAtoms`, these distances are the ones that\nwere pinned and the tool is measuring its own input. That is a run setting and\nlives in the job, not in the file, so go and look before reading any of this as\na property of the design.",
+      "description": "Is this ion actually coordinated, and would it close a hinge? Free, no GPU, no approval: donors with elements and distances, coordination number and a bond-valence sum (Brese & O'Keeffe 1991), read against the CheckMyMetal band for calcium (1.7 to 2.3); every other ion gets the sum with NO band (compare it with the formal charge yourself). An ion with no parameters is refused by name, and so is `FE`.\n\n`across` is the argument to care about: name one side of the hinge and `across_split` says how many PROTEIN donors come from each side. A shell with every donor on one side cannot close a hinge however well it coordinates; that is the first line of the verdict. Waters never count towards spanning. `cutoff` (3.0 A) is the donor radius.\nIt cannot say whether the ion BINDS (geometry only, no affinity here) nor whether the geometry was an input (`fixedAtoms` live in the job, not the file): it says so every time; go and look. The file must already contain the ion: `place_ion`.\n\nPlaybook `ion-site-tools`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1781,7 +1905,7 @@
     },
     {
       "name": "compare_states",
-      "description": "What moved between two states of one design, and whether the part that\nwas supposed to hold still did.\n\nGive the two structures and `hold_still` -- a selection for the part that is not\nmeant to move, which for a switch is the core. That argument is the whole value\nof this tool. Superposed on everything instead, two states report their motion\nsmeared over the entire molecule, and a designed open state comes back in the\nmodel's own frame, so that offset is normally far larger than the change it is\nhiding. \"The latch moves 14 \u00c5 and the core moves 0.3\" is a mechanism; \"everything\nmoves 6 \u00c5\" is two models that were never properly compared.\n\nRead `rmsd_over_held` first: if the part you held still has an rmsd of more than\na couple of angstroms, it is not holding still and every displacement below is\nmeasured against a frame that does not fit. Then `moves_most` and\n`residues_under_1A`: a large motion in a few residues with most of the molecule\nunder an angstrom is a localised change, which is what a mechanism looks like.\n\nCheck `unpaired` before anything else, though. Two states numbered differently\npair almost nothing and report a tiny motion -- which reads as \"it barely moves\"\nrather than as \"these were never compared\", and is the quiet failure here.\n\nA person can see this rather than read it: the viewer's Motion tab has a \"Two\nstates\" landscape that pairs the same way and puts a slider on it, so they can\ndrag the latch open and watch. Say so when you report -- the numbers are the\nevidence and the slider is the picture.",
+      "description": "What moved between two states of one design, and whether the part\nthat was supposed to hold still did.\n\nNOT for two deposited states of a real protein: this pairs by residue number and\nneeds the core named, and two PDB entries of one protein rarely give you either.\nUse `conformational_shift` (and `other_states` to find the second entry).\n\nGive the two structures and `hold_still`, a selection for the part that is not\nmeant to move -- the core, for a switch. That argument is the whole value of\nthis tool: superposed on everything instead, a designed open state comes back in\nthe model's own frame and that offset is far larger than the change it hides.\nRead `rmsd_over_held` first (more than a couple of angstroms and the frame does\nnot fit), then `moves_most` and `residues_under_1A`. Check `unpaired` before any\nof it: two states numbered differently pair almost nothing and report a tiny\nmotion, which reads as \"it barely moves\" rather than as \"these were never\ncompared\", and is the quiet failure here.\n\nThe viewer's Motion tab puts a slider on the same comparison -- the numbers are\nthe evidence and the slider is the picture. Full manual\n`tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1806,8 +1930,145 @@
       "cost": "cpu"
     },
     {
+      "name": "other_states",
+      "description": "The other deposited state of a protein, if there is one. Free, no GPU.\n`pdb_id` (the entry you have, e.g. 4AKE) or `file` (a workspace structure).\n\n`curated` is twenty proteins checked against the deposited titles and the\nliterature: what moves in a sentence, the chain to compare, a published number\nonly where a source is named. Absence from it says nothing -- a short list, not\na survey. `same_sequence` is every RCSB entry of this sequence, and identity\nsays the same protein and NEVER a different conformation: only pairing says\nwhich, and the entry that differs MOST is the best candidate.\n\n\"There is no other state deposited\" is one of the answers, it is in `answer`,\nand saying it is the job. No angle, no domains, no path here -- those are\n`conformational_shift`. Playbook `known-conformational-shift`; full manual\n`tool-manuals-shift-reference`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pdb_id": {
+            "type": "string",
+            "description": "The entry you have, e.g. 4AKE"
+          },
+          "file": {
+            "type": "string",
+            "description": "A workspace structure instead of an id; if its name is a PDB id the curated table is checked too"
+          },
+          "search": {
+            "type": "boolean",
+            "description": "Ask the RCSB for other entries of this sequence (default true). False reaches no network"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "How many same-sequence entries, 1-50 (default 10)"
+          }
+        }
+      },
+      "cost": "none"
+    },
+    {
+      "name": "conformational_shift",
+      "description": "What moved between two DEPOSITED states of one protein: the rigid\nparts, the hinge, the axis and the angle. Free, no GPU. `from` and `to` are\nworkspace files or PDB ids; `other_states` finds the second one.\n\nUse this and NOT `compare_states` for real deposits: that one pairs by residue\nnumber and needs the core named, and two PDB entries of one protein rarely give\nyou either. Here pairing is by SEQUENCE, crystallographic copies are collapsed\n(4AKE against 1ANK is 7.2 A of hinge over one copy, 22.3 A of crystal packing\nover both), and the rigid parts are FOUND. Read `paired.residues` first -- a\npairing that caught almost nothing makes every number below meaningless -- then\neach domain's `fit_rmsd`, then `warnings`. ONE domain is a legitimate answer,\nand so is an empty `hinges`.\n\nWHAT IT DOES NOT PROVE: an interpolation between two measured endpoints. Report\n\"the LID rotates 54.5 degrees between these two deposits\". Do NOT report that\nthe protein passes through these conformations, that this is how it opens, in\nwhat order anything happens, or how long it takes: no trajectory, no free\nenergy, no barrier, no timescale, and a real transition may go round another\nway. Give a person the viewer's slider (Motion tab). Playbook\n`known-conformational-shift`; full manual `tool-manuals-shift-reference`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "One state: a workspace file, or a PDB id like 4AKE (fetched and cached)"
+          },
+          "to": {
+            "type": "string",
+            "description": "The other state, the same way. `other_states` finds it"
+          },
+          "hold_still": {
+            "type": "string",
+            "description": "Selection to measure against. Left out, the largest rigid part is FOUND and held"
+          },
+          "chains": {
+            "type": "object",
+            "description": "{from: 'A', to: 'A'} -- needed when the two states are two chains of ONE deposit, or a curated row names a chain",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            }
+          },
+          "pair_by": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "sequence",
+              "number"
+            ],
+            "description": "auto (default) aligns by sequence, falling back to residue number; sequence refuses instead; number is the old path"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ]
+      },
+      "cost": "cpu"
+    },
+    {
+      "name": "shift_frame",
+      "description": "Write one intermediate frame of the path between two states to the\nworkspace as a structure file, so a shift is composable rather than a picture:\nthe file goes to `stereochemistry`, `structure_energy` or `measure_structure`.\nFree, no GPU. `conformational_shift`'s arguments plus `fraction`.\n\nAN INTERMEDIATE FRAME IS A GEOMETRIC CONSTRUCTION, SO MEASURING IT TELLS YOU\nABOUT THE CONSTRUCTION AND NOT ABOUT THE PROTEIN. A clash or a strained bond at\nfraction 0.5 is a property of the interpolation between two crystal structures:\nnot a barrier, no claim that any protein has this shape. Only fractions 0 and 1\nare measured structures and only those are worth scoring. A copy set aside, a\nligand and the waters ride rigidly with the part that holds still. Playbook\n`known-conformational-shift`; full manual `tool-manuals-shift-reference`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "One state: a workspace file, or a PDB id like 4AKE (fetched and cached)"
+          },
+          "to": {
+            "type": "string",
+            "description": "The other state, the same way. `other_states` finds it"
+          },
+          "hold_still": {
+            "type": "string",
+            "description": "Selection to measure against. Left out, the largest rigid part is FOUND and held"
+          },
+          "chains": {
+            "type": "object",
+            "description": "{from: 'A', to: 'A'} -- needed when the two states are two chains of ONE deposit, or a curated row names a chain",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            }
+          },
+          "pair_by": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "sequence",
+              "number"
+            ],
+            "description": "auto (default) aligns by sequence, falling back to residue number; sequence refuses instead; number is the old path"
+          },
+          "fraction": {
+            "type": "number",
+            "description": "Where along the path: 0 is `from` as deposited, 1 is `to`, 0.5 the midpoint"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "screw",
+              "linear"
+            ],
+            "description": "screw (default) carries each rigid part along its own axis; linear is the straight line, for comparison"
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call the file (default `shift-<from>-<to>-<percent>.pdb`)"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "fraction"
+        ]
+      },
+      "cost": "cpu"
+    },
+    {
       "name": "switch_evidence",
-      "description": "Whether one sequence reaches BOTH states of a switch, each under the\ncondition that is supposed to select it. This is the screen a two-state design\npasses or fails on, and `compare_states` is not it: that one compares two\nbackbones, which is geometry and says nothing about a sequence.\n\nGive the two designed endpoints as `states`, each with a name you choose\n(`closed`, `open`, `apo`, `holo` -- whatever the design means). Then give\n`predictions`: structures predicted FROM THE DESIGNED SEQUENCE, each tagged with\nthe `condition` it was predicted under and the state you `expect` that condition\nto produce. Several per condition, because one sample cannot be told apart from\na lucky one. `predict_structure` is where they come from -- the sequence alone\nfor the apo condition, the sequence plus the ligand for the holo one.\n\nTHE NUMBER IS `sc_rmsd_switch`, AND IT IS THE WORSE STATE'S. A sequence that\nfolds confidently with the ligand and badly without it has not switched; it has\nfolded one way. Reporting the better state is the single commonest way a\ntwo-state campaign convinces itself, so this returns one number and it is the\nbad one. Over 5 A is not evidence; `sc_tm_switch` under 0.8 likewise.\n\n`selects_expected` is the other half: each condition has to land nearer ITS OWN\nstate. Two predictions that merely differ are not a switch, and a pair that\ndiffer in the wrong direction is evidence against.\n\n`decoys` is a control you should give every time -- the same comparison run on\nsomething that ought to fail, which is how you find out whether this screen can\nfail at all. Three that cost one more prediction each: the designed sequence\nwith the site mutated out, a scrambled sequence, or the same predictions scored\nagainst the states swapped. Without one the reply says so, and that caveat\nbelongs in your report.\n\nWhat it cannot say is in `not_computed` every time, and the first line is the\none to carry: reaching both states is COMPATIBILITY with both, not a switch. The\nfree energy that decides which state is actually occupied, and how much of the\npopulation is in the other, is not computed anywhere in this build.",
+      "description": "Whether one sequence reaches both states: the last gate before reporting a two-state design, and the one that is about YOUR design (`compare_states` compares two files: geometry). Free, no GPU. Inputs: `states` (the two files), `predictions` (each with its `condition` and `expect`: predictions of the sequence under each condition, several samples each, from `predict_structure`), `decoys`, `hold_still`.\nReturns `sc_rmsd_switch`, the WORSE state's number (over 5 A is not evidence; never lead with the state that worked), and `selects_expected` (each condition must pick its own state: two predictions that merely differ are not a switch). `decoys` = a screen that has been shown to reject something (the site mutated out, a scrambled sequence of the same composition, or the states swapped): without one the reply says it has not shown it can fail.\n`not_computed` carries two limits into the report: Boltz-1 has no templates (a prediction on neither state may only mean nothing told it what to aim at), and reaching both states is compatibility, not a switch (the coupling is a free energy not computed here).\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1902,7 +2163,7 @@
     },
     {
       "name": "stereochemistry",
-      "description": "Is the backbone strained, do atoms sit on top of each other, and is\nanything buried with nothing to bond to? The check a reviewer makes first, and\nthe one this build had no answer for. Free of GPU, no approval.\n\nREAD THIS BEFORE QUOTING ANYTHING FROM IT. There is no MolProbity and no Phenix\nin this build, so there is **no clashscore, no Ramachandran outlier percentage\nand no rotamer outlier percentage** in the reply, and those words are not used.\nA clashscore is defined over explicit hydrogens that `reduce` adds and radii\nthat come with `probe`; an outlier is defined against reference distributions\nover thousands of deposited structures. Neither is here. What IS here is the\ngeometry those definitions are computed from:\n\n    torsions     phi, psi, omega and chi1-chi4, measured. Flagged only where a\n                 flag needs no reference data: a cis or twisted peptide bond, a\n                 positive phi at a non-glycine, a chi1 off every staggered\n                 position. Every threshold is echoed and every one is a\n                 convention, not a measurement.\n    overlaps     non-bonded heavy atoms whose van der Waals spheres overlap by\n                 more than `min_overlap`, as a count and per 1000 atoms. Ions\n                 are excluded (a metal sits closer than any van der Waals sum to\n                 what coordinates it -- that is `metal_site`'s question), and\n                 polar pairs at hydrogen-bonding distance are listed apart\n                 rather than counted, because a hydrogen bond overlaps those\n                 spheres by construction.\n    buried       nitrogens and oxygens that are buried and have no partner of\n    unsats       the opposite kind nearby. The backbone half reads the same\n                 Kabsch & Sander hydrogen bonds the secondary-structure\n                 assignment computes, not a second criterion.\n\n`interface: {between, and}` is the question a hinge poses: two selections, as\n`measure_interface` takes them, and the buried polars split into the ones buried\nwherever they are and the ones buried BY THE CLOSURE -- exposed when the other\nlobe is taken away. Those are the ones the closed state pays for, and the ones\na reviewer asks about first.\n\n`backends` says what the canonical numbers would need and reports each absent\nwith the one command that would get it: `probe` or `phenix.molprobity` for a\nclashscore, PyRosetta for interface dG and its own buried unsats. **Nothing is\nsubstituted while a backend is absent.** Neither has ever run in this project.\n\nTHE TRAP, and it is the reason to read `side_chains` first: a backbone with no\nside chains cannot fail a side-chain test. Every design engine here returns\npoly-glycine, so a design before `fold_design` has no chi angles, no side-chain\npolars and almost nothing to overlap -- and a reply full of zeros reads as a\npass. The reply says NOTHING TO CHECK instead, and the verdict leads with it.\nRun this after sequence design, and on the predicted structure rather than on\nthe backbone, if you want it to mean anything.",
+      "description": "Is the backbone strained, do atoms overlap, are buried polars unsatisfied? Run it on a design that has a SEQUENCE, on the PREDICTED structure, not the backbone. Free, no GPU. `interface={\"between\": <one lobe>, \"and\": <the other>}` splits buried polars into those buried by the closure.\n\nREAD `side_chains` FIRST: a bare backbone (every engine here returns poly-glycine) has no side chains to fail a test, and the reply says NOTHING TO CHECK instead of zeros: do not work around it. `torsions` are measured and flagged only where no reference is needed (no Ramachandran or rotamer verdict exists here); `overlaps` is NOT a clashscore (no hydrogens); buried unsatisfied polars under-count (no angles). `backends` says which canonical tools answered. `probe` (after `reduce`) gives the clashscore and `cctbx` gives Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ, with mmtbx's overall MolProbity score when both answer; each runs only where installed (`how_to_install` names the command) and was checked against wwPDB on deposited X-ray structures only, never on a design. PyRosetta has never run here. An absent backend is a row that says so; nothing is substituted for its number. Thresholds are conventions and are echoed back (`min_overlap`, `bond_separation`, `buried_atom_sasa`, `hbond_distance`, `cis_limit`, `twist_limit`, `eclipsed_limit`); `limit` caps rows.\nA design tripping none of the flags passed this tool and nothing else: never \"the stereochemistry is clean\".\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1968,8 +2229,72 @@
       "cost": "cpu"
     },
     {
+      "name": "relax_structure",
+      "description": "Relax a structure: energy-minimise it with OpenMM (AMBER14, GBn2 implicit water, CPU, in the sibling `simulations` repository) and write the relaxed copy to the workspace as `<file>-relaxed.pdb`. It removes clashes and strain. With `restrain: heavy` (default) every heavy atom stays within a fraction of an angstrom of where it was; `none` lets it move freely (more strain removed, more drift). Seconds to a minute or two for a protein of a hundred residues.\n\nNOT Rosetta and NOT a binding energy. Energies are OpenMM kJ/mol (kcal/mol beside them) and mean something only as a difference between runs with identical `settings` and `engine`; the same input run twice differs by tens of kJ/mol unrestrained (a few kJ/mol with `restrain: heavy`), so two designs close in energy are not distinguishable from one run each. Ions, ligands and waters are always dropped: a metal-site design is relaxed apo, and `findings` names what went. Only deposited crystal structures have been run through it; a poly-glycine backbone runs, with a warning, and tells you little. `judged` is pass, fail or incomplete, and a fail still returns the structure with the failing check.\n\nRuns on THIS computer. If the estimate is over 10 minutes the call stops for the person to accept or reject it; a run still going at `max_minutes` is stopped and returned as an error. Refused by name where the simulations repository is not installed. Use `structure_energy` to score a structure without moving it.\n\nPlaybook `relax-and-energy`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "A PDB file in the workspace"
+          },
+          "seed": {
+            "type": "integer",
+            "description": "Places the hydrogens; the same seed gives the same file. Default 1."
+          },
+          "max_minutes": {
+            "type": "number",
+            "description": "Time limit, 1 to 60. Left out: 10, or 60 where the estimate is over 10 (which is then a request the person accepts or rejects). A run still going at the limit is stopped, not returned."
+          },
+          "restrain": {
+            "type": "string",
+            "enum": [
+              "none",
+              "ca",
+              "backbone",
+              "heavy"
+            ],
+            "description": "Which atoms are held near their start: `heavy` (default), `backbone`, `ca`, or `none`."
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call the relaxed copy (default `<file>-relaxed.pdb`)"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "cost": "long"
+    },
+    {
+      "name": "structure_energy",
+      "description": "The OpenMM energy of a structure as it stands, with hydrogens added and nothing moved: `energy_total` split into van der Waals, Coulomb and solvation terms (AMBER14, GBn2 implicit water, CPU, in the sibling `simulations` repository), plus a clash count. Use it to compare a design before and after an edit, or a relax's input against its output, under identical settings. Seconds.\n\nNOT Rosetta and NOT a binding energy: OpenMM kJ/mol (kcal/mol beside them), meaningful only as a difference between runs whose `settings` and `engine` agree, and noisy by tens of kJ/mol between identical runs, so a small difference is no evidence. Ions, ligands and waters are dropped (read `findings`). Only deposited crystal structures have been run through it. A structure that has not been relaxed scores badly for reasons of coordinates, not design: relax first with `relax_structure` if the question is about the design.\n\nRuns on THIS computer, with the same ten-minute rule and `max_minutes` as `relax_structure`. Refused by name where the simulations repository is not installed.\n\nPlaybook `relax-and-energy`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "A PDB file in the workspace"
+          },
+          "seed": {
+            "type": "integer",
+            "description": "Places the hydrogens; the same seed gives the same file. Default 1."
+          },
+          "max_minutes": {
+            "type": "number",
+            "description": "Time limit, 1 to 60. Left out: 10, or 60 where the estimate is over 10 (which is then a request the person accepts or rejects). A run still going at the limit is stopped, not returned."
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "cost": "long"
+    },
+    {
       "name": "coupling_plan",
-      "description": "How this design would be TESTED, with binding and motion measured as one\nevent rather than observed separately. For an ion-gated hinge, after\n`metal_site` and `switch_evidence`: those two passing is exactly the result that\nreads as coupling and is not -- a protein that binds zinc and a protein that\nhinges are two findings. Free of GPU, no approval.\n\nIt returns two kinds of thing and never lets them be read as one kind:\n\nCOMPUTED, from the predictions already in the workspace. Which residue pairs\nacross the hinge would report the motion as a distance change a dye pair could\nsee, and which would not, with the reason. Per condition it gives the RANGE of\nr over the samples and the range of transfer efficiency 1/(1 + (r/r0)^6) -- a\nrange, never a single value, because a single value is what a population\nmeasurement is not. `separable` is true only when the two conditions' widened\nefficiency intervals do not touch, and when they touch the overlap is reported\ninstead: the pessimistic reading, the same discipline as `switch_evidence`\nreturning the worse state's number. It also picks a CONTROL pair inside\n`hold_still` that must NOT separate, and lists the donor-disrupting mutant's\nsequence and the two predictions it needs.\n\nNOT COMPUTED: `controls`, the measurements a bench scientist has to make, every\nrow marked `required_not_run` -- binding by a method that is not this readout,\nthe same protein apo and with metal, the mutant, chelator reversal and\nre-addition, unfolding, aggregation, and whether the metal acts on the dyes.\n`decision_rule` says coupling may be claimed only when all of those hold\ntogether, including that the titration's apparent constant agrees with the\nindependent binding constant within `kd_tolerance_fold`.\n\nTHREE NUMBERS ARE REQUIRED AND HAVE NO DEFAULT, because each moves every result\nthat depends on it: `r0`, the Forster distance of the dye pair you mean to use,\nin angstroms; `reach`, how far the dye can sit from the residue it is attached\nto, which is the whole allowance for the C-beta proxy; and\n`kd_tolerance_fold`, the agreement you will accept between the two binding\nconstants -- set before the titration, not after. A dye pair BY NAME is refused\nrather than looked up: this build ships no dye table and nothing has read one\ninto it, the same refusal `metal_site` makes for an ion it has no parameters\nfor.\n\n`across` and `hold_still` are required too. A pair that does not span `across`\nis two residues on one lobe, which move together; the control pair comes out of\n`hold_still` and is the one control this tool can place for you.\n\nWhat it cannot do is the point. There are no populations in it -- the real\nmeasurement is a distance distribution over many molecules and what this has is\na handful of predicted structures, so `separable` means those widened ranges do\nnot touch and nothing more. No affinity, no free energy, nothing about whether\nthe metal binds, and no claim whatever that the mutant loses the site: that is\nthe PRE-REGISTERED PREDICTION of the experiment. The reply is a checklist for a\nbench scientist to review, not a validated protocol, and it says so in\n`not_computed` every time.",
+      "description": "The experiment that would show a two-state ion design's binding and motion are ONE event, written down before there is anything to measure. Run it when about to report a two-state ion design, with the same `states` and `predictions` you gave `switch_evidence`, plus `ion`, `across`, `hold_still`. Free.\n\nRequired, with no default (each moves every result that depends on it): `r0` (your dye pair's Forster distance in A: a pair NAMED instead of measured is refused), `reach` (how far the dye sits from its residue), `kd_tolerance_fold` (set before the titration, not after).\nCOMPUTED: which residue pairs across the hinge would report the motion as a distance a dye pair could see; per condition a RANGE of distance and efficiency; `separable` (true only when the two ranges, each widened by `reach`, do not touch); a control pair inside `hold_still` that must NOT separate; the donor-disrupting mutant's sequence. NOT COMPUTED: `controls`, seven bench measurements all `required_not_run`; `decision_rule` says coupling may be claimed only when all hold.\nNo populations: `separable` means a few widened ranges do not touch and nothing more. It does not say the mutant loses the site (a prediction for the bench).\n\nPlaybook `reading-switch-evidence`; the former full manual: `tool-manuals-switch-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2091,7 +2416,7 @@
     },
     {
       "name": "site_competition",
-      "description": "Does the key actually throw the latch off? The check for a LOCKR-style\nswitch, and for anything else where two things compete for one site.\n\nGive the caged state -- `file`, with `core` and `latch` as selections -- and the\nkey-bound state as `open_file` with `key`. Selections, not chain ids: a latch is\nusually a stretch of the same chain as the core it is caged against, which is\nwhy `measure_interface` and `normal_modes` now take selections too.\n\n**What this settles.** `groove_overlap` is the decisive one: how much of the\ncore surface the latch sits on the key also touches. If the key binds a\ndifferent face there is no competition and the switch cannot work by this\nmechanism, whatever either interface looks like on its own -- and that is\nknowable before anything is expressed or any GPU is spent. Under about 0.3 is a\nredesign of the key, not a tuning problem.\n\n**What it only suggests.** `contact_ratio`, which of the two makes more\ncontacts. Buried contact tracks affinity across similar interfaces and does not\ndecide it. Read it as a direction, never as an ordering.\n\n**What it does not compute, and you must not imply it did.** The binding free\nenergies the design actually turns on. There is no energy function in this\nbuild unless PyRosetta is installed locally. And even with one the comparison\nis not simply \u0394\u0394G against \u0394\u0394G: the latch is *tethered* to the core by a loop and\nthe key is free in solution, so the latch competes at a high effective\nconcentration that the key has to beat on top of any affinity difference. That\nterm is a property of the linker, it is not in the coordinates, and ignoring it\nflatters the design. The reply says all of this in `not_computed`; carry it into\nanything you report.\n\nIt also returns `motion`: what it costs to lift the latch straight off in the\nelastic network, and how much of that motion the softest modes account for. A\nlatch the model cannot move is not a latch however good the interface is.\n\nRun it on bare backbones with `cutoff: 8`. Two helices pack with their axes\nabout 10 angstroms apart, so with no side chains on them the closest C\u03b1 pair is\n5 to 6 angstroms and the default 4.5 sees nothing at all.",
+      "description": "Does the key actually throw the latch off? For a LOCKR-style switch: does a key peptide compete for the same groove the latch sits in. Free, no GPU. `core` and `latch` are SELECTIONS (a latch is a stretch of the same chain as its core: `chain A and resi 100-130`), `key` the peptide, `open_file` the opened state, `cutoff`, `skip_adjacent` (the peptide bond latch-to-core is not packing), `modes`.\n`groove_overlap` is the decisive number: if the key touches under about a third of the core surface the latch sits on, the two are not competing for one site and no affinity tuning will make it switch. `not_computed` says every time that the free-energy comparison (key tighter than the tethered latch) was not computed: carry it into the report.\n\nPlaybook `latch-key-switch`; the former full manual: `tool-manuals-design-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2138,7 +2463,7 @@
     },
     {
       "name": "find_placement",
-      "description": "Where does this part go? Sweep the arrangement and score every one, rather\nthan guessing one and checking it.\n\n`place` puts a part at one radius, turn and rise and counts the clashes there.\nIts own description then says \"sweep the radius and keep the smallest that\nclears\" -- which is this, done properly: every combination scored by the same\npacking measure the rotational landscape uses, ranked, and the best clash-free\none written out as a file ready for fold_design.\n\nSaid in the frame a motor is described in, which is the frame `place` and\n`residue_geometry` both use: a radius out from the axis, an angle round it, a\nrise along it.\n\nDefaults sweep the radius from a little inside where the part sits to well\noutside it, and a whole turn at 15 degrees. Two things to know about that.\nA part whose centroid is already *on* the axis -- a ring, as opposed to a stator\nstanding off one -- has its radius left alone, because sweeping it would shift\nthe whole ring sideways off its own axle; the reply says when it did this.\nAnd `rise` defaults to nothing, so give it for anything that has to sit at a\nparticular height: a stator against a membrane-embedded rotor is clear only at\nthe right height, and a sweep that holds the height fixed cannot find that.\n\nWhat comes back: `best_clear` is the answer -- the best-packing arrangement with\nno clashes -- and `top` is the ranking, which is worth reading rather than\nskipping. Several arrangements within a few per cent of each other means the\nscore is not deciding and something else should; one clear winner is a result.\n`clash_free` out of `arrangements` says how much of the space was even\navailable.\n\n`require` is how you make your own criteria decide, instead of reading the\nshortlist and measuring each row by hand. Give the conditions the arrangement\nhas to meet and every one of them is tested on EVERY arrangement in the sweep,\nbefore the ranking:\n\n    require: [{\"between\": [\"A45\"], \"and\": [\"B12\"], \"max_distance\": 6},\n              {\"between\": \"chain A and resi 30-60\", \"and\": \"chain B\",\n               \"min_contacts\": 20}]\n\nEach side is named the way `measure_interface` names one: chain ids (\"B\"), a\nselection (\"chain A and resi 30-60\"), or a list of residue labels\n([\"A45\", \"A47\"]) -- a single residue is a LIST, not the string \"A45\". Then\n`max_distance` (they come at least this close), `min_distance` (they stay at\nleast this far apart) and `min_contacts` (this many heavy-atom pairs within\n`cutoff`, 4.5 A by default) -- at least one, in any combination. Distances are\nthe closest approach between heavy atoms, measured exactly at any separation.\n\nWith `require` given, `best_clear` means the best-packing arrangement that is\nclash-free AND meets everything; `top` ranks only those, and `top_is` says so.\nRead `required` either way: each entry carries how many arrangements met it, and\n`across_the_sweep` -- the closest, the furthest and the most contacts any\narrangement in the whole sweep reached. When nothing passes, that is which\ncondition excluded it and by how much, so the next call is a decision rather\nthan another guess. A side must be wholly on the part that moves or wholly on\nthe part that stays; both sides on one part is a constant, and the reply says so\nrather than filtering on it.\n\nThis is arrangement, not design. The score is geometry -- buried area against\noverlap, arbitrary units, lower is better packed -- so it says which\narrangements *fit*, and nothing at all about whether an interface designed there\nwould bind. Nothing has been designed when this returns: the file it writes is\nthe parts moved, and giving it a sequence is fold_design's job.",
+      "description": "Where does this part go? Sweep the arrangement and score every one, instead of guessing one and checking it: `place`, done properly. Every radius x turn x rise is scored by the packing measure the rotational landscape uses and the best clash-free one is written out, ready for `fold_design`. Free, no GPU. Same frame as `place` and `residue_geometry`: a radius out from the axis, an angle round it, a rise along it.\n\n`move` names the part (chains or a selection); `radius`, `turn`, `rise` set the ranges (a part whose centroid is on the axis, such as a ring, has no radius to sweep; give `rise` for anything that must sit at a height); `axis`; `keep` the rows returned; `name` the output file.\n`require` puts YOUR criterion in the sweep, tested on every arrangement before the ranking: a list of `{between, and, max_distance | min_distance | min_contacts, cutoff}`, each side a chain id, a selection, or residue labels as a LIST ([\"A41\"]). Without it the best packing says what fits, not whether your two carboxylates share a calcium: do not read `top` and measure rows by hand.\nRead `best_clear` (null: nothing clear; widen the radius or add a rise), `top` and `top_is` (several within a few per cent = the score is not deciding), `clash_free`, and with `require` the `required` block (`across_the_sweep`). It is arrangement, not design: nothing about the interface is chosen until `fold_design`.\n\nPlaybook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2251,7 +2576,7 @@
     },
     {
       "name": "normal_modes",
-      "description": "Which way this structure bends most easily, where it hinges, and whether\nthe joint you think you built is the joint you built.\n\nAn elastic network model: one node per residue, equal springs between every\npair within 15 angstroms, nothing else. Cheap -- a second, no GPU, no money --\nand the lowest few modes of such a network are the large collective motions a\nprotein actually makes. That is the whole of what it is good for, and it is a\nlot, because a mechanism is specified by a motion and nothing else here could\nlook at a motion before building the thing.\n\n**Where it hinges.** Read `collectivity` first. Near 1 is a whole-domain\nmotion; near 0 is one loop or a terminus flapping, which is not a mechanism\nhowever soft it is. For a collective mode, `hinges` are the residues that stay\nstill while their neighbours move -- the pivot -- and `moves_most` and\n`per_chain` say which parts swing. That is where a joint goes, and it is a far\nbetter place to put one than a guess.\n\n**About which axis.** Each mode carries `pivot_centroid`, the centre of its\nhinges, and `hinge_axis`: the rotation of one side of that point against the\nother that best fits the mode's displacement field -- `direction`, `point` (the\ncentroid, so the object is an `axis` you can hand straight back), and\n`explained`, the share of the motion of the residues that move most that this\none turn accounts for. Near 1 is a clean hinge; 0.3 is a hinge with a lot else\ngoing on; near 0 is a mode that is not a rotation there. It is FITTED, not\nmeasured from any symmetry, and its sign means nothing. `pivot_centroid` and\n`hinge_axis.direction` are the `origin` and the axis a `group_rotation`\npotential needs. A mode with no hinges has neither.\n\n**Parts that are not chains.** `per_chain` cannot see two lobes of one monomer.\nGive `parts` -- a list of selections, read the way `moving` is -- and every mode\ngains `per_part`, each part's mean displacement over the mean of the whole\nnetwork, the number `per_chain` gives for a chain. The reply's `parts` says what\neach was read as.\n\n**A hinge inside one chain.** Give `hinge` -- three selections on the chain as it\nis, none of it cut or relabelled -- to ask whether two lobes of ONE chain hinge\nabout a place you name:\n\n    hinge: {fixed: \"resi 1-75\", moving: \"resi 82-146\", pivot: \"resi 76-81\"}\n\nThe question put to the modes is the two lobes turning against each other about\nthe pivot's centroid, counter-rotating by default (`share` 0.5: the moving lobe\n+1/2, the fixed lobe -1/2; `share` 1 turns the moving lobe and holds the fixed\none still). Residues in neither lobe are not moved. The reply's `hinge` block\ngives, for every mode: how much each lobe moves (`moves`, the number `per_chain`\ngives) and how much it deforms (`deforms`, the share of its own motion that is\nnot a rigid motion of the lobe -- 0 is a rigid body); `overlap`, how much of the\nrequested turn that mode holds; and `turn`, the screw axis of the two lobes' own\nrelative motion in that mode, MEASURED rather than fitted: `direction`, `point`,\n`pivot_offset` (how far it passes from the pivot you named), `pitch` (0 is a pure\nhinge) and `kind` (a twist of the chain on itself, or a bend across it). That\n`turn` is each mode's pivot and axis: `point` and `direction` are the `origin`\nand the axis a `group_rotation` potential needs.\n\nRead `requested.best_mode_overlap`, not `requested.overlap`. Two rigid lobes turn\nagainst each other about almost any axis through the pivot at little cost, so the\nmodes together hold most of a turn about ANY axis -- a made-up one scored 0.99 on\ncalmodulin. `typical_axis` is what other axes through the same pivot score, and\nan axis is singled out only when it beats that. With no `axis` given it is\nfitted from the modes (the axis of the mode in which the lobes turn most like\nrigid bodies), so its overlap is the most the modes could say about their own\nhinge; pass the `axis` the design means to ask a question they did not write.\nThe overlaps are taken with the rigid-body part of the requested motion removed\n(`rigid_share` says how much that was): a lobe turned about a point also moves\nits own centre, no mode can hold that and it costs nothing, so left in it makes\na clean hinge read low. On a few hundred residues pass `iterations` 140 -- at the\ndefault, calmodulin's third-softest mode was missing outright -- and the block\nsays NOT READ YET while any mode is unconverged.\n\n**Whether it is a joint.** Give `moving` -- the chains that are supposed to move\n-- and the reply gains a `joint` block. It costs a rigid slide of those chains\nalong the axis and a rigid turn of them about it, and `slide_over_turn` is the\nratio: well under 1 is prismatic (it slides -- a piston), well over 1 is\nrevolute (it turns -- a bearing), and near 1 means neither and the part is just\nloosely in contact. For `moving` that is whole chains the axis is the assembly's\nmeasured symmetry axis. For a stretch of one chain there is no symmetry to\nmeasure, so the axis is FITTED: the hinge axis of the mode in which that part\nturns most like a rigid body, with which mode and how well said in `axis.source`\n-- or pass `axis` to measure about another. When no mode's hinge axis describes\nthat part's motion above chance (a cosine under 0.1) nothing is fitted, and the\nreply says that instead of reading a verdict off a noise axis. `slide_overlap` and `turn_overlap` say how much of each\nmotion the modes account for: near 1 means the structure's own cheapest motion\nis the one you asked about, which is what a designed joint looks like.\n\nUse it **before** committing a GPU to anything. A scaffold whose softest modes\npivot in the wrong place is a scaffold to fix now rather than after a fold\ncheck. And use it on a design that came back, where it answers a question\n`scan_landscape` cannot: that scan holds both parts rigid, so it can say an\norientation is blocked and cannot say the part bends out of the way instead.\n\nWhat it is not: a force field. The eigenvalues are in units of an unset spring\nconstant, so they are *ratios* -- `stiffness_vs_softest` is the readable one --\nand never energies, frequencies in wavenumbers, or anything comparable with a\nmeasurement. Check `unconverged`: a mode listed there was not resolved by the\nsubspace and its numbers mean nothing; raise `iterations` or ask for fewer\nmodes.",
+      "description": "Which way a structure bends most easily, where it hinges, and whether the joint you think you built is the joint you built. An elastic network over the Ca atoms (equal springs within `cutoff`, 15 A): seconds, no GPU, no money. Call it before committing a GPU, and on a design that came back (`scan_landscape` holds both parts rigid and cannot see a bend).\n\nRead `collectivity` first (near 0 = a loop flapping, not a mechanism). For a collective mode `hinges` are the pivot; `moves_most`, `per_chain`; `pivot_centroid` and `hinge_axis` (`explained` says whether the mode is a rotation there). `parts` (selections) adds `per_part`. `hinge: {fixed, moving, pivot}` asks whether two lobes of ONE chain hinge about a place you name (never cut the chain): per mode `turn` (`direction`, `point`, `pitch`, `kind`) is the axis for a `group_rotation` potential; read `requested.best_mode_overlap` and `reads_as`, never `requested.overlap`; give `axis` to test a design against its intended hinge. `moving` (chains or a selection) adds `joint`: `slide_over_turn` well under 1 = prismatic, well over 1 = revolute, near 1 = neither.\nCheck `converged` and `unconverged` first (raise `iterations`, 140 for calmodulin). Not a force field: eigenvalues are ratios (`stiffness_vs_softest`), never energies.\n\nPlaybook `bend-and-joint-check`; every field and its caveat: `tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2519,7 +2844,7 @@
     },
     {
       "name": "merge_structures",
-      "description": "Put several workspace files into ONE file, each placed where you say.\n\nThis is the step that assembles a machine out of parts designed separately.\nEverything else here moves chains around inside a file that already holds them:\n`place` arranges what is there, `make_ring` repeats one subunit. Neither can\nput an axle designed in one run through a ring designed in another, and until\nnow nothing could -- a component-by-component build had no way to become an\nassembly.\n\nEach part names a `file`, optionally which `chains` of it to take, and how to\nput it: `turn` degrees about the axis, `rise` angstroms along it, `shift` for\nan explicit translation, and `copies` to write it several times arranged round\nthe axis (the same arrangement make_ring makes, so one part of a merge can be a\nring without building it separately). The axis defaults to z through the\norigin; give `axis` per part to use another.\n\n`as_chain` writes the part as ONE chain of that letter instead of keeping its\nown chains. Two lobes designed apart are two chains in a merged file, and a\nlinker cannot be diffused between two chains: give both `as_chain: \"A\"` and they\nbecome one chain, numbered so nothing repeats and with room between them --\n`A1-74` and `A101-166` -- so a contig like `A1-74/12-12/A101-166` builds a\n12-residue linker between them. Parts that share a chain must be next to each\nother in `parts`. The reply's `chains` gives the numbers each has.\n\nCoordinates, sequences and atoms are kept exactly as they are -- nothing is\ndocked and no interface is designed. The reply says which chain ids each part\nended up with, because every later call names them, and carries the clash count\nso you can tell an assembly from an interpenetration.",
+      "description": "Put several workspace files into ONE file, each placed where you say: how a machine is assembled from parts designed separately (an axle from one run, a ring from another). `parts`: each `{file, chains, turn, rise, shift, copies, axis, as_chain}`: `turn` degrees about the axis, `rise` and `shift` translations, `copies` written several times round the axis. The reply gives the chain ids each part ended up with (every later call names them) and the clash count.\n`as_chain: \"A\"` writes parts as ONE chain (two lobes for `link_lobes` or a linker diffusion): renumbered from 1, the next part at the next hundred; `linker_contig_example` gives the contig. Arrangement only: nothing docked, no interface designed until `fold_design`, nothing known about the site until `score_site`.\n\nPlaybook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2597,7 +2922,7 @@
     },
     {
       "name": "link_lobes",
-      "description": "Join two lobes with a linker diffused between them, and get ONE chain back.\n\nTwo domains designed apart, placed where they belong, are two chains, and a\nchain is the one thing RFdiffusion cannot diffuse between: it builds an output\nchain from one input chain. This writes both lobes as one chain, measures the\ngap, writes the contig, and runs the job. What comes back is a single\ncontinuous chain -- the first lobe, the linker, the second lobe -- with both\nlobes exactly as they went in, every atom, side chains included, and nothing\nmoved.\n\n`lobes` is the two, in the order the chain runs: the first lobe's LAST residue\nis joined to the second's FIRST. To join the other ends, put them the other way\nround. Each is one chain of a file (`chains`, when the file has several -- two\nplaced lobes in one file are just `chains: \"A\"` and `chains: \"B\"`). `attach` is\nthe residue the linker joins and is there to be checked: it must be the end\nbeing joined, because a linker is drawn from the end of a chain and this does\nnot cut a lobe. If it is not, the reply says what would have to go. Lobes sit\nwhere their files have them; `turn`, `rise`, `shift` and `axis` place one the way\nmerge_structures does.\n\nTHE NUMBERS. Consecutive alpha carbons are at most 3.8 A apart, so n linker\nresidues cannot span more than (n + 1) x 3.8 A however they fold. The reply's\n`gap` is the distance, that reach, and the shortest `length` that can span it; a\nshorter one is refused with those numbers before anything is run. Leave `length`\nout and it is chosen so the linker spans at most 80% of its reach -- a number from\nthe geometry, not a measured optimum, and `gap.tight` says when a length you asked\nfor needs a chain that is all but straight.\n\nSTABLE NUMBERING. The room between the lobes is exactly the linker, so the design\ncomes back under the numbers it was sent under: lobe one A1-74, linker A75-86,\nlobe two A87-152, in `numbering`. Each lobe's `offset` turns a number in its own\nfile into the one it has here. One length per job -- for several, submit several;\n`num_designs` gives different linkers of the same length.\n\nComing back: `wait_for`, then `assemble_complex` on the job for the whole chain\nas a workspace file, or `save_result`. Each design's `metrics` has `held` (where\neach lobe came from and where it is) and `built` (the linker). Ligands and ions\nin a lobe are not carried: RFdiffusion holds protein only, and `not_carried` lists\nthem.\n\n`dry_run: true` does everything but the job: it writes the lobes file and\nreturns the gap, the contig and the numbering, free, so the lobes can be measured\n(`measure_structure` with `split` and `against`) and the length chosen before a\ncard is booked. Otherwise this is a GPU job and needs approval.",
+      "description": "Join two lobes with a linker diffused between them and get ONE chain back (RFdiffusion builds an output chain from one input chain, so two placed chains cannot be diffused between). Both lobes come back exactly as they went in, every atom, nothing moved. A GPU job needing approval, unless `dry_run: true` (free: writes the lobes file, returns `gap`, the contig and the numbering).\n\n`lobes`: two entries in the order the chain runs (the first's LAST residue joins the second's FIRST), each `{file, chains, attach, turn, rise, shift, axis}`; `attach` is checked, not chosen, and must be a chain end. `length` (the linker): a value under the shortest that can span the gap (n residues reach at most (n+1) x 3.8 A) is refused with the numbers; left out it is the shortest spanning at most 80% of its reach: a number from geometry, not a measured optimum. `num_designs`, `seed`, `options`, `runner`, `name`.\nNumbering is kept (lobe one, linker, lobe two); `numbering` and each lobe's `offset` convert a number from its own file. A ligand or ion in a lobe is not carried (`not_carried`). Then `fold_design` designs only the linker (lobes held): a linker that came back is a backbone, not shown to fold or to hold the lobes in place.\n\nPlaybook `place-and-assemble-parts`; the former full manual: `tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2697,7 +3022,7 @@
     },
     {
       "name": "scan_landscape",
-      "description": "Turn one part of an assembly against the other through a full revolution\nand score every step: the energy landscape of a rotation. Returns a scan id --\nuse wait_for, then scan_status for the curve and its descriptors (barrier,\nminima, period). This is what says whether a designed motor has a direction and\na stepping pattern, or is just two parts that touch. Minutes of CPU on this\nmachine; no GPU and no money.\n\nIt scans the axis as well as the angle: give `rise_min`, `rise_max` and\n`rise_step` and every (angle, rise) pair is scored, which is the surface a\nrotor that also translates moves on. Do give it for anything that is meant to\nslide rather than only turn -- a piston, a sleeve, a telescoping strut. The\nslide is the only coordinate those have, and without a rise sweep the reply has\nno axial force, no axial stiffness and no travel in it, which is to say nothing\nabout the mechanism you asked about.\n\n`backend` decides what the number means. `geometric` is packing and always\nworks. `rosetta` is an interface energy in REU and needs PyRosetta, which\n`landscape_backends` will tell you about -- it is a free non-commercial\ndownload, installed with `python3 -m proteincad.landscape setup-rosetta`. With\nrosetta you can add `repack: true`, which rebuilds the side chains at every\npoint; that is what makes the result an energy comparable with a published\nddG rather than another reading of the steric wall, and it is why it costs\n10-60 s per point instead of under one. A geometric scan cannot establish\nrotational dynamics on its own, and should not be described as if it had.",
+      "description": "Turn one part of an assembly against the other through a full\nrevolution and score every step: the energy landscape of a rotation. Returns a\nscan id -- use wait_for, then scan_status for the curve and its descriptors\n(barrier, minima, period). This is what says whether a designed motor has a\ndirection and a stepping pattern, or is just two parts that touch. Minutes of\nCPU; no GPU and no money.\n\nIt scans the axis as well as the angle: give `rise_min`, `rise_max` and\n`rise_step` and every (angle, rise) pair is scored. Do give them for anything\nmeant to slide rather than only turn -- a piston, a sleeve, a telescoping strut\n-- because the slide is the only coordinate those have, and without a rise sweep\nthe reply has no axial force, no axial stiffness and no travel in it.\n\n`backend` decides what the number means. `geometric` is packing and always\nworks; `rosetta` is an interface energy in REU and needs PyRosetta\n(`landscape_backends` says how). A geometric scan cannot establish rotational\ndynamics on its own and should not be described as if it had. Full manual\n`tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2768,7 +3093,7 @@
     },
     {
       "name": "scan_status",
-      "description": "A landscape scan: progress while it runs, and when it is done the curve\nplus the two readings of it. Ask for `points` only if you need the raw curve;\nthese two blocks are the answer.\n\n`descriptors` is the shape of the curve: where the minima are, how deep, the\nbarrier out of each one, the period, whether that period matches the symmetry,\nand `asymmetry` -- forward barrier against reverse, which is what makes a\nlandscape a ratchet rather than a bearing.\n\n`mechanics` is the same curve differentiated, and it is what a mechanism is\nspecified in:\n\n    peak_torque        minus the steepest slope, and the angle it is at\n    stroke             degrees from one deep well to the next: the step size\n    steps_per_turn     how many of those a revolution has\n    work_per_step      what it costs to leave a well -- the minimum any fuel\n                       driving this has to deliver per step\n    mean_stiffness     curvature at the bottom of a well: the torsional spring\n    axial              the same three along the axis instead of about it --\n                       force_peak, stiffness and travel, in Angstroms. Only\n                       present if the scan was given a rise range. This is the\n                       block a piston or a sleeve is judged on.\n    physical           the same numbers in pN nm and pN, and null unless the\n                       scan was scored in kcal/mol\n\nRead `unit` before quoting any of it. A geometric scan is in arbitrary units,\nwhere ratios between orientations of one design are real and the absolute\nnumbers are not -- so \"deep wells 45 degrees apart, three times stiffer than\nthe shallow ones\" is supportable and \"12 pN nm of torque\" is not. `physical` is\nnull exactly when you must not make that second claim. Every number is also a\nrigid-body derivative: nothing repacked, so stiffnesses and barriers are upper\nbounds.\n\nWhen `complete` is false, `why` says what was missing -- usually that the scan\nhas not finished, so the angles are not yet an even grid to differentiate on.\nWait for it rather than reporting the shape without the slope.",
+      "description": "A landscape scan: progress while it runs and, when done, the curve plus its two readings (ask for `points` only for the raw curve). `descriptors` = the shape: minima, depth, the barrier out of each, `period` against `expected_period`, `period_matches_symmetry`, `clash_free_fraction`, `asymmetry` (forward against reverse barrier: a ratchet against a bearing). `mechanics` = the same curve differentiated: `peak_torque`, `stroke`, `steps_per_turn`, `work_per_step`, stiffness, and with a swept rise an axial force and a travel. Units are a.u.: compare within one design only, never as pN.\nEvery stiffness and barrier is a rigid-body upper bound; a geometric scan shows packing wells, not a driven turn, a direction or a torque. Check `placeholder_input` on every reply.\n\nPlaybook `rotary-motor-axle-ring`; the former full manual: `tool-manuals-motion-reference`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2811,8 +3136,10 @@
               "finding",
               "decision",
               "dead-end",
-              "note"
-            ]
+              "note",
+              "gap"
+            ],
+            "description": "`gap` is a tool or argument you needed and did not have, written so the person can hand it on as it stands: see the report-a-tool-gap playbook."
           }
         },
         "required": [
@@ -2832,6 +3159,32 @@
             "description": "An earlier campaign: its id (or the start of it), or a few words of its title. `list_campaigns` finds it. Leave out for this campaign's own record"
           }
         }
+      },
+      "cost": "none"
+    },
+    {
+      "name": "list_skills",
+      "description": "The playbooks there are: procedures that worked on earlier campaigns, each\nwith the goals it is for and the tools it uses. Free. The ones that match the goal\nat the start are already loaded for you; this is for when the work turns into\nsomething else half way (a ring that needs a hinge, a design that needs checking).",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "cost": "none"
+    },
+    {
+      "name": "load_skill",
+      "description": "Load one playbook, by name from `list_skills`: the tools in order, what to read\nin each answer, what to do when a gate fails, and which campaign it was learned\nfrom. Free. Load it before the first design call of a kind of work, not after the\nfirst failure -- the failures are why it was written.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The playbook's name, as `list_skills` gives it"
+          }
+        },
+        "required": [
+          "name"
+        ]
       },
       "cost": "none"
     }

@@ -1,0 +1,27 @@
+---
+name: stall-recovery-and-unattended
+description: A campaign about to stop or stopped: a refused preflight, a prose-only turn with budget left, a long job, a call with no answer, a resume, a person who has left. Try the sibling route, resume from the record.
+triggers: ["keep working", "leave my laptop", "while i am away", overnight, "resume the campaign", "where we left off", "pick up where", "ran out of turns", "waiting for me", "no response", "continue the campaign", "without me"]
+uses_tools: [list_jobs, job_status, wait_for, cancel_job, read_record, list_library, record_note, save_result, rfd3_guide, build_spec, gpu_status, submit_design, load_skill]
+evidence: [web/agent-instructions.md WORKING A PROBLEM, WHEN THE ROUTE IS BLOCKED and STOP CHECK, docs/prompting-bob.md 3.3 and section 4, owner chat 2026-10-18, owner chat 2026-12-01, owner chat 2026-12-17, owner chat 2026-12-18, campaign 30 Nov, "owner chat 2026-12-20 (no per-person GPU cap on the owner account: the agent is the cap)"]
+min_hits: 1
+---
+WHEN. A preflight or job just refused; you are about to write a turn with no tool call and no hand-over; a job will run for minutes; a tool call has no answer; the campaign is reopened or continued; the person is away. At each stop in the record the owner supplied the next idea ("use enzyme, not motif"; "build it by construction") when you held the tools for it.
+
+STEPS
+1. A refusal is a routing signal, not an end. Read it as data, re-read it for the one field you got wrong, then try the SIBLING route before you report. RFdiffusion3 `ligand` refused because a donor is protein: `enzyme` or `motif` with the ion as the ligand (`rfd3_guide` for the recipe, `build_spec` to check `model_input`). Say the change in one line in the report; do not ask. If the cause is deployment (weights, image), the sibling may share it: check `gpu_status` first and load preflight-and-triage via `load_skill`; do not pay a job to find out.
+2. Before any turn that ends in prose, test it. Is the goal met, with the deliverable saved by `save_result` and every number from a tool result? Or is the one thing left the person's alone? If neither, you are not finished: do the STOP CHECK now (name what stopped you; wall or one wrong field; list three untried routes; take the best with a tool call). After six or more calls the harness sends the same check, twice at most; do it first.
+3. Long jobs. `submit_design` returns at once. `wait_for` with a long `seconds` (900 is the most) rather than `job_status` in a loop: each poll is a turn. While it runs, do the free work that does not depend on it (`build_spec` of the next stage). Read `seconds_per_step` and `projected_total` in the reply: past the time limit, `cancel_job` and resubmit smaller at once. `list_jobs` once shows everything in flight. If `stage` and progress have not moved well past the estimate say what it waits on and the one action the person has, rather than waiting on.
+4. A call with no answer (a call without a result, or `interrupted` in the reply): do not assume it ran or did not. Read first, free: `list_jobs` (newest first) for a job that call may have made, `read_record`, `job_status`. Repeat only what is verifiably absent; a second `submit_design` after a lost reply is how a duplicate paid job happens.
+5. Resume. `read_record` first (goal, spend, notes, jobs, results), then `list_jobs` for what finished while away, then `list_library` to confirm the files you will build on still exist. Write one `record_note` kind plan: last gate passed, next step. Continue from that gate, not from scratch; do not redo a recorded dead end. Missing files: say which, rebuild only those.
+6. Person away. When the approval box is ticked do not ask again: spending is already behind the gate, and a prose question on top is a second veto they did not ask for. When one approval is pending, do everything around it first. Never end a turn asking for a file: `list_library`. When turns or jobs run low (the budget is shown each turn), write the next steps in `record_note` kind plan before they run out, so a resume starts from a plan.
+7. An earlier campaign the person says is still running: read only (`read_record` with `campaign`, `list_jobs`, `job_status`). No submit, no cancel.
+
+A STOP IS RIGHT ONLY WHEN
+- the goal is met and saved, with its numbers; or
+- the decision is the person's alone: the goal or a gate, spending past the budget, a fork the goal does not settle. ONE message: the decision, your recommendation, and what you will do if they do not answer. The default is your recommended route, never "I will leave it here"; or
+- a deployment fault only they can fix, after all the free work is done (hand-over format in preflight-and-triage); or
+- the budget is spent: say what remains and what you would do next.
+UNATTENDED IS WHERE THE BRAKE MATTERS MOST. Nobody is clicking approve, auto-approve may be on and the owner's account has no daily cap, so the campaign's `gpu_jobs` budget is the only thing between this loop and the bill. One job in flight at a time. `read_record` before every submit, because a woken or resumed campaign forgets what it sent. Never raise the budget yourself. At the budget, stop with the hand-over above, however good the next idea is.
+
+Every stop reports what was asked, what you tried and why each route failed (quote the errors), what is unmeasured, what would change it. Never lower a gate or fall back to mock to keep going.

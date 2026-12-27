@@ -47,20 +47,42 @@ export const CA_BOND = 3.8;
  * that is supposed to hold still. Default is every paired residue, which is the
  * right answer when the whole thing is one rigid body moving and the wrong one
  * for a switch: give it the core.
+ *
+ * `pairs` is a residue-index pairing made elsewhere -- `matchChains` in align.js
+ * returns one from a sequence alignment. Given it, the chain-and-number index is
+ * skipped and those pairs are used instead; `paired_by` says which was used.
  */
 export function pairStructures(from, to, options = {}) {
-  const { on = null } = options;
+  const { on = null, pairs = null } = options;
+
+  // A pairing made elsewhere. `matchChains` in align.js aligns the two
+  // sequences and returns one, which is the only way to pair two entries out of
+  // the PDB: they rarely agree on numbering and the index below would pair
+  // almost nothing. Everything after the lookup is the same either way, and a
+  // `from` residue absent from `pairs` is unpaired exactly as one missing from
+  // the index is.
+  const given = pairs ? new Map() : null;
+  if (given) {
+    for (const pair of pairs) {
+      if (!pair) continue;
+      const [i, j] = pair;
+      if (from.residues[i] === undefined || to.residues[j] === undefined) continue;
+      given.set(i, j);
+    }
+  }
 
   // Residues keyed by chain and number. Not by name as well: a switch's two
   // states may be the same backbone with different sequences on it, and
   // refusing to pair those would refuse the commonest case. The mismatch is
   // counted instead.
   const index = new Map();
-  for (let i = 0; i < to.residues.length; i++) {
-    const res = to.residues[i];
-    if (res.kind === Kind.WATER) continue;
-    const chain = to.chains[res.chainIndex];
-    index.set(`${chain ? chain.id : '?'}|${res.seq}`, i);
+  if (!given) {
+    for (let i = 0; i < to.residues.length; i++) {
+      const res = to.residues[i];
+      if (res.kind === Kind.WATER) continue;
+      const chain = to.chains[res.chainIndex];
+      index.set(`${chain ? chain.id : '?'}|${res.seq}`, i);
+    }
   }
 
   const fromAtoms = [];
@@ -75,7 +97,7 @@ export function pairStructures(from, to, options = {}) {
     if (res.kind === Kind.WATER) continue;
     const chain = from.chains[res.chainIndex];
     const label = `${chain ? chain.id : '?'}${res.seq}`;
-    const partnerIndex = index.get(`${chain ? chain.id : '?'}|${res.seq}`);
+    const partnerIndex = given ? given.get(i) : index.get(`${chain ? chain.id : '?'}|${res.seq}`);
     if (partnerIndex === undefined) { unpairedFrom.push(label); continue; }
     const partner = to.residues[partnerIndex];
     pairedTo.add(partnerIndex);
@@ -112,6 +134,13 @@ export function pairStructures(from, to, options = {}) {
   }
 
   if (fromAtoms.length < 3) {
+    if (given) {
+      throw new MorphError('these two structures share fewer than three atoms across the '
+        + `${given.size} residue pairs they were given, so there is nothing to morph between. `
+        + 'The pairing came from a sequence alignment, so the chains do line up -- what is '
+        + 'missing is coordinates. Check that the aligned residues have backbone atoms in both '
+        + 'files.');
+    }
     throw new MorphError('these two structures share fewer than three atoms with the same '
       + 'chain, residue number and atom name, so there is nothing to morph between. They '
       + 'are either different molecules or numbered differently -- check the chain ids and '
@@ -167,6 +196,7 @@ export function pairStructures(from, to, options = {}) {
     transform,
     paired_residues: residues.length,
     paired_atoms: fromAtoms.length,
+    paired_by: given ? 'sequence' : 'number',
     renamed,
     unpaired: {
       from: unpairedFrom.slice(0, 40),

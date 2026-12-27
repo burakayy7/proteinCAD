@@ -164,12 +164,33 @@ if command -v python3 >/dev/null 2>&1; then
     fail "agent-tools.json is out of date with proteincad/agent_tools.py"
     fail "  run: python3 tools/export_agent_tools.py"
   fi
+  # The playbooks the agent loads on demand. The page reads skills/index.json to
+  # match a goal and to list them; an index older than the folders is a page that
+  # offers playbooks that are not there, or leaves out ones that are. Absent
+  # skills are fine -- the page degrades to none -- a stale or broken set is not.
+  if [ -d "$APP/skills" ]; then
+    if python3 "$HERE/tools/export_skills.py" --check >/dev/null 2>&1; then
+      pass "skills/index.json matches web/skills/*/SKILL.md, and they lint"
+    else
+      fail "web/skills is out of date or has a problem"
+      fail "  run: python3 tools/export_skills.py     (it says what is wrong)"
+    fi
+  fi
 fi
 
 # --- the app's own tests, the fast half (the Python side is not shipped) -----
 if command -v node >/dev/null 2>&1; then
-  for suite in check.mjs check_agent.mjs; do
-    if node "$HERE/tools/$suite" >/dev/null 2>&1; then
+  # check_known_shifts.mjs and validate_shifts.mjs are NOT here: both need
+  # deposited structures in data/cache, which is not in the repository, so on a
+  # fresh checkout they would skip rather than check and a skip that reads as a
+  # pass is worse than no line at all. Run them by hand after a change to the
+  # two-state code; docs/conformational-shift.md says what they measure.
+  for suite in check.mjs check_agent.mjs check_mutate.mjs check_shift.mjs check_mutate_ui.mjs \
+               check_align.mjs check_domains.mjs check_transition.mjs check_knownstates.mjs \
+               check_shift_ui.mjs; do
+    if [ ! -f "$HERE/tools/$suite" ]; then
+      fail "tools/$suite is missing from this checkout"
+    elif node "$HERE/tools/$suite" >/dev/null 2>&1; then
       pass "node tools/$suite"
     else
       fail "node tools/$suite fails — run it to see why"

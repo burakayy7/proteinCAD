@@ -340,3 +340,62 @@ def merge(parts: list) -> dict:
 def link_lobes(lobes: list, *, length=None) -> dict:
     """Two lobes as one chain with room for a linker, and whether the linker can reach."""
     return call("link_lobes", lobes=lobes, length=length)
+
+
+# --------------------------------------------- known conformational shifts
+#
+# The geometry of these three lives in `web/src/agent/core.js` and is NOT
+# ported here. `web/src/core/modes.js` says why in its own header and it holds
+# for every module under core/: a second implementation would be a second set
+# of answers to "how far did the lid turn", and the two would drift the first
+# time either was fixed. So the sequence alignment, the domain finding and the
+# screw path run in node, once, for both agents.
+#
+# What the core cannot do is reach the network, so the curated table and the
+# RCSB sequence search arrive already answered -- the same arrangement
+# `stereochemistry` uses for the backends it cannot run.
+
+
+def other_states(*, pdb_id: str = "", known=None, searched=None, search=None) -> dict:
+    """What else this protein has been caught in: the curated table, then the PDB.
+
+    `known` is the parsed `web/data/known-states.json`, read off disk by the
+    caller; `searched` is the RCSB sequence search's rows, in the shape
+    `web/src/io/partners.js` returns them; `search` says what happened to that
+    search ('done', 'not asked', or the sentence that explains why not).
+    """
+    request: dict = {"id": pdb_id}
+    if known is not None:
+        request["known"] = known
+    if searched is not None:
+        request["searched"] = searched
+    if search:
+        request["search"] = search
+    return call("other_states", **request)
+
+
+def conformational_shift(from_text: str, to_text: str, *, from_name: str = "from.pdb",
+                         to_name: str = "to.pdb", hold_still=None, chains=None,
+                         pair_by=None, domains=None) -> dict:
+    """Two states of one protein: how they paired, what moved, and how good the path is."""
+    request: dict = {"from": {"text": from_text, "name": from_name},
+                     "to": {"text": to_text, "name": to_name}}
+    for key, value in (("hold_still", hold_still), ("chains", chains),
+                       ("pair_by", pair_by), ("domains", domains)):
+        if value not in (None, ""):
+            request[key] = value
+    return call("conformational_shift", **request)
+
+
+def shift_frame(from_text: str, to_text: str, *, fraction: float, from_name: str = "from.pdb",
+                to_name: str = "to.pdb", hold_still=None, chains=None, pair_by=None,
+                method=None, domains=None) -> dict:
+    """One intermediate frame of the path, as a structure file's text."""
+    request: dict = {"from": {"text": from_text, "name": from_name},
+                     "to": {"text": to_text, "name": to_name},
+                     "fraction": fraction}
+    for key, value in (("hold_still", hold_still), ("chains", chains),
+                       ("pair_by", pair_by), ("method", method), ("domains", domains)):
+        if value not in (None, ""):
+            request[key] = value
+    return call("shift_frame", **request)

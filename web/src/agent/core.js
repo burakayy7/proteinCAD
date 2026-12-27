@@ -41,6 +41,16 @@ import {
   motionOfNodes, overlapWith, relativeMotion, rigidBasis, rigidFit, withoutRigid,
 } from '../core/modes.js';
 import { MorphError, lobes, pairStructures, rigidPart, strain, tmScore } from '../core/morph.js';
+// The known-conformational-shift half: pair two deposits by sequence, find the
+// rigid parts instead of being told them, and carry each along its own screw
+// axis. One implementation for both agents, as everything else here is.
+import { AlignError, matchChains, representativeChains } from '../core/align.js';
+import { DomainError, findDomains } from '../core/domains.js';
+import {
+  TransitionError, buildTransition, compareMethods, frameAt, transitionQuality,
+} from '../core/transition.js';
+import { describeKnown, knownPartners, listKnown, normalizeId } from '../core/knownstates.js';
+import { describePartners } from '../io/partners.js';
 import { chainIdsFor, writePDB } from '../io/write.js';
 import { ELEMENT_H, elementSymbol } from '../core/elements.js';
 import { DensityMap } from '../core/density.js';
@@ -83,7 +93,8 @@ function siteResidues(structure, site) {
     mask = select(structure, String(site));
   } catch (error) {
     if (error instanceof SelectionError) {
-      throw new Fault(`that site expression does not parse: ${error.message}`);
+      const shown = String(site).length > 160 ? `${String(site).slice(0, 160)}...` : String(site);
+      throw new Fault(`that site expression does not parse: ${error.message} (the expression was: ${shown})`);
     }
     throw error;
   }
@@ -4395,6 +4406,12 @@ function backendsNotAsked() {
         + 'all there is.',
       how_to_install: 'the Richardson lab\'s `reduce` and `probe`, on PATH, and then the '
         + 'server agent rather than the page' },
+    { id: 'cctbx', label: 'MolProbity geometry (cctbx: Ramachandran, rotamer, C-beta, bond/angle RMSZ)',
+      available: false,
+      why: 'not asked here, for the same reason: cctbx is a Python library in its own venv '
+        + 'and the page has no Python.',
+      how_to_install: 'sh tools/cctbx_validate/install.sh, and then the server agent rather '
+        + 'than the page' },
     { id: 'rosetta', label: 'Rosetta interface energy and buried unsats (PyRosetta)',
       available: false,
       why: 'not asked here, for the same reason. PyRosetta is a Python library and the page '
@@ -4550,14 +4567,41 @@ ACTIONS.stereochemistry = (request) => {
   }
 
   reply.verdict = verdictForStereochemistry(reply, threaded, oneResidueType);
+  // Only the server can run `reduce` and `probe`; the page never has this row answered.
+  const probeAnswered = reply.backends.some((row) => row.id === 'probe'
+    && typeof row.clashscore === 'number');
+  const cctbxAnswered = reply.backends.some((row) => row.id === 'cctbx' && row.ran === true
+    && row.ramachandran);
   reply.not_computed = [
-    'NO CLASHSCORE, no Ramachandran outlier percentage, no rotamer outlier percentage, and '
-      + 'no MolProbity score. Those are definitions that come with reference data and with '
-      + 'hydrogens, and this build has neither. What is above is the geometry they are '
-      + 'computed FROM, which is a different thing and is labelled as one.',
-    'No hydrogens. Nothing here places them, so every overlap is a heavy-atom overlap and '
-      + 'every hydrogen bond is a heavy-atom distance. The clashes a real clashscore is '
-      + 'mostly made of -- hydrogen against hydrogen -- cannot appear in this reply at all.',
+    probeAnswered && cctbxAnswered
+      ? 'The clashscore (`probe`) and the Ramachandran, rotamer and C-beta outlier percentages '
+        + 'and bond/angle RMSZ (`cctbx`) are the ones in `backends`, not anything above; the '
+        + 'overall MolProbity score is there too, as mmtbx\'s formula over those three. All of '
+        + 'it was checked against wwPDB on deposited X-ray structures only. STILL none: ligand '
+        + 'geometry, a density fit, and any verdict on a designed or predicted structure, where '
+        + 'nothing was compared. What is above is the geometry they are computed FROM.'
+      : cctbxAnswered
+        ? 'The Ramachandran, rotamer and C-beta outlier percentages and bond/angle RMSZ are the '
+          + 'ones in `backends` (`cctbx`), not anything above. STILL no clashscore (`probe` is '
+          + 'not installed) and so no MolProbity score. What is above is the geometry they are '
+          + 'computed FROM.'
+        : probeAnswered
+          ? 'The clashscore is the one in `backends` (`probe`, after `reduce` placed hydrogens), '
+            + 'not anything above. STILL no Ramachandran outlier percentage, no rotamer outlier '
+            + 'percentage and no MolProbity score: those need the `cctbx` row, which did not '
+            + 'answer (`backends` says why). What is above is the geometry they are computed '
+            + 'FROM.'
+          : 'NO CLASHSCORE, no Ramachandran outlier percentage, no rotamer outlier percentage, '
+            + 'and no MolProbity score. Those are definitions that come with reference data and '
+            + 'with hydrogens, and nothing here answered. What is above is the geometry they are '
+            + 'computed FROM, which is a different thing and is labelled as one.',
+    probeAnswered
+      ? 'No hydrogens in anything above: every overlap listed here is a heavy-atom overlap and '
+        + 'every hydrogen bond a heavy-atom distance. The hydrogens `reduce` placed live '
+        + 'inside the `probe` row\'s clashscore and are not in these lists.'
+      : 'No hydrogens. Nothing here places them, so every overlap is a heavy-atom overlap and '
+        + 'every hydrogen bond is a heavy-atom distance. The clashes a real clashscore is '
+        + 'mostly made of -- hydrogen against hydrogen -- cannot appear in this reply at all.',
     'No energy, and so no strain in kcal/mol. A twisted peptide and an eclipsed chi1 are '
       + 'geometry; what they cost is a force field, and there is none here unless PyRosetta '
       + 'is installed, which `backends` reports.',
@@ -4617,6 +4661,25 @@ function verdictForStereochemistry(reply, threaded, oneResidueType) {
         ? ` ${unsat.at_the_interface.unsatisfied_there} of them are buried by the closure `
           + 'itself, which is the half of this a reviewer asks about.'
         : ''));
+  }
+  const cctbx = reply.backends.find((row) => row.id === 'cctbx' && row.ran === true
+    && row.ramachandran);
+  if (cctbx) {
+    const rama = cctbx.ramachandran;
+    const rota = cctbx.rotamer;
+    const cb = cctbx.cbeta;
+    const part = [];
+    if (typeof rama.n_outliers === 'number') {
+      part.push(`${rama.n_outliers} Ramachandran outlier(s) (${rama.percent_outliers}%)`);
+    }
+    if (rota && rota.status === 'ok') part.push(`${rota.percent_outliers}% rotamer outliers`);
+    if (cb && cb.status === 'ok') part.push(`${cb.n_outliers} C-beta deviation(s) over 0.25 A`);
+    if (cctbx.bonds && typeof cctbx.bonds.rmsz === 'number') {
+      part.push(`bond RMSZ ${cctbx.bonds.rmsz}, angle RMSZ ${cctbx.angles.rmsz}`);
+    }
+    lines.push(`From \`cctbx\`: ${part.join(', ')}. wwPDB reports the same percentages on its `
+      + 'deposited entries; here the structure is a design or a prediction, which nothing was '
+      + 'compared on.' + (cctbx.warning ? ` ${cctbx.warning}` : ''));
   }
   const asked = reply.backends.filter((row) => row.available).map((row) => row.id);
   lines.push(asked.length
@@ -7713,4 +7776,562 @@ function architectureOf(structure, split, against) {
       + 'other part -- the names `compare_states` gives `architecture`, kept so the two '
       + 'read the same. Polymer atoms only, from this one structure.',
   };
+}
+
+/* ===================================================== a known conformational
+   shift: the other deposited state, and what moved between the two
+
+   `compare_states` is the tool for two files of a DESIGN whose core the caller
+   can name. These three are for two deposits of a REAL protein, where none of
+   that holds: two entries of one enzyme rarely agree on numbering, nobody
+   reading 4AKE knows the core is 1-29+68-117+161-214, and a straight line
+   between two crystal structures takes every atom through a chord instead of an
+   arc. So the residues are paired by sequence, the rigid parts are found rather
+   than given, and each one is carried along its own screw axis.
+
+   docs/conformational-shift.md is the long form, including the part that every
+   reply has to carry: this is an interpolation between two measured endpoints.
+   Not a trajectory, no timescale, no barrier, no order of events. The picture
+   is persuasive and the number alone never carries the caveat, so the caveat is
+   in the reply and not only in the prose.
+
+   Nothing here fetches. The curated table and the sequence search arrive in the
+   request already answered -- the page has `fetch`, the server has `urllib`,
+   and this module has neither -- exactly as `stereochemistry` takes the state
+   of backends it cannot run itself.                                          */
+
+/** Said in every reply of all three tools, because the picture persuades. */
+export const SHIFT_IS_NOT_A_TRAJECTORY =
+  'this is an interpolation between two measured endpoints, with the rigid parts kept rigid. '
+  + 'Every frame between 0 and 1 is a geometric construction. It is NOT a trajectory, a free '
+  + 'energy, a mechanism or a statement that the protein passes through these conformations: '
+  + 'there is no barrier here, no order of events and no timescale. A real transition may go '
+  + 'round another way, pass through an intermediate neither endpoint shows, or need a partial '
+  + 'unfolding, and nothing here would know. Report the angle between the two deposits; do not '
+  + 'report how it opens.';
+
+/** What a curated row says about one state, trimmed to what a model needs. */
+function stateRow(state) {
+  return {
+    pdb_id: normalizeId(state.pdb_id),
+    chain: state.chain || null,
+    label: state.label || '',
+    ligand: state.ligand || null,
+    note: state.note || '',
+  };
+}
+
+/**
+ * What else this protein has been caught in.
+ *
+ * Two answers, in this order: the curated table, which carries the mechanism in
+ * one sentence, the chain to compare and a published number where one is
+ * verified; then every deposited entry of the same sequence, which says only
+ * that it is the same protein. Which of those is a different CONFORMATION is not
+ * known from the sequence -- it takes a pairing and a superposition, which is
+ * `conformational_shift`.
+ *
+ * "There is no other state deposited" is an ANSWER and is said in `answer`,
+ * because a hopeful caller handed an empty list reports nothing at all.
+ */
+ACTIONS.other_states = (request) => {
+  const id = normalizeId(request.id || '');
+  const table = request.known === undefined || request.known === null
+    ? undefined : request.known;
+  const searched = Array.isArray(request.searched) ? request.searched : null;
+  const search = String(request.search || (searched ? 'done' : 'not asked'));
+  if (!id && !searched) {
+    throw new Fault('`other_states` needs the PDB id of the state you have, or the sequence of '
+      + 'a structure to search with. It was given neither.');
+  }
+
+  const curated = knownPartners(id, table).map((row) => ({
+    entry: row.entry.id,
+    protein: row.entry.protein,
+    organism: row.entry.organism || '',
+    mechanism: row.entry.mechanism || '',
+    this_state: stateRow(row.state),
+    partners: row.partners.map(stateRow),
+    hold_still: row.entry.hold_still || null,
+    published: row.entry.published || null,
+    source: row.entry.source || '',
+    summary: describeKnown(row.entry),
+  }));
+
+  const others = (searched || []).filter((hit) => !hit.is_query);
+  const sameSequence = (searched || []).map((hit) => ({
+    ...hit,
+    state: hit.is_query
+      ? 'this is the entry the sequence came from'
+      : 'same sequence, state unknown until paired',
+  }));
+
+  const offered = [];
+  for (const row of curated) {
+    for (const partner of row.partners) offered.push(partner.pdb_id);
+  }
+  for (const hit of others) if (!offered.includes(hit.pdb_id)) offered.push(hit.pdb_id);
+
+  const sentences = [];
+  if (curated.length) {
+    for (const row of curated) {
+      sentences.push(`${row.this_state.pdb_id} is in the curated table as the `
+        + `${row.this_state.label || 'first'} state of ${row.protein}`
+        + `${row.organism ? ` (${row.organism})` : ''}. `
+        + (row.partners.length
+          ? `The other deposited state${row.partners.length > 1 ? 's' : ''}: `
+            + `${row.partners.map((p) => `${p.pdb_id} ${p.label}`
+              + `${p.chain ? ` (chain ${p.chain})` : ''}`).join(', ')}.`
+          : 'The table names no second state for it.')
+        + ` ${row.mechanism}`
+        + (row.published && row.published.value
+          ? ` Published: ${row.published.what} is ${row.published.value}.`
+          : ' No published number is recorded for this pair here.'));
+    }
+  } else if (id) {
+    const counted = listKnown(table).length;
+    sentences.push(`${id} is not one of the ${counted || 'curated'} `
+      + 'proteins in the curated table, which is not a statement about the protein -- the table '
+      + 'is a short list of textbook pairs, not a survey of the PDB.');
+  }
+  if (search === 'not asked') {
+    sentences.push('The RCSB was not searched for other entries of this sequence; ask again with '
+      + '`search: true` to look.');
+  } else if (search !== 'done') {
+    sentences.push(`The RCSB sequence search did not run: ${search}. The curated answer above, `
+      + 'if any, stands on its own.');
+  } else {
+    sentences.push(describePartners(searched, { of: id }));
+  }
+  if (!curated.length && search === 'done' && !others.length) {
+    sentences.push('So: there is no other state deposited that this build can find. That is the '
+      + 'answer, not a failure -- say it rather than reporting nothing.');
+  }
+
+  return {
+    id: id || null,
+    curated,
+    same_sequence: sameSequence,
+    searched: search,
+    offered,
+    answer: sentences.join(' '),
+    next: offered.length
+      ? `\`conformational_shift\` with \`from: "${id || 'the state you have'}"\` and `
+        + `\`to: "${offered[0]}"\` pairs the two and measures what moved. A curated row's `
+        + '`chain` is the chain to compare: pass it as `chains`, because two states are '
+        + 'sometimes two chains of ONE deposit.'
+      : 'Nothing to compare: there is no second state to pass to `conformational_shift`.',
+    not_a_trajectory: SHIFT_IS_NOT_A_TRAJECTORY,
+  };
+};
+
+/**
+ * Pair two states, find the rigid parts, and get a path between them.
+ *
+ * The decisions here are app.js's `setMorph` decisions, in the same order and
+ * for the same reasons, so the agent and the panel cannot report two different
+ * answers for one pair:
+ *
+ *   1. Residues are paired by sequence alignment, with the crystallographic
+ *      copies collapsed (4AKE against 1ANK is 7.2 Å of hinge over one copy and
+ *      22.3 Å of crystal packing over both), unless `chains` names which to
+ *      compare or `pair_by: 'number'` asks for the old path.
+ *   2. What holds still is `hold_still` if it was named, else the largest rigid
+ *      part that was FOUND. The pairing is then superposed again on it, because
+ *      every displacement below is measured in that frame.
+ *   3. Both paths are built -- the screw and the straight line -- so the claim
+ *      that one is better is a difference of two numbers.
+ *
+ * The decomposition is not recomputed after the second superposition: it reads
+ * internal distances and does its own fit on the reference, so no superposition
+ * changes it. Checked, not assumed.
+ */
+function shiftFrom(request) {
+  if (!request.from || !request.to) {
+    throw new Fault('`from` and `to` are the two states, each as a structure');
+  }
+  const from = parse({ structure: request.from });
+  const to = parse({ structure: request.to });
+
+  const want = String(request.pair_by || 'auto');
+  if (want !== 'auto' && want !== 'sequence' && want !== 'number') {
+    throw new Fault(`\`pair_by\` is 'auto' (default), 'sequence' or 'number', not `
+      + `${JSON.stringify(request.pair_by)}`);
+  }
+
+  let only = null;
+  if (request.chains !== undefined && request.chains !== null && request.chains !== '') {
+    if (typeof request.chains !== 'object' || Array.isArray(request.chains)) {
+      throw new Fault('`chains` is `{from: "A", to: "A"}` -- which chain of each state to '
+        + 'compare, not a list');
+    }
+    const a = request.chains.from === undefined || request.chains.from === null
+      ? null : String(request.chains.from).trim();
+    const b = request.chains.to === undefined || request.chains.to === null
+      ? null : String(request.chains.to).trim();
+    if (a || b) only = { from: a || null, to: b || null };
+  }
+
+  let matched = null;
+  let pairs = null;
+  let pairingProblem = '';
+  if (want !== 'number') {
+    try {
+      const all = matchChains(from, to, only ? { only } : {});
+      // Collapsing copies is for two deposits of one molecule. A request that
+      // names the chains has already said which copy it means.
+      const kept = only ? all : representativeChains(from, all);
+      if (kept && kept.pairs && kept.pairs.length) {
+        matched = kept;
+        pairs = kept.pairs;
+      } else {
+        pairingProblem = (kept && kept.note) || 'no chain pair could be aligned';
+      }
+    } catch (error) {
+      if (!(error instanceof AlignError)) throw error;
+      pairingProblem = error.message;
+    }
+    // Asked for by name, so a failure is the answer rather than something to
+    // work around quietly: pairing two states by number when the sequence
+    // alignment was refused is how "it barely moves" gets reported.
+    //
+    // `chains` counts as asking by name. A chain that is not in the file --
+    // `{from: 'Z'}` on a structure with A and B -- otherwise fell through to
+    // the number path, paired all 428 residues of both copies, and left the
+    // reason in a warning under an answer that looked like an answer. A
+    // selection that matches nothing is a mistake to show, not to route round.
+    if (!pairs && (want === 'sequence' || only)) {
+      throw new Fault(only && pairingProblem
+        ? `${pairingProblem} \`chains\` named which chains to compare, so this is refused `
+          + 'rather than paired some other way.'
+        : pairingProblem);
+    }
+  }
+
+  let pairing;
+  try {
+    pairing = pairStructures(from, to, { pairs });
+  } catch (error) {
+    if (!(error instanceof MorphError)) throw error;
+    throw new Fault(pairingProblem
+      ? `${error.message} The sequence alignment was refused first: ${pairingProblem}`
+      : error.message);
+  }
+
+  let decomposition = null;
+  let domainProblem = '';
+  try {
+    decomposition = findDomains(from, to, pairing, request.domains || {});
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    domainProblem = error.message;
+  }
+
+  let held = null;
+  let heldLabel = 'every paired atom';
+  let heldAutomatically = false;
+  if (request.hold_still) {
+    const part = partOf(from, request.hold_still, 'hold_still');
+    held = part.residues;
+    heldLabel = part.label;
+  } else if (decomposition && decomposition.domains.length) {
+    const reference = decomposition.domains.find((d) => d.id === decomposition.reference)
+      || decomposition.domains[0];
+    if (reference && reference.residues.length >= 3) {
+      held = reference.residues;
+      heldLabel = `${reference.name}, found rather than named (${reference.ranges})`;
+      heldAutomatically = true;
+    }
+  }
+  if (held) pairing = pairStructures(from, to, { pairs, on: held });
+
+  return {
+    from,
+    to,
+    matched,
+    pairing,
+    decomposition,
+    held,
+    heldLabel,
+    heldAutomatically,
+    problems: [pairingProblem, domainProblem].filter(Boolean),
+  };
+}
+
+/**
+ * What a copy that rode along does to the path's clash count.
+ *
+ * `transitionQuality` scans the whole frame, and the whole frame includes the
+ * crystallographic copies that were deliberately NOT compared: they ride
+ * rigidly with the reference part, so a lid that swings in the compared copy
+ * swings into a copy that did not move. On 4AKE against 1ANK the worst
+ * overlaps in the midpoint frame are exactly those A-to-B pairs. The number is
+ * still reported -- dropping it would be worse -- but it is an upper bound and
+ * says so, because a few hundred new clashes read as the hinge's own cost is a
+ * claim about the protein that nothing here supports.
+ */
+const CLASHES_INCLUDE_COPIES =
+  'the clash counts reported here are an upper bound: the quality scan covers every atom of the '
+  + 'frame, including the crystallographic copies that were set aside and therefore ride along '
+  + 'rigidly, so a part that swings in the compared copy swings into a copy that did not move. '
+  + 'Those contacts are a property of carrying an uncompared copy, not of the shift. The Calpha '
+  + 'and peptide numbers are unaffected: they are bonds within one chain.';
+
+/** The chain ids a structure has, each once, in file order. */
+function chainIdsIn(structure) {
+  return [...new Set(structure.chains.map((chain) => chain.id))];
+}
+
+/** How the two were paired, as a block both tools return. */
+function pairedBlock(built) {
+  const { matched, pairing } = built;
+  return {
+    residues: pairing.paired_residues,
+    atoms: pairing.paired_atoms,
+    by: pairing.paired_by,
+    identity: matched ? round(matched.identity, 4) : null,
+    chain_pairs: matched
+      ? matched.chains.map((entry) => ({
+        from: entry.from_id,
+        to: entry.to_id,
+        identity: round(entry.identity, 4),
+        aligned: entry.aligned,
+      }))
+      : null,
+    copies_set_aside: matched && matched.copies
+      ? matched.copies.map((entry) => `${entry.from_id}->${entry.to_id}`)
+      : [],
+    unmatched_chains: matched
+      ? { from: matched.unmatched_from || [], to: matched.unmatched_to || [] }
+      : null,
+    // Counts, and a handful of names. The whole list is forty labels of a
+    // crystallographic copy that was deliberately set aside -- noise in a
+    // model's context, and it reads as a failure to pair rather than as a
+    // choice that was made and reported one line above.
+    unpaired_residues: {
+      from_count: pairing.unpaired.from_count,
+      to_count: pairing.unpaired.to_count,
+      from: pairing.unpaired.from.slice(0, 6),
+      to: pairing.unpaired.to.slice(0, 6),
+      why: matched && matched.copies && matched.copies.length
+        ? 'mostly the copy set aside above; the rest are residues one state is missing'
+        : 'residues one state has and the other does not: a disordered loop, a tag, a ligand',
+    },
+    different_residue_names: pairing.renamed,
+    note: matched
+      ? matched.note || 'every chain of the first state was aligned against every chain of the '
+        + 'second and the best-scoring pairs taken.'
+      : 'paired by chain and residue number, which is the old path: two entries of one protein '
+        + 'rarely agree on numbering, so check `residues` above before reading any number below.',
+  };
+}
+
+ACTIONS.conformational_shift = (request) => {
+  const built = shiftFrom(request);
+  const { from, to, pairing, decomposition } = built;
+
+  let path = null;
+  let pathProblem = '';
+  if (decomposition) {
+    try {
+      path = compareMethods(from, to, pairing, decomposition);
+    } catch (error) {
+      if (!(error instanceof TransitionError)) throw error;
+      pathProblem = error.message;
+    }
+  }
+
+  const biggest = decomposition && decomposition.motions.length
+    ? decomposition.motions.reduce((a, b) => (b.displacement > a.displacement ? b : a))
+    : null;
+  const nameOfDomain = (id) => {
+    const found = decomposition.domains.find((d) => d.id === id);
+    return found ? found.name : `domain ${id}`;
+  };
+
+  const verdict = [];
+  if (!decomposition) {
+    verdict.push('No rigid parts could be found, so there is no domain motion to report: '
+      + `${built.problems.join(' ') || 'findDomains refused this pair.'}`);
+  } else if (!decomposition.motions.length) {
+    verdict.push(`One rigid part only (${decomposition.domains.length} domain`
+      + `${decomposition.domains.length === 1 ? '' : 's'}), so these two states differ by a `
+      + 'rigid-body placement or by nothing at all. That is a legitimate answer and not a '
+      + 'failure to find a hinge.');
+  } else {
+    verdict.push(`${nameOfDomain(biggest.domain)} moves most: it is carried through `
+      + `${biggest.rotation}\u00b0 about its own screw axis, with ${biggest.screw} \u00c5 of `
+      + `slide along that axis, and its centre moves ${Math.abs(biggest.closure)} \u00c5 `
+      + `${biggest.closure < 0 ? 'closer to' : 'further from'} ${nameOfDomain(decomposition.reference)}`
+      + `. Its own fit between the two states is ${biggest.fit_rmsd} \u00c5, so it was `
+      + `${biggest.fit_rmsd < 1 ? 'carried rather than reshaped' : 'reshaped as well as carried, '
+        + 'and the single angle is that much of an approximation'}.`);
+    verdict.push(`${decomposition.hinges.length
+      ? `The residues between the parts -- ${decomposition.hinges.map((h) => h.label).join('; ')} -- `
+        + 'are where the chain bends.'
+      : 'No hinge residues: these domains abut directly along the chain, which is a legitimate '
+        + 'answer and not a missing result.'}`);
+  }
+  if (path) verdict.push(path.verdict);
+  if (pathProblem) verdict.push(`No path could be built: ${pathProblem}`);
+  verdict.push('An angle between two deposits is a fact about those two deposits. It is not a '
+    + 'stroke, a step or a rate.');
+
+  return {
+    // Distinct chain ids, not chain entries: a polymer split by its waters is
+    // three entries of chain A and one chain, and a count of entries reads as a
+    // structure with more in it than it has.
+    from: { name: from.name, chains: chainIdsIn(from), residues: from.residues.length },
+    to: { name: to.name, chains: chainIdsIn(to), residues: to.residues.length },
+    paired: pairedBlock(built),
+    held_still: {
+      what: built.heldLabel,
+      residues: built.held ? built.held.length : pairing.paired_residues,
+      found_rather_than_named: built.heldAutomatically,
+      note: built.heldAutomatically
+        ? 'nobody named the part that holds still; the largest rigid part was found and every '
+          + 'displacement below is measured after superposing on it. Name `hold_still` to '
+          + 'measure in some other frame.'
+        : 'displacements below are measured after superposing on this, so they are motion '
+          + 'rather than a difference of frames.',
+    },
+    rmsd_over_held: pairing.rmsd,
+    rmsd_over_all: pairing.rmsd_all,
+    moves_most: pairing.max_displacement,
+    domains: decomposition
+      ? decomposition.domains.map((domain) => ({
+        id: domain.id,
+        name: domain.name,
+        size: domain.size,
+        ranges: domain.ranges,
+        fit_rmsd: domain.fit_rmsd,
+        gyration: domain.gyration,
+        is_reference: domain.id === decomposition.reference,
+      }))
+      : [],
+    reference: decomposition ? decomposition.reference : null,
+    motions: decomposition
+      ? decomposition.motions.map((motion) => ({ ...motion, domain_name: nameOfDomain(motion.domain) }))
+      : [],
+    hinges: decomposition ? decomposition.hinges : [],
+    linker_residues: decomposition ? decomposition.linker.length : 0,
+    unassigned: decomposition ? decomposition.unassigned : null,
+    domain_method: decomposition ? decomposition.method : null,
+    thresholds: decomposition ? decomposition.thresholds : null,
+    warnings: [
+      ...(decomposition ? decomposition.warnings : []),
+      ...built.problems,
+      ...(path && built.matched && built.matched.copies && built.matched.copies.length
+        ? [CLASHES_INCLUDE_COPIES] : []),
+    ],
+    path: path
+      ? { screw: path.screw, linear: path.linear, verdict: path.verdict }
+      : null,
+    verdict: verdict.join(' '),
+    how_to_see_it: 'the viewer draws this pair as a slider with a Play button -- Motion tab, '
+      + '"Conformational shift" -- which is the form a person should be given. `shift_frame` '
+      + 'writes one intermediate frame as a file, for a tool that takes a structure.',
+    not_a_trajectory: SHIFT_IS_NOT_A_TRAJECTORY,
+  };
+};
+
+ACTIONS.shift_frame = (request) => {
+  const fraction = Number(request.fraction);
+  if (!(fraction >= 0 && fraction <= 1)) {
+    throw new Fault('`fraction` is where along the path to write a frame: 0 is the `from` state '
+      + 'as deposited, 1 is the `to` state, 0.5 is the midpoint. It is not a time and not a '
+      + 'reaction coordinate.');
+  }
+  const method = request.method === undefined || request.method === null || request.method === ''
+    ? 'screw' : String(request.method);
+  if (method !== 'screw' && method !== 'linear') {
+    throw new Fault(`\`method\` is 'screw' (default: each rigid part along its own axis) or `
+      + `'linear' (the straight line, for comparison), not ${JSON.stringify(request.method)}`);
+  }
+
+  const built = shiftFrom(request);
+  const { from, to, pairing, decomposition } = built;
+  if (!decomposition) {
+    throw new Fault('no rigid parts could be found in this pair, so there is no path to take a '
+      + `frame from${built.problems.length ? `: ${built.problems.join(' ')}` : ''}. `
+      + '`conformational_shift` reports what it could and could not work out.');
+  }
+
+  let transition;
+  try {
+    transition = buildTransition(from, to, pairing, decomposition, { method });
+  } catch (error) {
+    if (!(error instanceof TransitionError)) throw error;
+    throw new Fault(error.message);
+  }
+  const frame = frameAt(transition, fraction);
+  const quality = transitionQuality(transition, [fraction]);
+
+  // The frame's coordinates, in the structure this request parsed: `parse`
+  // builds a fresh one per call, so nothing the caller holds is written over.
+  from.x.set(frame.x);
+  from.y.set(frame.y);
+  from.z.set(frame.z);
+
+  const title = `proteinCAD conformational shift ${from.name} -> ${to.name} at `
+    + `fraction ${frame.fraction} (${method})`;
+  const pdb = `${remarkLines(`${SHIFT_IS_NOT_A_TRAJECTORY} Endpoints: ${from.name} and `
+    + `${to.name}; fraction ${frame.fraction}; path ${method}.`)}\n`
+    + writePDB([{ structure: from, mask: null, matrix: null }], { title });
+
+  return {
+    pdb,
+    fraction: frame.fraction,
+    method,
+    atoms: transition.atom_count,
+    from: from.name,
+    to: to.name,
+    paired: pairedBlock(built),
+    held_still: built.heldLabel,
+    domains: decomposition.domains.length,
+    quality_at_this_frame: quality,
+    // Every atom of the FROM state is in the file, including anything that was
+    // not compared: a crystallographic copy set aside, a ligand, the waters.
+    // Those ride rigidly with the reference part, which is the only defensible
+    // place to put something there is no information about -- and is counted
+    // here rather than left for somebody to discover by scoring it.
+    chains_in_file: chainIdsIn(from),
+    rode_along_rigidly: transition.carried_residues,
+    blended_linker_residues: transition.linker_residues,
+    interpolated_atom_by_atom: transition.remainder_rmsd,
+    warnings: [
+      ...decomposition.warnings,
+      ...built.problems,
+      ...(transition.warnings || []),
+      ...(built.matched && built.matched.copies && built.matched.copies.length
+        ? [CLASHES_INCLUDE_COPIES] : []),
+    ],
+    how_to_read: 'measuring this file tells you about the construction, not about the protein. '
+      + 'A clash or a strained bond at fraction 0.5 is a property of the interpolation between '
+      + 'two crystal structures; it is not an energy barrier, and no protein is claimed to have '
+      + 'this shape. At fraction 0 and 1 the file IS a measured structure (carried into the '
+      + 'other state\'s frame), and those two are the ones worth scoring. Anything in the file '
+      + 'that was not compared -- a crystallographic copy set aside, a ligand, the waters -- '
+      + 'rides rigidly with the part that holds still: it is in the file, and it is not a '
+      + 'result, and a clash between it and the part that moved is an artefact of carrying it. '
+      + '`crop_structure` on this file keeps only the chains that were compared.',
+    not_a_trajectory: SHIFT_IS_NOT_A_TRAJECTORY,
+  };
+};
+
+/** One long sentence as PDB REMARK records, so the file carries its own caveat. */
+function remarkLines(text) {
+  const words = String(text).split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    if (current && `${current} ${word}`.length > 68) {
+      lines.push(`REMARK 400 ${current}`);
+      current = word;
+    } else {
+      current = current ? `${current} ${word}` : word;
+    }
+  }
+  if (current) lines.push(`REMARK 400 ${current}`);
+  return lines.join('\n');
 }

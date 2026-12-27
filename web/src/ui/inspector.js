@@ -8,6 +8,7 @@ import { el, clear, fixed } from './dom.js';
 import { Kind, SS, residueLetter } from '../core/structure.js';
 import { entityColor, hexString } from '../render/colors.js';
 import { SelectionError } from '../core/selection.js';
+import { mutateSection } from './mutate.js';
 
 const SS_CLASS = { [SS.HELIX]: 'h', [SS.SHEET]: 'e' };
 
@@ -15,7 +16,9 @@ export function createInspector(app, container) {
   container.append(
     selectionSection(app),
     componentsSection(app),
+    shiftOfferSection(app),
     sequenceSection(app),
+    mutateSection(app),
     transformSection(app),
     measureSection(app),
     displaySection(app)
@@ -24,6 +27,100 @@ export function createInspector(app, container) {
 
 function section(title, ...children) {
   return el('div.section', null, el('h3', null, title), ...children);
+}
+
+/* ------------------------------------------------- a shift worth offering
+
+   One line, and only when there is something to say: the structure on screen
+   is one of the twenty pairs in `web/data/known-states.json`, so the other
+   state is a fact rather than a search result. Somebody who opens 4AKE knows
+   they are looking at adenylate kinase; they do not know that the closed form
+   was deposited in 1992 as 1ANK, and they should not have to find the Motion
+   tab to be told.
+
+   Pressing it does the whole thing -- fetch, pair by sequence, find the rigid
+   parts, build the path -- and switches to the tab where it can be watched.
+   Hidden whenever the table has no row for what is open, which is almost
+   always: this must not become a section that is always on screen saying
+   nothing. */
+
+function shiftOfferSection(app) {
+  const line = el('div.shift-offer');
+  const node = section('Conformational shift', line);
+  node.hidden = true;
+
+  // Only the newest answer is drawn: two loads in quick succession would
+  // otherwise race, and the loser would paint the wrong structure's offer.
+  let token = 0;
+
+  const toMotionTab = () => {
+    const tab = typeof document !== 'undefined' && document.querySelector
+      ? document.querySelector('.tab[data-tab="motion"]') : null;
+    if (tab && typeof tab.click === 'function') tab.click();
+  };
+
+  const draw = (view, found) => {
+    clear(line);
+    const curated = (found && found.curated) || [];
+    node.hidden = !curated.length;
+    if (node.hidden) return;
+
+    const entry = curated[0].entry;
+    const mine = entry && entry.states
+      ? entry.states.find((s) => String(s.pdb_id).toUpperCase() === found.of)
+      : null;
+    // Only the table's own words. Where it does not name this entry's state --
+    // which cannot happen for a row it was looked up by, but can for a row
+    // edited by hand -- say less rather than assert a label nothing provided.
+    line.append(el('div', null, mine && mine.label
+      ? `${found.of} is the ${mine.label} state of ${entry.protein}.`
+      : `${found.of} is one of the deposited states of ${entry ? entry.protein : 'this protein'}.`));
+    if (entry && entry.mechanism) line.append(el('div.hint', null, entry.mechanism));
+    const row = el('div.row.tight');
+    for (const candidate of curated) {
+      row.append(el('button.btn.small.go.shift-go', {
+        'data-pdb': candidate.pdb_id,
+        title: `Open ${candidate.pdb_id}, pair it with ${found.of} by sequence, find the rigid `
+          + 'parts and show the shift in the Motion tab.',
+        onclick: async () => {
+          try {
+            app.setLandscapeKind('twostate');
+            toMotionTab();
+            await app.openOtherState(candidate, { from: view });
+            app.setMorphFraction(0);
+            app.frameAll();
+          } catch (error) {
+            clear(line);
+            line.append(el('div.sel-error', null,
+              String(error && error.message ? error.message : error)));
+          }
+        },
+      }, `Show the shift to ${candidate.pdb_id}`
+        + `${candidate.label ? ` (${candidate.label})` : ''} \u2192`));
+    }
+    line.append(row);
+  };
+
+  const refresh = async () => {
+    const mine = ++token;
+    const view = app.activeView || app.views[0];
+    if (!view || !view.structure) { node.hidden = true; return; }
+    try {
+      await app.loadKnownStates();
+      // The lookup half only: no network, no search. "Is this one of the
+      // twenty" is a question with an instant answer, and an offer that
+      // appears three seconds after a search comes back is not an offer.
+      const found = await app.otherStates(view, { search: false });
+      if (mine === token) draw(view, found);
+    } catch {
+      // No table, no network, nothing open: there is simply nothing to offer.
+      if (mine === token) node.hidden = true;
+    }
+  };
+
+  app.on('structures', refresh);
+  refresh();
+  return node;
 }
 
 /* ------------------------------------------------------------- selection */

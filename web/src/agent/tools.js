@@ -44,7 +44,17 @@ import {
   helicalBundle, isPlaceholder, markPlaceholder, radiusOfGyration, toPDB,
 } from './placeholder.js';
 import { safeName } from './store.js';
+import * as skills from './skills.js';
 import { parseStructure } from '../io/load.js';
+import { writePDB } from '../io/write.js';
+// The known-conformational-shift tools: the curated table of two-state proteins
+// and the RCSB sequence search that answers for everything else. `core.js` has
+// neither -- it must not fetch -- so both are done here and handed to it.
+import {
+  KNOWN_STATES_URL, knownStatesLoaded, listKnown, loadKnownStates,
+} from '../core/knownstates.js';
+import { searchPartners } from '../io/partners.js';
+import { Kind } from '../core/structure.js';
 import { readCCP4Stream } from '../io/ccp4.js';
 import { DensityMap } from '../core/density.js';
 import { emdbId, entryUrl, mapUrl } from '../io/emdb.js';
@@ -204,6 +214,7 @@ export function whyApproval(name, args) {
     return `This runs PLACER on the hosted GPU: ${samples} models of the site, `
       + 'billed per second of GPU time.';
   }
+  if (name === 'predict_structure' && isGiven(args.mutate)) return pairApproval(args);
   if (name === 'predict_structure') {
     const samples = Number(args.samples || 1);
     return `This predicts a complex with Boltz-1 on the hosted GPU: ${samples} `
@@ -234,6 +245,8 @@ export async function runTool(context, name, args) {
   // approve GPU time for something that cannot run reads as though it could.
   // Same hoist as `_refuse_before_asking` in agent_tools.py.
   refuseBeforeAsking(name, args);
+  // A wild type and its mutant are asked about as the pair they are, before anybody is asked.
+  await refuseMutateBeforeAsking(context, name, args);
   if (costOf(context, name, args) === 'gpu'
       && !context.approved.has(approvalKey(name, args))) {
     throw new NeedsApproval(name, args, whyApproval(name, args));
@@ -1099,6 +1112,229 @@ body('strip_ligand', async (context, args) => {
   return { file: written, from: source, ...done };
 });
 
+/* ------------------------------------------------------------ point mutation
+
+   The mirror of `mutate_residue` in agent_tools.py, and of the pair and the comparison below
+   it. Three things, and the wording keeps them apart: `mutate_residue` is a MODEL (a side chain
+   placed on a backbone that does not move, in milliseconds), `predict_structure` with `mutate`
+   is a PREDICTION (the mutant and its wild type, made the same way), and `compare_mutant` is
+   the SHIFT between them against how far two wild-type samples differ. None of them is a
+   stability change, an affinity or an effect on function.
+
+   The modules are imported when a tool needs them, not at the top of this file: a page that
+   was pushed without `core/mutate.js` or `core/shift.js` must still design, so the two tools
+   answer that they are not here instead of taking the whole agent down with them. The
+   sentences are word for word the Python's; tools/check_agent.mjs sends one request through
+   both.                                                                              */
+
+const MUTATE_READING =
+  '`clash_count` and `worst_overlap` are overlaps between heavy atoms in a rigid model: no '
+  + 'clash means the side chain fits where this backbone is, not that the protein is stable or '
+  + 'that the change does nothing. `contacts` count neighbours, not energy. Only a prediction '
+  + '(`predict_structure` with `mutate`, then `compare_mutant`) lets the backbone move, and '
+  + 'that is a shift, not a stability change.';
+
+const MUTATE_NO_FIT =
+  'no alternative places without a clash in this model. Say so, and do not spend a '
+  + 'prediction on this position unless the person asked: a clash in a rigid model can vanish '
+  + 'when the backbone moves, which makes it their call and not yours.';
+
+const COMPARE_READING =
+  'Read `verdict` with `limits`. A predicted shift is not a change in stability, an affinity '
+  + 'or an effect on function. Boltz-1 moves little for one substitution, so no shift is '
+  + 'expected and is NOT evidence of no effect. With one wild-type sample there is no noise '
+  + 'floor (`noise` is null) and a shift cannot be told from sampling. A shift beyond noise is '
+  + 'something to check (another seed, `score_site` on the site), not a finding. The 1.0 A core '
+  + 'cutoff and the 0.5 A noise minimum are conventions, not measurements.';
+
+const MUTATE_NEEDS_FILE =
+  '`mutate` changes residues of a structure file, so it needs a workspace `file` -- not a '
+  + '`job`, and not typed `entities` alone. A design a job made: `save_result` it to the '
+  + 'workspace first.';
+
+const MUTATE_STRAY =
+  '`baseline` and `baseline_job` say where the wild type of a mutant prediction comes from, '
+  + 'so they belong to `mutate`. Leave them out, or say what to mutate.';
+
+const MUTATION_NOT_APPLIED =
+  'the server accepted the job but its answer carries no mutations in `source`, so it did '
+  + 'not apply the substitution: it predates point mutation, and a wild type sent as a mutant '
+  + 'would be compared with itself. No job from this call is left running. Nothing more can be '
+  + 'done from here.';
+
+const COMPARE_NO_MUTATIONS =
+  'has no mutations in its source: it is a wild type, or it ran on a server that predates '
+  + 'point mutation. Send a mutant with `predict_structure` and `mutate`.';
+
+const SHIFT_MOVED_SHOWN = 8;
+const MUTANT_SAMPLES = 2;
+
+const isGiven = (value) => value !== undefined && value !== null && value !== ''
+  && !(Array.isArray(value) && !value.length)
+  && !(typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length);
+
+/** The swap and shift modules, or a plain refusal when this page was pushed without them. */
+const LAZY = new Map();
+async function lazyModule(path, what) {
+  if (!LAZY.has(path)) {
+    LAZY.set(path, (path === 'mutate' ? import('../core/mutate.js') : import('../core/shift.js'))
+      .then((found) => found, () => null));
+  }
+  const found = await LAZY.get(path);
+  if (!found) {
+    throw new ToolError(`${what} is not on this deployment, so this tool cannot run here. `
+      + 'Nothing was sent.');
+  }
+  return found;
+}
+
+const mutateLib = () => lazyModule('mutate', 'the point-mutation module (core/mutate.js)');
+const shiftLib = () => lazyModule('shift', 'the shift module (core/shift.js)');
+
+/** A refusal out of the swap module, with its code: the Python says the same words. */
+function mutateRefusal(error) {
+  if (error instanceof ToolError) return error;
+  const code = error && error.code;
+  return new ToolError(code ? `${error.message} [${code}]` : String((error && error.message) || error));
+}
+
+function plural(count, word) { return `${count} ${word}${count === 1 ? '' : 's'}`; }
+
+/** What was asked, as short words: `A-45 to TRP`, `A:L45W`, a list joined by commas. */
+function askWords(raw) {
+  if (Array.isArray(raw)) return raw.map(askWords).join(', ');
+  if (raw && typeof raw === 'object') {
+    return Object.entries(raw).map(([key, value]) => `${key} to ${value}`).join(', ');
+  }
+  return String(raw);
+}
+
+/** Protein chain ids, once each, in file order. */
+function proteinChainIds(structure) {
+  const seen = [];
+  for (const res of structure.residues) {
+    if (res.kind !== Kind.PROTEIN) continue;
+    const id = structure.chains[res.chainIndex].id;
+    if (!seen.includes(id)) seen.push(id);
+  }
+  return seen;
+}
+
+async function mutableStructure(context, source) {
+  const text = await readText(context, source);
+  try {
+    return parseStructure(text, source);
+  } catch (error) {
+    throw mutateRefusal(error);
+  }
+}
+
+/** Which residue `scan` means: `A-45`, `A:45`, or `45` where there is one protein chain. */
+async function scanIndex(structure, asked) {
+  const M = await mutateLib();
+  const text = String(asked).trim();
+  const found = /^(?:([A-Za-z0-9]+)[-:])?(-?\d+)([A-Za-z]?)$/.exec(text);
+  if (!found) {
+    throw new ToolError(`cannot read '${text}' as a residue to scan: write it as `
+      + '<chain>-<number>, for example A-45 [unreadable]');
+  }
+  let chain = found[1];
+  const number = parseInt(found[2], 10);
+  const insertion = found[3].toUpperCase();
+  if (chain === undefined) {
+    const chains = proteinChainIds(structure);
+    if (chains.length !== 1) {
+      throw new ToolError(`'${text}' gives no chain and this structure has `
+        + (chains.length ? `more than one protein chain (${chains.join(', ')})` : 'no protein chain')
+        + `: name the chain, for example ${(chains.length ? chains : ['A'])[0]}-${number}`
+        + ' [ambiguous_chain]');
+    }
+    [chain] = chains;
+  }
+  for (const probe of ['ALA', 'GLY']) {
+    try {
+      return M.parseMutations({ [`${chain}-${number}${insertion}`]: probe }, structure)[0].residueIndex;
+    } catch (error) {
+      if (!(error && error.code === 'same_residue')) throw mutateRefusal(error);
+    }
+  }
+  throw new ToolError(`${chain}-${number}${insertion} cannot be scanned [refused]`);
+}
+
+const MUTATE_KEPT = ['label', 'chain', 'number', 'insertion', 'from', 'to', 'rotamer',
+  'clash_count', 'worst_overlap', 'clashes', 'contacts', 'warnings', 'flags'];
+
+/** `L18W`, or `A.L18W` where two protein chains could be mixed up; several joined by `_`. */
+function mutantTag(M, results, chains) {
+  let tags = results.map((r) => `${chains > 1 ? `${r.chain}.` : ''}${M.AMINO.threeToOne[r.from]}`
+    + `${r.number}${r.insertion}${M.AMINO.threeToOne[r.to]}`);
+  if (tags.length > 4) tags = [...tags.slice(0, 3), `${tags.length - 3}more`];
+  return tags.join('_');
+}
+
+body('mutate_residue', async (context, args) => {
+  const source = name(args.file);
+  const asked = args.changes;
+  const hasChanges = isGiven(asked);
+  const scan = String(args.scan || '').trim();
+  if (hasChanges && scan) {
+    throw new ToolError('give `changes` to make a swap or `scan` to rank the alternatives at one '
+      + 'residue, not both');
+  }
+  if (!hasChanges && !scan) {
+    throw new ToolError('say what to do: `changes` (for example {"A-45": "TRP"}) to swap '
+      + 'residues, or `scan` (for example A-45) to rank the alternatives at one');
+  }
+  await refusePlaceholderInput(context, source);
+  const M = await mutateLib();
+  const structure = await mutableStructure(context, source);
+  if (scan) {
+    const index = await scanIndex(structure, scan);
+    let report;
+    try {
+      report = M.scanReport(structure, index);
+    } catch (error) {
+      throw mutateRefusal(error);
+    }
+    const rows = report.alternatives;
+    const fits = rows.filter((row) => row.clash_count === 0).map((row) => row.to);
+    return {
+      scan: report.residue, from: source, written: null, alternatives: rows, fits,
+      verdict: fits.length
+        ? `${fits.length} of ${rows.length} alternatives place without a clash in this model, `
+          + 'best first; that is the order of a rigid model\'s fit, not a prediction of anything'
+        : MUTATE_NO_FIT,
+      thresholds: report.thresholds, caveat: report.caveat, how_to_read: MUTATE_READING,
+    };
+  }
+  let out = args.name ? name(args.name) : '';
+  let made;
+  try {
+    made = M.mutateStructure(structure, asked);
+  } catch (error) {
+    throw mutateRefusal(error);
+  }
+  const results = made.results;
+  out = out || `${source.replace(/\.[^.]*$/, '')}-${mutantTag(M, results, proteinChainIds(structure).length)}.pdb`;
+  if (!out.toLowerCase().endsWith('.pdb')) out += '.pdb';
+  if (out === source) {
+    throw new ToolError(`\`${out}\` is the file this copy is made from, and a copy that replaced `
+      + 'its source would leave no wild type to compare it with. Give it another name.');
+  }
+  const text = writePDB([{ structure: made.structure }]);
+  const written = await context.campaign.writeFile(out, await carry(context, text, source));
+  return {
+    file: written, from: source,
+    mutated: results.map((r) => `${r.label} ${r.from}->${r.to}`),
+    changes: results.map((r) => Object.fromEntries(MUTATE_KEPT.map((key) => [key, r[key]]))),
+    caveat: results[0].caveat, how_to_read: MUTATE_READING,
+    next: `\`predict_structure\` with \`file\` \`${source}\` and \`mutate\` predicts this swap `
+      + 'beside its wild type: from the original file, not from this copy, because the '
+      + 'wild type is the file\'s own sequence. Scan first, so that a position that '
+      + 'clashes is not paid for.',
+  };
+});
+
 body('sequence_identity', async (context, args) => {
   const one = name(args.file_a);
   const two = name(args.file_b);
@@ -1746,7 +1982,7 @@ body('score_site', async (context, args) => {
    design, a workspace file, or chains that were typed. The spec is built and
    refused on the server, so this only translates the names.                   */
 
-body('predict_structure', async (context, args) => {
+async function predictSettings(context, args) {
   const given = (value) => value !== undefined && value !== null && value !== ''
     && !(Array.isArray(value) && !value.length);
   const settings = {};
@@ -1768,6 +2004,14 @@ body('predict_structure', async (context, args) => {
       settings.msa[chain] = await readText(context, name(file));
     }
   }
+  return settings;
+}
+
+body('predict_structure', async (context, args) => {
+  // A wild type and its mutant: two jobs made the same way (below). Anything else is the
+  // call it always was.
+  if (isGiven(args.mutate)) return predictPair(context, args);
+  const settings = await predictSettings(context, args);
 
   const reply = (queued, from) => ({
     job: queued.id,
@@ -1810,6 +2054,450 @@ body('predict_structure', async (context, args) => {
   const { add, ...rest } = settings;
   return reply(await context.api.predict({ entities: add, name: 'typed', settings: rest }),
                { typed: true });
+});
+
+/* ------------------------------------------- a mutant and its wild type, as a pair
+
+   `predict_structure` with `mutate` is two jobs made the same way, so that the only difference
+   between them is the substitution: the same file, chains, samples, recycles and a shared
+   non-zero `seed` (seed 0 draws one per job, and a pair that each drew its own is not a
+   comparison). Mirrors `_plan_pair` and `_predict_pair` in agent_tools.py.        */
+
+/**
+ * How many GPU jobs one call to this tool submits, which is what the campaign's budget counts.
+ * One, except a wild type and its mutant: two jobs, approved by one click and counted as two.
+ */
+export function gpuJobsIn(toolName, args) {
+  if (toolName === 'predict_structure' && args && isGiven(args.mutate)) {
+    return (args.baseline_job !== undefined && args.baseline_job !== null)
+      || args.baseline === false ? 1 : 2;
+  }
+  return 1;
+}
+
+function pairApproval(args) {
+  const what = askWords(args.mutate);
+  let how;
+  if (args.baseline_job !== undefined && args.baseline_job !== null) {
+    how = `1 job, the mutant, made with the settings of job ${args.baseline_job}, `
+      + 'whose finished prediction is reused as the wild type';
+  } else if (args.baseline === false) {
+    how = '1 job, the mutant alone: no wild type is sent';
+  } else {
+    how = `2 jobs of ${plural(Number(args.samples || MUTANT_SAMPLES), 'structure')} each, `
+      + 'with the same seed';
+  }
+  return `This predicts the wild type and mutant (${what}) with Boltz-1 on the hosted GPU: `
+    + `${how}, billed per second of GPU time.`;
+}
+
+/** What a finished prediction says about how it was made: the job's own answer, as in Python. */
+function predictionFacts(state) {
+  const designs = state.designs || [];
+  const source = state.source && typeof state.source === 'object' ? state.source : {};
+  const command = String(state.command || '');
+  const flag = (pattern) => {
+    const found = pattern.exec(command);
+    return found ? parseInt(found[1], 10) : null;
+  };
+  const metricSeed = designs.length ? (designs[0].metrics || {}).seed : undefined;
+  return {
+    model: state.model || null,
+    samples: designs.length,
+    seed: metricSeed !== undefined && metricSeed !== null ? Math.trunc(Number(metricSeed))
+      : flag(/--seed\s+(\d+)/),
+    recycles: flag(/--recycling_steps\s+(\d+)/),
+    steps: flag(/--sampling_steps\s+(\d+)/),
+    potentials: command ? command.includes('--use_potentials') : null,
+    file: source.file || null,
+  };
+}
+
+function mutationsOf(state) {
+  const found = state.source && typeof state.source === 'object' ? state.source.mutations : null;
+  return Array.isArray(found) ? found.filter((m) => m && typeof m === 'object') : [];
+}
+
+function mutationsWords(found) {
+  return found.map((m) => `${m.chain ?? '?'}-${m.number ?? '?'}${m.insertion || ''} `
+    + `${m.from ?? '?'}->${m.to ?? '?'}`).join(', ');
+}
+
+/** The design indexes of a prediction, best first, the way the Mutate panel loads them. */
+function ranked(state) {
+  const designs = state.designs || [];
+  const rank = (index) => {
+    const value = (designs[index].metrics || {}).rank;
+    return typeof value === 'number' && Number.isFinite(value) ? value : index + 1;
+  };
+  return designs.map((_, index) => index)
+    .sort((a, b) => (rank(a) - rank(b)) || (a - b));
+}
+
+/** Refuse a prediction that is not there to read, saying which one it is. */
+function requireFinished(state, job, role) {
+  const status = String(state.status || '');
+  if (status === 'queued' || status === 'running') {
+    throw new ToolError(`the ${role} job ${job} is ${status}: \`wait_for\` it, then ask again`);
+  }
+  if (status !== 'done') {
+    const why = String(state.error || '').trim();
+    throw new ToolError(`the ${role} job ${job} ${status || 'has no status'}`
+      + `${why ? `: ${why.slice(0, 300)}` : ''}. There is nothing to compare; send it again `
+      + 'with `predict_structure`.');
+  }
+  if (state.kind !== 'predict') {
+    throw new ToolError(`the ${role} job ${job} is not a prediction (it is a `
+      + `${state.kind || 'job of an unknown kind'}): \`compare_mutant\` reads the jobs `
+      + '`predict_structure` made');
+  }
+  if (!(state.designs || []).length) {
+    throw new ToolError(`the ${role} job ${job} finished with no structures to read`);
+  }
+  if (state.designs.some((d) => (d.metrics || {}).placeholder)) {
+    throw new ToolError(`the ${role} job ${job} holds placeholder structures from the stand-in `
+      + 'runner (no model ran), so there is nothing to compare');
+  }
+}
+
+/** [what differs, what could not be checked], between two finished predictions' facts. */
+function likeForLike(base, mutant) {
+  const differ = [];
+  const unchecked = [];
+  for (const [key, label] of [['model', 'model'], ['samples', 'samples'], ['seed', 'seed'],
+    ['recycles', 'recycles'], ['steps', 'steps'], ['potentials', 'potentials'],
+    ['file', 'the structure it was made from']]) {
+    const a = base[key];
+    const b = mutant[key];
+    if (a === null || a === undefined || b === null || b === undefined) unchecked.push(label);
+    else if (a !== b) differ.push(`${label} (${a} for the wild type, ${b} for the mutant)`);
+  }
+  return [differ, unchecked];
+}
+
+function proteinChainsOf(text) {
+  try {
+    return proteinChainIds(parseStructure(text, 'prediction.pdb')).sort();
+  } catch {
+    return [];
+  }
+}
+
+function proteinChainsOfFile(structure, asked) {
+  const wanted = chainList(asked);
+  return proteinChainIds(structure).filter((c) => wanted === null || wanted.includes(c)).sort();
+}
+
+const sameList = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
+
+/**
+ * The settings a mutant must be made with to be compared with this finished wild type. Refused
+ * by name when the wild type is not finished, is itself mutated, was made from another file or
+ * other chains, or was made with a setting this call asks to change. What is left out is taken
+ * from it, so a second mutant needs only `baseline_job`.
+ */
+function checkBaselineJob(state, job, args, fileName, structure, firstText) {
+  requireFinished(state, job, 'wild-type (`baseline_job`)');
+  if (mutationsOf(state).length) {
+    throw new ToolError(`\`baseline_job\` ${job} itself carries mutations `
+      + `(${mutationsWords(mutationsOf(state))}): a wild type is the unmutated sequence. `
+      + 'Give a prediction made without `mutate`.');
+  }
+  const facts = predictionFacts(state);
+  if (facts.file !== null && facts.file !== fileName) {
+    throw new ToolError(`\`baseline_job\` ${job} was predicted from \`${facts.file}\` and this call `
+      + `mutates \`${fileName}\`: not like for like. Give the job made from \`${fileName}\`, `
+      + 'or leave `baseline_job` out to send a new wild type.');
+  }
+  const had = proteinChainsOf(firstText);
+  const asks = proteinChainsOfFile(structure, args.chains);
+  if (!sameList(had, asks)) {
+    throw new ToolError(`\`baseline_job\` ${job} has protein chains ${had.join(', ') || 'none'} `
+      + `and this call asks for ${asks.join(', ')}: not like for like. Give the same \`chains\`, `
+      + 'or leave `baseline_job` out.');
+  }
+  for (const [key, why] of [['seed', 'the seed it was made with'], ['recycles', 'its recycles'],
+    ['steps', 'its steps'], ['potentials', 'whether it used potentials']]) {
+    if (facts[key] === null || facts[key] === undefined) {
+      throw new ToolError(`\`baseline_job\` ${job} does not record ${why}, so a mutant cannot be `
+        + 'promised the same settings. Leave `baseline_job` out to send a new wild type with '
+        + 'the mutant.');
+    }
+  }
+  for (const key of ['samples', 'seed', 'recycles', 'steps']) {
+    const theirs = args[key];
+    if (theirs === undefined || theirs === null || theirs === ''
+        || (key === 'seed' && !Math.trunc(Number(theirs || 0)))) continue;
+    if (Math.trunc(Number(theirs)) !== facts[key]) {
+      throw new ToolError(`\`baseline_job\` ${job} was made with ${key} ${facts[key]} and this call `
+        + `asks for ${Math.trunc(Number(theirs))}: not like for like. Leave \`${key}\` out to use `
+        + `${facts[key]}, or leave \`baseline_job\` out to send a new wild type.`);
+    }
+  }
+  if (args.potentials && !facts.potentials) {
+    throw new ToolError(`\`baseline_job\` ${job} was made without potentials and this call asks `
+      + 'for them: not like for like. Leave `potentials` out, or leave `baseline_job` out to '
+      + 'send a new wild type.');
+  }
+  return facts;
+}
+
+async function planPair(context, args) {
+  if ((args.job !== undefined && args.job !== null) || !String(args.file || '').trim()) {
+    throw new ToolError(MUTATE_NEEDS_FILE);
+  }
+  const fileName = name(args.file);
+  await refusePlaceholderInput(context, fileName);
+  const M = await mutateLib();
+  const structure = await mutableStructure(context, fileName);
+  let changes;
+  try {
+    changes = M.parseMutations(args.mutate, structure);
+  } catch (error) {
+    throw mutateRefusal(error);
+  }
+  const wanted = {};
+  for (const c of changes) wanted[`${c.chain}-${c.number}${c.insertion}`] = c.to;
+  const words = changes.map((c) => `${c.label} ${c.from}->${c.to}`);
+  const reuse = args.baseline_job;
+  const reusing = reuse !== undefined && reuse !== null;
+  const sendBaseline = !reusing && args.baseline !== false;
+  const seed = Math.trunc(Number(args.seed || 0));
+  if (!reusing && !sendBaseline && !seed) {
+    throw new ToolError('`baseline: false` sends the mutant alone, and a mutant alone is compared '
+      + 'with a wild type made with the same `seed`: give that seed, or give `baseline_job`.');
+  }
+  const plan = {
+    name: fileName, text: await readText(context, fileName), wanted, words, changes,
+    sendBaseline, reuse: null, jobs: sendBaseline ? 2 : 1, group: '',
+    samples: Math.trunc(Number(args.samples || MUTANT_SAMPLES)),
+    seed: seed || 1 + Math.floor(Math.random() * 2147483646),
+    recycles: args.recycles ?? null, steps: args.steps ?? null,
+    potentials: Boolean(args.potentials),
+  };
+  if (reusing) {
+    const state = await context.api.job(String(reuse));
+    const order = ranked(state);
+    const first = order.length ? await context.api.designText(String(reuse), order[0]) : '';
+    const facts = checkBaselineJob(state, String(reuse), args, fileName, structure, first);
+    Object.assign(plan, {
+      reuse: { job: String(reuse), status: state.status || null },
+      samples: facts.samples, seed: facts.seed, recycles: facts.recycles, steps: facts.steps,
+      potentials: facts.potentials,
+      group: String((state.source && state.source.group) || ''),
+    });
+  }
+  plan.group = plan.group || `mut-${Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0')}`;
+  return plan;
+}
+
+/** A wild type and its mutant are two GPU jobs: refuse before asking when only one is left. */
+function refuseOverBudget(context, jobs) {
+  const state = (context.campaign && context.campaign.state) || {};
+  const limit = Math.trunc(Number((state.budget || {}).gpu_jobs || 0));
+  if (limit && jobs > 1) {
+    const left = Math.max(0, limit - Math.trunc(Number((state.spent || {}).gpu_jobs || 0)));
+    if (jobs > left) {
+      throw new ToolError(`this campaign has ${plural(left, 'GPU job')} left in its budget and a `
+        + `wild type and mutant pair takes ${jobs}. Raise the budget, or give \`baseline_job\` (a `
+        + 'finished wild-type prediction made the same way) so that only the mutant is sent.');
+    }
+  }
+}
+
+/**
+ * The refusals of a mutant prediction that are certain and free, above the approval gate: nobody
+ * is asked to approve a pair whose mutant would be refused. Nothing here for a call with no
+ * `mutate`, `baseline` or `baseline_job`.
+ */
+async function refuseMutateBeforeAsking(context, toolName, args) {
+  if (toolName !== 'predict_structure') return;
+  if (!isGiven(args.mutate)) {
+    if ((args.baseline !== undefined && args.baseline !== null)
+        || (args.baseline_job !== undefined && args.baseline_job !== null)) {
+      throw new ToolError(MUTATE_STRAY);
+    }
+    return;
+  }
+  refuseOverBudget(context, (await planPair(context, args)).jobs);
+}
+
+async function predictPair(context, args) {
+  const plan = await planPair(context, args);
+  const asked = { ...args, samples: plan.samples, seed: plan.seed };
+  for (const key of ['recycles', 'steps']) {
+    if (plan[key] !== null) asked[key] = plan[key];
+  }
+  if (plan.potentials) asked.potentials = true;
+  const settings = await predictSettings(context, asked);
+  settings.group = plan.group;
+  const send = (extra) => context.api.predict({
+    pdb: plan.text, name: plan.name, settings: { ...settings, ...extra },
+  });
+  // The mutant first: it is the one a server can refuse for what is in it, and a refused
+  // mutant must not leave a wild type spending GPU time on its own.
+  let mutant;
+  try {
+    mutant = await send({ mutate: plan.wanted });
+  } catch (error) {
+    throw new ToolError(`the mutant was not sent: ${String(error.message).replace(/[. ]+$/, '')}.`);
+  }
+  const mutations = mutant.source && typeof mutant.source === 'object' ? mutant.source.mutations : null;
+  if (!Array.isArray(mutations) || !mutations.length) {
+    try { await context.api.cancel(String(mutant.id)); } catch { /* said below */ }
+    throw new ToolError(MUTATION_NOT_APPLIED);
+  }
+  let baseline = null;
+  if (plan.sendBaseline) {
+    try {
+      baseline = await send({});
+    } catch (error) {
+      let cancelled = ' The mutant that was queued has been cancelled, so it does not run alone.';
+      try { await context.api.cancel(String(mutant.id)); } catch { cancelled = ''; }
+      throw new ToolError(`the wild type was not sent: ${String(error.message).replace(/[. ]+$/, '')}.${cancelled}`);
+    }
+  }
+  const base = baseline ? baseline.id : (plan.reuse ? plan.reuse.job : null);
+  const chains = mutant.chains || [];
+  const out = {
+    stage: 'predict', from: { file: plan.name }, model: 'Boltz-1', runner: 'cloud',
+    mutated: plan.words, group: plan.group, seed: plan.seed,
+    samples: mutant.total ?? plan.samples,
+    mutant: { job: mutant.id, status: mutant.status },
+    baseline: base !== null
+      ? { job: base, reused: plan.reuse !== null,
+        status: plan.reuse ? plan.reuse.status : baseline.status }
+      : null,
+    jobs: base !== null ? [base, mutant.id] : [mutant.id],
+    chains: chains.map((c) => ({ id: c.id, type: c.type, from: c.from || '', length: c.length || 0,
+      alignment: Boolean(c.msa ?? c.alignment) })),
+    notes: mutant.notes || [],
+    thresholds: { good_iptm: 0.8, fair_iptm: 0.6, good_ipae: 10, target_rmsd: 4 },
+    how_to_read: 'this is a pair made the same way (same seed, chains, samples and recycles), so '
+      + 'that the only difference between them is the substitution. `wait_for` each job, '
+      + 'then `compare_mutant` with `baseline` and `mutant` set to these ids: it reads the '
+      + 'shift against how far two wild-type samples differ. A predicted shift is not a '
+      + 'stability change, an affinity or an effect on function; Boltz-1 moves little for '
+      + 'one substitution, so no shift is expected and is not evidence of no effect.',
+    next: base !== null
+      ? 'another substitution at these settings: `predict_structure` with `mutate` and '
+        + `\`baseline_job\` ${base} -- one job, not two`
+      : 'the wild type is not sent: a mutant alone has nothing to be compared with '
+        + 'until a wild type with this seed is.',
+  };
+  if (chains.some((c) => c.type === 'protein' && !c.msa)) {
+    out.no_alignment = 'a protein here was predicted from its sequence alone. That is right '
+      + 'for a designed protein and much weaker for a natural one.';
+  }
+  return out;
+}
+
+/* ----------------------------------------------------- reading a mutant against its wild type */
+
+function movedRows(rows) {
+  return rows.slice(0, SHIFT_MOVED_SHOWN).map((row) => Object.fromEntries(
+    ['label', 'name', 'ca', 'sidechain', 'floor', 'site_distance'].map((key) => [key, row[key] ?? null])));
+}
+
+/** The comparison, cut to what a model can read: no per-residue table, no paint values. */
+function shiftReply(S, result) {
+  const { summary, moved, noise, core } = result;
+  const th = result.thresholds;
+  return {
+    verdict: result.verdict,
+    mutated: summary.sites,
+    samples: { baseline: summary.baseline_samples, mutant: summary.mutant_samples },
+    basis: summary.basis,
+    core: { residues: core.core_residues, rmsd: core.core_rmsd, candidates: core.candidates,
+      fraction: core.fraction },
+    noise: noise ? {
+      wild_type_samples: noise.samples, spread_median: noise.spread_median,
+      spread_max: noise.spread_max, floor_median: summary.floor_median,
+      floor_max: summary.floor_max,
+    } : null,
+    largest: summary.max_ca_shift,
+    moved: {
+      local: movedRows(moved.local), local_total: moved.local.length,
+      distal: movedRows(moved.distal), distal_total: moved.distal.length,
+      shown_each: SHIFT_MOVED_SHOWN, note: moved.note,
+    },
+    paired: { residues: result.pairing.paired, fraction: result.pairing.fraction },
+    thresholds: Object.fromEntries(['shell', 'core_cutoff_floor', 'core_cutoff_k', 'min_core',
+      'noise_k', 'noise_min', 'uncalibrated_shift', 'uncalibrated_sidechain_shift']
+      .map((key) => [key, th[key]])),
+    warnings: result.warnings,
+    limits: S.LIMITS,
+    how_to_read: COMPARE_READING,
+  };
+}
+
+body('compare_mutant', async (context, args) => {
+  if (args.baseline === undefined || args.baseline === null
+      || args.mutant === undefined || args.mutant === null) {
+    throw new ToolError('say which two jobs: `baseline` (the wild type) and `mutant`, both '
+      + 'finished predictions');
+  }
+  const S = await shiftLib();
+  const baseId = String(args.baseline);
+  const mutantId = String(args.mutant);
+  if (baseId === mutantId) {
+    throw new ToolError(`\`baseline\` and \`mutant\` are both job ${baseId}: a prediction cannot `
+      + 'be compared with itself');
+  }
+  const base = await context.api.job(baseId);
+  const mutant = await context.api.job(mutantId);
+  requireFinished(base, baseId, 'wild-type');
+  requireFinished(mutant, mutantId, 'mutant');
+  const sites = mutationsOf(mutant);
+  if (!sites.length) {
+    throw new ToolError(`the mutant job ${mutantId} ${COMPARE_NO_MUTATIONS}`);
+  }
+  if (mutationsOf(base).length) {
+    throw new ToolError(`the wild-type job ${baseId} itself carries mutations `
+      + `(${mutationsWords(mutationsOf(base))}): a wild type is the unmutated sequence. `
+      + 'Give a prediction made without `mutate`.');
+  }
+  const [differ, unchecked] = likeForLike(predictionFacts(base), predictionFacts(mutant));
+  if (differ.length) {
+    throw new ToolError(`not like for like: the wild type (job ${baseId}) and the mutant `
+      + `(job ${mutantId}) differ in ${differ.join('; ')}. A shift between predictions made `
+      + 'differently is that difference and not the substitution. Send the pair again with '
+      + '`predict_structure` and `mutate`, which gives both the same settings.');
+  }
+  const texts = async (id, state) => {
+    const out = [];
+    for (const index of ranked(state)) out.push(await context.api.designText(id, index));
+    return out;
+  };
+  const wild = await texts(baseId, base);
+  const changed = await texts(mutantId, mutant);
+  const chains = [proteinChainsOf(wild[0]), proteinChainsOf(changed[0])];
+  if (!sameList(chains[0], chains[1])) {
+    throw new ToolError(`not like for like: the wild type (job ${baseId}) has protein chains `
+      + `${chains[0].join(', ') || 'none'} and the mutant (job ${mutantId}) `
+      + `${chains[1].join(', ') || 'none'}. Send the pair again with \`predict_structure\` and `
+      + '`mutate`.');
+  }
+  let result;
+  try {
+    result = S.compareMutant({
+      baseline: wild.map((text, k) => parseStructure(text, `wild-type-${k + 1}.pdb`)),
+      mutant: changed.map((text, k) => parseStructure(text, `mutant-${k + 1}.pdb`)),
+      mutated: sites.map((m) => ({ chain: m.chain, number: m.number, insertion: m.insertion || '' })),
+    });
+  } catch (error) {
+    if (error instanceof S.ShiftError) throw new ToolError(`not compared: ${error.message}`);
+    throw error;
+  }
+  const out = shiftReply(S, result);
+  out.jobs = { baseline: { job: baseId, samples: wild.length },
+    mutant: { job: mutantId, samples: changed.length } };
+  out.unchecked = unchecked;
+  if (unchecked.length) {
+    out.unchecked_note = `the jobs do not record ${unchecked.join(', ')}, so these were not `
+      + 'compared: say so rather than calling the pair identical in them.';
+  }
+  return out;
 });
 
 /* ------------------------------------------------------------------ docking
@@ -2618,6 +3306,20 @@ body('landscape_backends', async () => ({
   }],
 }));
 
+// OpenMM runs in the sibling `simulations` repository on a computer that has it, and a
+// web page cannot reach that. The refusal says so, names the way out, and says nothing was
+// computed: a relax or an OpenMM energy never comes from here, and the answer to "could a
+// geometric number stand in" is no.
+export const NO_RELAX_IN_A_BROWSER = 'this agent is running in a web browser, so it cannot '
+  + 'reach OpenMM at all -- this is not a matter of it being uninstalled. A relax and an '
+  + 'OpenMM energy are computed by the sibling `simulations` repository on a computer that '
+  + 'has it, which means proteinCAD running locally: `python3 -m proteincad`. Nothing was '
+  + 'relaxed and no energy was measured here; do not report either, and do not put a '
+  + 'geometric or contact number in their place.';
+
+body('relax_structure', async () => { throw new ToolError(NO_RELAX_IN_A_BROWSER); });
+body('structure_energy', async () => { throw new ToolError(NO_RELAX_IN_A_BROWSER); });
+
 /* ----------------------------------------------------------------- the record */
 
 body('record_note', async (context, args) => {
@@ -2633,3 +3335,228 @@ body('read_record', async (context, args) => {
   if (!earlier || earlier.self) return context.campaign.digest();
   return recallCampaign(context, earlier);
 });
+
+body('list_skills', async () => skills.listing());
+
+body('load_skill', async (context, args) => {
+  const found = await skills.loaded(args.name);
+  if (!found) {
+    throw new ToolError(`no playbook called ${JSON.stringify(args.name)}. There are: `
+      + `${skills.names().join(', ') || 'none'}`);
+  }
+  const seen = context.campaign.state.skills = context.campaign.state.skills || [];
+  if (!seen.includes(found.name)) {
+    seen.push(found.name);
+    await context.campaign.save();
+  }
+  return found;
+});
+
+/* ------------------------------------------- known conformational shifts
+
+   The browser half of `other_states`, `conformational_shift` and
+   `shift_frame`. The arithmetic is `core.js`, shared with the Python agent;
+   what is here is the two things `core.js` must not do -- reach the network and
+   touch the workspace.
+
+   The sentences below are in `proteincad/agent_tools.py` too, word for word.
+   `tools/check_agent.mjs` lifts them out of both files and compares them: an
+   agent that refuses one way on a laptop and another way on the website is two
+   agents, and nobody can see which one answered.                             */
+
+const SHIFT_NEEDS_TWO_STATES =
+  '`from` and `to` are the two states to compare, each either a structure file in the '
+  + 'workspace or a four-character PDB id like 4AKE, which is fetched and cached. Only one '
+  + 'was named. `other_states` finds the second state when you have the first.';
+
+const SHIFT_STATE_UNKNOWN =
+  'is neither a file here nor a four-character PDB id. Name a structure in the workspace '
+  + '(`list_library` lists every name that works), or a PDB id like 4AKE.';
+
+const SHIFT_FRACTION_RANGE =
+  '`fraction` is where along the path to write a frame: 0 is the `from` state as deposited, '
+  + '1 is the `to` state, 0.5 is the midpoint. A number outside 0 to 1 is not a frame of this '
+  + 'path. It is not a time and not a reaction coordinate.';
+
+const OTHER_STATES_NEEDS_SUBJECT =
+  '`other_states` needs something to ask about: `pdb_id`, the entry you have (e.g. 4AKE), or '
+  + '`file`, a structure in the workspace whose sequence is searched. It was given neither.';
+
+/** A PDB id as the RCSB issues them: four characters, the first a digit. */
+const PDB_ID = /^[0-9][A-Za-z0-9]{3}$/;
+
+/** How many same-sequence entries come back unasked. Each costs an entry fetch. */
+const PARTNER_LIMIT = 10;
+
+/**
+ * The curated table, fetched once.
+ *
+ * `app.js` installs the same table into the same module when the viewer is up,
+ * so this usually finds it already there; the agent can also run before the
+ * panel has asked for it. A failure is quiet and the reply says the table could
+ * not be read -- the RCSB half still answers, which is the degradable half.
+ */
+async function knownStatesTable() {
+  if (!knownStatesLoaded()) {
+    try {
+      await loadKnownStates(async (url) => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+        return response.json();
+      }, KNOWN_STATES_URL);
+    } catch {
+      return null;
+    }
+  }
+  return listKnown();
+}
+
+/**
+ * [filename, text] for one of the two states: a workspace file, or a PDB id.
+ *
+ * The workspace is tried first, so a file the campaign made wins over an entry
+ * of the same name; a four-character id that is nowhere here is fetched from the
+ * RCSB and written into the workspace, which is what `open_structure` would
+ * have done. The mirror of `_shift_state` in agent_tools.py.
+ */
+async function shiftState(context, value, role) {
+  const asked = String(value || '').trim();
+  if (!asked) throw new ToolError(SHIFT_NEEDS_TWO_STATES);
+  let safe = '';
+  try {
+    safe = name(asked);
+  } catch {
+    safe = '';
+  }
+  if (safe) {
+    const mine = await workspaceName(context, safe);
+    if (mine !== null) return [mine, await context.campaign.readFile(mine)];
+    const found = await borrowFrom(context, safe);
+    if (found) {
+      const [file, text] = await settle(context, found);
+      await context.campaign.writeFile(file, text);
+      return [file, text];
+    }
+  }
+  if (PDB_ID.test(asked)) {
+    const [file, text] = await loadStructure(context, { pdb_id: asked });
+    await context.campaign.writeFile(file, text);
+    return [file, text];
+  }
+  throw new ToolError(`\`${role}\`: '${asked}' ${SHIFT_STATE_UNKNOWN}`);
+}
+
+/** The arguments the two shift tools share, resolved once. */
+async function shiftArguments(context, args) {
+  if (!String(args.from || '').trim() || !String(args.to || '').trim()) {
+    throw new ToolError(SHIFT_NEEDS_TWO_STATES);
+  }
+  const [fromName, fromText] = await shiftState(context, args.from, 'from');
+  const [toName, toText] = await shiftState(context, args.to, 'to');
+  if (args.chains !== undefined && args.chains !== null && args.chains !== ''
+      && (typeof args.chains !== 'object' || Array.isArray(args.chains))) {
+    throw new ToolError('`chains` is `{from: "A", to: "A"}` -- which chain of each state to '
+      + 'compare, not a list');
+  }
+  const request = {
+    from: { text: fromText, name: fromName },
+    to: { text: toText, name: toName },
+  };
+  if (args.hold_still) request.hold_still = args.hold_still;
+  if (args.chains) request.chains = args.chains;
+  if (args.pair_by) request.pair_by = args.pair_by;
+  return { request, fromName, toName };
+}
+
+/** The longest protein chain's sequence, through the core the viewer uses. */
+function longestProteinSequence(text, file) {
+  const found = ACTIONS.summary({ structure: { text, name: file } });
+  let best = '';
+  for (const chain of found.chains || []) {
+    const sequence = String(chain.sequence || '');
+    if (sequence.length > best.length) best = sequence;
+  }
+  return best;
+}
+
+body('other_states', async (context, args) => {
+  let asked = String(args.pdb_id || '').trim();
+  const wanted = String(args.file || '').trim();
+  if (!asked && !wanted) throw new ToolError(OTHER_STATES_NEEDS_SUBJECT);
+
+  let text = '';
+  let file = '';
+  if (wanted) {
+    file = name(wanted);
+    text = await readText(context, file);
+    // `4ake.cif`, `4AKE.pdb`, `4ake` -- the stem is the id when it looks like
+    // one, so a file opened by id still finds its curated row.
+    if (!asked) {
+      const stem = file.replace(/\.(cif|pdb|ent|mmcif|gz)$/i, '');
+      if (PDB_ID.test(stem)) asked = stem;
+    }
+  }
+
+  let searched = null;
+  let search = 'not asked';
+  if (args.search !== false) {
+    if (!text && asked) {
+      try {
+        [file, text] = await loadStructure(context, { pdb_id: asked });
+      } catch (error) {
+        // Not fatal: the curated answer, if there is one, stands on its own.
+        search = `${asked} could not be fetched to read its sequence (${error.message})`;
+      }
+    }
+    if (!text) {
+      if (search === 'not asked') search = 'nothing to take a sequence from';
+    } else {
+      const sequence = longestProteinSequence(text, file || 'structure.pdb');
+      if (!sequence) {
+        search = 'this structure has no protein chain to search with';
+      } else {
+        try {
+          searched = await searchPartners(sequence, {
+            of: asked,
+            limit: Math.max(1, Math.min(Number(args.limit) || PARTNER_LIMIT, 50)),
+          });
+          search = 'done';
+        } catch (error) {
+          search = error.message;
+        }
+      }
+    }
+  }
+
+  return ACTIONS.other_states({
+    id: asked, known: await knownStatesTable(), searched, search,
+  });
+});
+
+body('conformational_shift', async (context, args) => {
+  const { request } = await shiftArguments(context, args);
+  return ACTIONS.conformational_shift(request);
+});
+
+body('shift_frame', async (context, args) => {
+  const fraction = Number(args.fraction);
+  if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+    throw new ToolError(SHIFT_FRACTION_RANGE);
+  }
+  const { request, fromName, toName } = await shiftArguments(context, args);
+  const built = ACTIONS.shift_frame({
+    ...request, fraction, ...(args.method ? { method: args.method } : {}),
+  });
+  const { pdb, ...rest } = built;
+  const out = name(args.name || shiftFrameName(fromName, toName, fraction));
+  const written = await context.campaign.writeFile(out, await carry(context, pdb, fromName, toName));
+  return { file: written, ...rest };
+});
+
+/** `shift-4ake-1ank-050.pdb`: the two endpoints and where between them. */
+function shiftFrameName(fromName, toName, fraction) {
+  const stem = (value) => (stemOf(value).replace(/[^A-Za-z0-9]+/g, '').toLowerCase().slice(0, 12)
+    || 'state');
+  const percent = String(Math.round(fraction * 100)).padStart(3, '0');
+  return `shift-${stem(fromName)}-${stem(toName)}-${percent}.pdb`;
+}

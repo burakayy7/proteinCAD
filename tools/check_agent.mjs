@@ -13,7 +13,7 @@
 // keying by owner, the append-only sequence and the budget arithmetic are the
 // parts most likely to be wrong, and all three run for real here.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -55,6 +55,27 @@ const { Scans } = await import('../web/src/agent/scans.js');
 
 const TABLE = JSON.parse(readFileSync(join(root, 'web/agent-tools.json'), 'utf8'));
 const INSTRUCTIONS = readFileSync(join(root, 'web/agent-instructions.md'), 'utf8');
+
+// What the agent can reach: the prompt, every playbook and every reference. The long
+// manuals moved out of the prompt (19 Dec 2026) so a goal pays for them only when it
+// needs them; a fact that lives there is still told to the agent, and a test that asks
+// "is the agent told X" asks of all of it. `MANUAL(entry)` is a tool's own description
+// plus the former long description kept in its `tool-manuals-*` reference.
+const SKILL_TEXT = Object.fromEntries(readdirSync(join(root, 'web/skills'), { withFileTypes: true })
+  .filter((d) => d.isDirectory())
+  .map((d) => [d.name, readFileSync(join(root, 'web/skills', d.name, 'SKILL.md'), 'utf8')]));
+const REACH = `${INSTRUCTIONS}\n${Object.values(SKILL_TEXT).join('\n')}`;
+function MANUAL(entry) {
+  const sections = Object.entries(SKILL_TEXT)
+    .filter(([name]) => name.startsWith('tool-manuals-'))
+    .map(([, text]) => text)
+    .join('\n');
+  const at = sections.indexOf(`TOOL: ${entry.name}\n`);
+  if (at < 0) return entry.description || '';
+  const rest = sections.slice(at + 6 + entry.name.length);
+  const next = rest.search(/\nTOOL: [a-z_]+\n/);
+  return `${entry.description || ''}\n${next < 0 ? rest : rest.slice(0, next)}`;
+}
 await tools.loadTools(async () => TABLE);
 await tools.loadGuide(async (path) => readFileSync(join(root, 'web', path), 'utf8'));
 
@@ -66,6 +87,13 @@ globalThis.fetch = async (path) => {
   const name = String(path).replace(/^\.?\//, '');
   const body = name === 'agent-tools.json' ? JSON.stringify(TABLE)
     : name === 'agent-instructions.md' ? INSTRUCTIONS
+    // The playbooks ship in web/skills; served off disk like the two above.
+    : /^skills\/[A-Za-z0-9\-/]+(\.json|\.md)$/.test(name)
+      && existsSync(join(root, 'web', name)) ? readFileSync(join(root, 'web', name), 'utf8')
+    // The curated two-state table ships in web/data, and `other_states` fetches
+    // it the same way the viewer does. Off disk here: it is data in this
+    // repository, not the network.
+    : name === 'data/known-states.json' ? readFileSync(join(root, 'web/data/known-states.json'), 'utf8')
     : null;
   if (body === null) throw new Error(`these checks do not use the network (asked for ${path})`);
   return { ok: true, status: 200, async json() { return JSON.parse(body); },
@@ -144,7 +172,8 @@ function fakeModel(turns) {
         text: turn.text || '',
         calls: turn.calls || [],
         searches: 0,
-        usage: { input: 10, output: 5, total: 15, cached: 0, reasoning: 0 },
+        usage: { input: turn.input || 10, output: 5, total: (turn.input || 10) + 5,
+                 cached: 0, reasoning: 0 },
         stored: true,
         status: 'completed',
         truncated: Boolean(turn.truncated),
@@ -331,6 +360,419 @@ section('the stop check says the same thing in both backends');
         `${loop.ASKS_LEAVE.source.slice(0, 40)} / ${py[4].slice(0, 40)}`);
   check('what both point at is in the instructions they share',
         /STOP CHECK/.test(INSTRUCTIONS) && /WORKING A PROBLEM, NOT A RECIPE/.test(INSTRUCTIONS));
+}
+
+section('the record keeps what the model was sent, for studying chats later');
+{
+  const campaign = await freshCampaign('call something that answers at length');
+  const model = fakeModel([{ calls: [{ call_id: 'r1', name: 'x'.repeat(2000),
+                                       arguments: '{}' }] }, { text: 'Read it.' }]);
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).run();
+  const row = (await campaign.events(0, 1000)).find((e) => e.type === 'result');
+  check('a result the timeline shortens is also kept in full',
+        /characters>$/.test(row.result.error) && String(row.full).includes('x'.repeat(2000)),
+        JSON.stringify(row).slice(0, 200));
+  check('and the record says what produced it and what was used',
+        /^[0-9a-f]{8}$/.test(campaign.state.prompt_id)
+          && campaign.state.tools_used['x'.repeat(2000)] === 1
+          && campaign.state.last_reply === 'Read it.');
+}
+
+section('the same refused call is not sent forever, here either');
+{
+  const missing = (n) => ({ calls: [{ call_id: `m${n}`, name: 'open_structure',
+                                      arguments: '{"file":"no-such-file.pdb"}' }] });
+  const campaign = await freshCampaign('open a file that is not there');
+  const model = fakeModel([missing(1), missing(2), missing(3), missing(4), missing(5),
+                           { text: 'Opened 1ubq instead.' }]);
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).run();
+  const results = (await campaign.events(0, 1000)).filter((e) => e.type === 'result')
+    .map((e) => e.result);
+  check('the fourth identical refusal stops the campaign for the person',
+        campaign.state.status === 'blocked' && /open_structure.*4 times/.test(campaign.state.error),
+        `${campaign.state.status}: ${campaign.state.error}`);
+  check('four turns, and the loop stopped there',
+        campaign.state.spent.turns === 4 && model.asked.length === 4,
+        `${campaign.state.spent.turns} turns`);
+  check('the first is plain, the second noted, the third and fourth not run',
+        results.length === 4 && !results[0].repeated
+          && results[1].repeated === loop.repeatNote(2)
+          && results[2].repeated === loop.repeatSkipped(3)
+          && results[3].repeated === loop.repeatSkipped(4)
+          && results[2].error === results[0].error,
+        JSON.stringify(results.map((r) => r.repeated || null)));
+  check('every call has an answer, so the thread stays legal, and each is charged',
+        !(campaign.state.batch || []).length && campaign.state.spent.tool_calls === 4);
+
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const agent = new BrowserAgent({ owner: 'refusals-1', hosted: true });
+  agent.wake = () => {};
+  await agent.message(campaign, 'use 1ubq instead');
+  check("a person's message clears the count", Object.keys(campaign.state.refusals).length === 0);
+
+  // Counted per call, not per run of calls.
+  const open = (id, file) => ({ calls: [{ call_id: id, name: 'open_structure',
+                                          arguments: JSON.stringify({ file }) }] });
+  const mixed = await freshCampaign('try three files, two of them twice');
+  await new loop.Agent(mixed, contextFor(mixed), fakeModel([
+    open('x1', 'a.pdb'), open('x2', 'b.pdb'), open('x3', 'a.pdb'),
+    open('x4', 'b.pdb'), open('x5', 'c.pdb'), { text: 'None of them opens.' },
+  ]), INSTRUCTIONS).run();
+  const mixedResults = (await mixed.events(0, 1000)).filter((e) => e.type === 'result')
+    .map((e) => e.result);
+  check('a different file is a different call, and a second time is noted whatever came between',
+        mixed.state.status === 'idle' && mixedResults.length === 5
+          && [0, 1, 4].every((i) => !mixedResults[i].repeated)
+          && mixedResults[2].repeated === loop.repeatNote(2)
+          && mixedResults[3].repeated === loop.repeatNote(2),
+        JSON.stringify(mixedResults.map((r) => r.repeated && r.repeated.slice(0, 40))));
+
+  check('a key does not care what order the arguments were written in',
+        loop.refusalKey('t', { a: 1, b: [2, { d: 4, c: 3 }] })
+          === loop.refusalKey('t', { b: [2, { c: 3, d: 4 }], a: 1 })
+          && loop.refusalKey('t', { a: 1 }) !== loop.refusalKey('t', { a: 2 })
+          && loop.refusalKey('t', {}) !== loop.refusalKey('u', {}));
+
+  // The words, and the thresholds, are the Python ones.
+  const { execFileSync } = await import('node:child_process');
+  const py = JSON.parse(execFileSync('python3', ['-c',
+    'import json,sys; sys.path.insert(0,"."); from proteincad import agent as a; '
+    + 'print(json.dumps([a.repeat_note(2), a.repeat_note(3), a.repeat_skipped(3), '
+    + 'a.repeat_skipped(4), a.repeat_stopped("submit_design", 4), a.REPEAT_NOTE_AT, '
+    + 'a.REPEAT_SKIP_AT, a.REPEAT_STOP_AT]))'], { cwd: root, encoding: 'utf8' }));
+  check('the notes are the same words as the server agent\'s',
+        py[0] === loop.repeatNote(2) && py[1] === loop.repeatNote(3)
+          && py[2] === loop.repeatSkipped(3) && py[3] === loop.repeatSkipped(4)
+          && py[4] === loop.repeatStopped('submit_design', 4));
+  check('and so are the thresholds',
+        py[5] === loop.REPEAT_NOTE_AT && py[6] === loop.REPEAT_SKIP_AT
+          && py[7] === loop.REPEAT_STOP_AT);
+}
+
+section('a long conversation is folded, in the page, the same way as on the server');
+{
+  const compaction = await import('../web/src/agent/compaction.js');
+  const { execFileSync } = await import('node:child_process');
+  const { isDeepStrictEqual } = await import('node:util');
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+
+  // The log a long campaign leaves, as tools/check_agent.py builds it.
+  const longLog = (calls) => {
+    const events = [];
+    const add = (event) => events.push({ seq: events.length + 1, at: 0, ...event });
+    add({ type: 'goal', text: 'design a real C4 rotor on an axle' });
+    for (let i = 0; i < calls; i += 1) {
+      if (i === 5) add({ type: 'message', role: 'user', text: 'use RFdiffusion3 for the ring, please' });
+      const refused = i % 7 === 3;
+      add({ type: 'call', call_id: `c${i}`, name: 'measure_structure',
+            arguments: { split: 'resi 1-74', file: `ring${i}.pdb` }, cost: 'none' });
+      const rows = Array.from({ length: 24 }, (_, j) => (
+        { index: j, x: 1.5 * j, label: 'residue', state: 'held' }));
+      const details = Object.fromEntries(Array.from({ length: 12 }, (_, j) => (
+        [`detail${j}`, 'a long-ish value for it'])));
+      add({ type: 'result', call_id: `c${i}`, name: 'measure_structure', ok: !refused,
+            result: refused
+              ? { error: `ring${i}.pdb has no chain B to split against; name chains that exist in the file` }
+              : { separation: 12.5 + i, verdict: 'two bodies', chains: ['A', 'B'], rows,
+                  pdb: `<${900 + i} characters>`, ...details } });
+      if (i === 10) {
+        add({ type: 'call', call_id: 'n10', name: 'record_note',
+              arguments: { kind: 'finding', text: 'the rotor needs an axle of 14 A or less; C4 fits at radius 21 A and not at 18' },
+              cost: 'none' });
+        add({ type: 'result', call_id: 'n10', name: 'record_note', ok: true, result: { recorded: true } });
+      }
+      if (i === 12) {
+        add({ type: 'call', call_id: 'd12', name: 'submit_design', arguments: { runner: 'cloud' }, cost: 'gpu' });
+        add({ type: 'declined', call_id: 'd12', tool: 'submit_design', text: 'not today' });
+      }
+      if (i === 20) {
+        add({ type: 'skills', names: ['rotary-motor-axle-ring'], text: 'playbooks loaded',
+              prompt: `[proteinCAD, not the person] A playbook: ${'x'.repeat(400)}` });
+      }
+      if (i === 25) add({ type: 'handover', files: ['a.pdb', 'b.pdb'] });
+    }
+    return events;
+  };
+
+  const events = longLog(40);
+  const lineAt = compaction.plan(events);
+  const folded = compaction.render(events, lineAt);
+  const text = JSON.stringify(folded);
+  const said = folded.filter((i) => i.role === 'user').map((i) => i.content[0].text).join('\n');
+  check('the line sits before the ten newest calls, and every call shown is answered',
+        lineAt > 0 && folded.filter((i) => i.type === 'function_call').length === 10
+          && folded.filter((i) => i.type === 'function_call').map((c) => c.call_id).sort().join()
+            === folded.filter((i) => i.type === 'function_call_output').map((c) => c.call_id).sort().join());
+  check('the goal is first and whole, and what the person said comes before the work after it',
+        folded[0].content[0].text === 'design a real C4 rotor on an axle'
+          && said.indexOf('use RFdiffusion3') < said.indexOf('Earlier work, compacted'));
+  check('an older refusal keeps its words, an older answer its headline numbers',
+        said.includes('REFUSED: ring3.pdb has no chain B to split against')
+          && said.includes('separation=12.5') && said.includes('verdict="two bodies"'));
+  check('a note is kept whole, a decline is kept, and a playbook is a pointer',
+        said.includes('NOTE (finding): the rotor needs an axle of 14 A or less; C4 fits at radius 21 A and not at 18')
+          && !said.includes('record_note {') && said.includes('declined by the person: not today')
+          && (!text.includes('x'.repeat(400)) || text.indexOf('x'.repeat(400)) > 0));
+  check('the folded conversation is much smaller',
+        compaction.size(folded) < 0.6 * compaction.size(compaction.render(events, 0)),
+        `${compaction.size(compaction.render(events, 0))} -> ${compaction.size(folded)}`);
+  check('answers not yet sent go in whole',
+        JSON.stringify(compaction.render(events, lineAt, { c39: 'THE WHOLE ANSWER' }))
+          .includes('THE WHOLE ANSWER'));
+
+  // One log, folded by Python and by the page: the same text, item for item.
+  const dir = mkdtempSync(join(tmpdir(), 'compaction-'));
+  const big = longLog(160);
+  const file = join(dir, 'log.json');
+  writeFileSync(file, JSON.stringify({ short: events, long: big }));
+  const py = JSON.parse(execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, ".")
+from proteincad import compaction as c
+log = json.load(open(sys.argv[1]))
+out = {}
+for name, events in log.items():
+    line = c.plan(events)
+    out[name] = {"line": line, "plain": c.render(events, 0), "folded": c.render(events, line),
+                 "whole": c.render(events, line, {"c39": "WHOLE", "c159": "WHOLE"})}
+print(json.dumps(out, ensure_ascii=False))`, file], { cwd: root, encoding: 'utf8',
+                                                      maxBuffer: 64 * 1024 * 1024 }));
+  // The two languages space their JSON differently (`{"a": 1}` and `{"a":1}`); the
+  // model reads either. What is compared is what the text says, so a call's
+  // arguments and a verbatim answer are read as JSON first. Everything else --
+  // every line of the fold -- is compared as written.
+  const said_ = (items) => items.map((item) => {
+    if (item.type === 'function_call') return { ...item, arguments: JSON.parse(item.arguments) };
+    if (item.type === 'function_call_output') {
+      try { return { ...item, output: JSON.parse(item.output) }; } catch { return item; }
+    }
+    return item;
+  });
+  for (const [name, log] of Object.entries({ short: events, long: big })) {
+    const where = compaction.plan(log);
+    check(`${name} log: the line goes where Python puts it`, py[name].line === where,
+          `${py[name].line} / ${where}`);
+    check(`${name} log: the plain replay is the same, item for item`,
+          isDeepStrictEqual(said_(py[name].plain), said_(compaction.render(log, 0))));
+    check(`${name} log: the folded one is the same, item for item`,
+          isDeepStrictEqual(said_(py[name].folded), said_(compaction.render(log, where))),
+          (() => {
+            const mine = said_(compaction.render(log, where));
+            const theirs = said_(py[name].folded);
+            const at = mine.findIndex((item, n) => !isDeepStrictEqual(item, theirs[n]));
+            return at < 0 ? `lengths ${theirs.length} / ${mine.length}`
+              : `item ${at}: ${JSON.stringify(theirs[at]).slice(0, 200)} / `
+                + `${JSON.stringify(mine[at]).slice(0, 200)}`;
+          })());
+    check(`${name} log: and so is the one with unsent answers whole`,
+          isDeepStrictEqual(said_(py[name].whole),
+                            said_(compaction.render(log, where, { c39: 'WHOLE', c159: 'WHOLE' }))));
+  }
+  check('the words and the thresholds are Python\'s', (() => {
+    const out = JSON.parse(execFileSync('python3', ['-c',
+      'import json,sys; sys.path.insert(0,"."); from proteincad import compaction as c; '
+      + 'print(json.dumps([c.HEADER, c.CONTINUED, c.HARD_TOKENS, c.SOFT_SHARE, c.COLD_SECONDS, '
+      + 'c.KEEP_CALLS, c.MIN_OLD_CALLS, c.MIN_SAVING, c.FULL_LINES, c.LINE_CHARS, c.TERSE_CHARS, '
+      + 'c.ARGUMENT_CHARS, c.NOTE_CHARS, c.SAID_CHARS, c.KEPT_PLAYBOOKS, c.MAX_RESULT_CHARS]))'],
+      { cwd: root, encoding: 'utf8' }));
+    return isDeepStrictEqual(out, [compaction.HEADER, compaction.CONTINUED, compaction.HARD_TOKENS,
+      compaction.SOFT_SHARE, compaction.COLD_SECONDS, compaction.KEEP_CALLS,
+      compaction.MIN_OLD_CALLS, compaction.MIN_SAVING, compaction.FULL_LINES, compaction.LINE_CHARS,
+      compaction.TERSE_CHARS, compaction.ARGUMENT_CHARS, compaction.NOTE_CHARS,
+      compaction.SAID_CHARS, compaction.KEPT_PLAYBOOKS, compaction.MAX_RESULT_CHARS]);
+  })());
+
+  // When.
+  const hard = compaction.HARD_TOKENS;
+  const soft = compaction.softLimit(hard);
+  check('a short conversation is never compacted, a middling one only on a cold cache, a long one always',
+        !compaction.due(soft - 1, 9999, hard)
+          && compaction.due(soft + 1, compaction.COLD_SECONDS, hard)
+          && !compaction.due(soft + 1, compaction.COLD_SECONDS - 1, hard)
+          && compaction.due(hard, 0, hard));
+  const here = globalThis.location;
+  globalThis.location = { search: '?compact=0' };
+  const off = compaction.hardLimit();
+  globalThis.location = { search: '?compact_at=60000' };
+  const other = compaction.hardLimit();
+  globalThis.location = here;
+  check('the page can switch it off, or set the limit', off === 0 && other === 60000
+        && compaction.hardLimit() === hard);
+
+  // The loop: a conversation that has outgrown the limit is folded before the
+  // turn that would have read it, and the turn after is a new thread.
+  const look = (n) => ({ calls: [{ call_id: `l${n}`, name: 'list_library', arguments: '{}' }] });
+  const campaign = await freshCampaign('a long piece of work');
+  const model = fakeModel([
+    ...Array.from({ length: 16 }, (_, n) => ({ ...look(n), input: 200000 })),
+    { ...look(16), input: 30000 }, { text: 'Done.', input: 30000 },
+  ]);
+  await new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS).run();
+  const log = await campaign.events(0, 1000);
+  const compacted = log.filter((e) => e.type === 'compacted');
+  check('a conversation that outgrew the limit is compacted once, and the record says so',
+        compacted.length === 1 && campaign.state.compaction.through === compacted[0].through
+          && /compacted the conversation/.test(compacted[0].text),
+        `${compacted.length} compactions, ${campaign.state.status}`);
+  check('the turn after it is a new thread, with the fold and the newest answers whole',
+        model.asked[16].previousId === '' && model.asked[15].previousId !== ''
+          && JSON.stringify(model.asked[16].items).includes(compaction.HEADER.slice(0, 60))
+          && model.asked[16].items.filter((i) => i.type === 'function_call').length === 10,
+        `previous ${model.asked[16].previousId}`);
+  check('the figures it recorded are the model\'s, less the fixed part',
+        compacted[0].before > 100000 && compacted[0].after < 0.5 * compacted[0].before,
+        `${compacted[0].before} -> ${compacted[0].after}`);
+  check('and the panel draws it', /case 'compacted'/.test(
+    readFileSync(join(root, 'web/src/ui/agent.js'), 'utf8')));
+
+  // Off: nothing is folded however long it gets.
+  globalThis.location = { search: '?compact=0' };
+  const stay = await freshCampaign('a long piece of work, with compaction off');
+  const stayModel = fakeModel([
+    ...Array.from({ length: 20 }, (_, n) => ({ ...look(100 + n), input: 200000 })),
+    { text: 'Done.' },
+  ]);
+  await new loop.Agent(stay, contextFor(stay), stayModel, INSTRUCTIONS).run();
+  globalThis.location = here;
+  check('switched off, a long campaign is never compacted',
+        !(await stay.events(0, 1000)).some((e) => e.type === 'compacted')
+          && stayModel.asked.slice(1).every((r) => r.previousId));
+}
+
+section('the playbooks, in the page, the same as on the server');
+{
+  const skills = await import('../web/src/agent/skills.js');
+  const { execFileSync } = await import('node:child_process');
+  const found = await skills.loadSkills(
+    async (path) => JSON.parse(readFileSync(join(root, 'web', path), 'utf8')),
+    async (path) => readFileSync(join(root, 'web', path), 'utf8'));
+  check('the page reads the playbooks off the index', found.length >= 8, found.join(', '));
+
+  const goals = [
+    'design a calcium-gated hinge that opens when the ion leaves',
+    'open 1UBQ and measure the first strand',
+    'continue from the previous run, last time\'s ring',
+    'the GPU is stuck booting and i think i hit my quota',
+    'build a C4 rotor around an axle and scan its landscape',
+    'a de novo zinc switch from scratch, no mock, with a positive control first',
+    'keep working while i am away overnight and resume the campaign',
+    'fold the best three designs and report the rmsd',
+    'try RFdiffusionAA again; the last job died before sampling with a read-only file system error',
+    'write a gap report: find_placement is missing a way to filter',
+    'mutate residue 45 to tryptophan',
+    'what happens if I change Leu 18 to Ala',
+    'turn lysine 48 into arginine and compare the structures',
+    'score residue 149 with PLACER and report the prmsd',
+  ];
+  const py = JSON.parse(execFileSync('python3', ['-c',
+    'import json,sys; sys.path.insert(0,"."); from proteincad import skills as s; '
+    + 'goals=json.loads(sys.argv[1]); pool=s.load_all(); '
+    + 'names=[n for n in sorted(pool)]; '
+    + 'print(json.dumps({"match":[s.match(g) for g in goals],'
+    + '"index":s.index_text(pool),"names":names,'
+    + '"preload":s.preload_prompt(s.match(goals[0]),pool)}))',
+    JSON.stringify(goals)], { cwd: root, encoding: 'utf8' }));
+  check('the same goal picks the same playbooks in both agents, for every goal tried',
+        goals.every((g, i) => JSON.stringify(skills.match(g)) === JSON.stringify(py.match[i])),
+        goals.map((g, i) => `${JSON.stringify(skills.match(g))}/${JSON.stringify(py.match[i])}`)
+          .join(' '));
+  check('the same playbooks exist', JSON.stringify(skills.names()) === JSON.stringify(py.names));
+  const empty = [];
+  for (const name of skills.names()) {
+    const one = await skills.loaded(name);
+    if (!one || !one.playbook || one.playbook.length < 200) empty.push(name);
+  }
+  check('every playbook body loads through the page', empty.length === 0, empty.join(', '));
+  check('the list in the prompt is word for word the same',
+        skills.indexText() === py.index, `${skills.indexText().length} / ${py.index.length}`);
+  check('and so is the message that puts a playbook in front of the model',
+        (await skills.preloadPrompt(skills.match(goals[0]))) === py.preload);
+  check('at least one goal loaded something, and one loaded nothing',
+        goals.some((g) => skills.match(g).length) && goals.some((g) => !skills.match(g).length));
+
+  const campaign = await freshCampaign('design a calcium-gated hinge that opens when the ion leaves');
+  const { BrowserAgent } = await import('../web/src/agent/browser.js');
+  const agent = new BrowserAgent({ owner: 'skills-1', hosted: true });
+  agent.wake = () => {};
+  const first = await agent.preloadSkills(campaign, goals[0], false);
+  const logged = (await campaign.events(0, 100)).filter((e) => e.type === 'skills');
+  check('a goal brings its playbook in as an event in the record',
+        first.includes('ion-gated-hinge-two-state') && logged.length === 1
+          && logged[0].prompt.startsWith('[proteinCAD, not the person]'), JSON.stringify(first));
+  check('and the panel draws it, in words, with the playbook text one hover away',
+        /case 'skills'/.test(readFileSync(join(root, 'web/src/ui/agent.js'), 'utf8'))
+          && /^playbooks loaded for this: /.test(logged[0].text), logged[0].text);
+  const looped = new loop.Agent(campaign, contextFor(campaign), null, INSTRUCTIONS);
+  const replay = await looped.transcript();
+  check('and a replay carries it right after the goal',
+        replay.length >= 2 && JSON.stringify(replay[1]).includes('playbook: ion-gated-hinge-two-state'));
+  check('saying it again loads nothing more',
+        (await agent.preloadSkills(campaign, 'and the calcium hinge again', true)).length === 0);
+  const next = await agent.preloadSkills(campaign, 'now continue from the previous run', true);
+  check('a message that turns the work into another kind loads that one, queued',
+        next.join() === 'campaign-memory-and-reuse'
+          && JSON.stringify(campaign.state.unsent).includes('campaign-memory-and-reuse'),
+        `${JSON.stringify(next)}; unsent ${JSON.stringify(campaign.state.unsent || null).slice(0, 120)}`);
+
+  const context = contextFor(campaign);
+  const listed = await tools.runTool(context, 'list_skills', {});
+  check('`list_skills` and `load_skill` work in the page',
+        listed.skills.length === found.length
+          && (await tools.runTool(context, 'load_skill', { name: 'capacity-and-cost' })).playbook,
+        `${listed.skills.length} listed, ${found.length} loaded`);
+  let refused = '';
+  try { await tools.runTool(context, 'load_skill', { name: 'nope' }); } catch (e) { refused = e.message; }
+  check('an unknown name is refused with the names there are', /capacity-and-cost/.test(refused));
+
+  // The way back: `?skills=0` on the page turns them off for that visit.
+  globalThis.location = { search: '?x=1&skills=0' };
+  check('with ?skills=0 the page has no playbooks: none listed, none matched',
+        !skills.enabled() && (await skills.loadSkills(
+          async (path) => JSON.parse(readFileSync(join(root, 'web', path), 'utf8')),
+          async (path) => readFileSync(join(root, 'web', path), 'utf8'))).length === 0
+          && skills.names().length === 0 && skills.match('a calcium gated hinge').length === 0
+          && skills.instructionsWithSkills('X') === 'X');
+  const legacy = skills.legacyText();
+  const pyLegacy = execFileSync('python3', ['-c',
+    'import sys; sys.path.insert(0,"."); from proteincad import skills as s; '
+    + 'sys.stdout.write(s.reference_text())'], { cwd: root, encoding: 'utf8' });
+  check('and in its place the references are in the prompt, whole, word for word as on the server',
+        legacy.startsWith('REFERENCE') && legacy === pyLegacy && legacy.length > 100000,
+        `${legacy.length} / ${pyLegacy.length}`);
+  check('so a run without playbooks has the same information, and not less of it',
+        /=== rotary-motor-axle-ring-reference ===/.test(legacy)
+          && /=== tool-manuals-design-reference ===/.test(legacy)
+          && skills.instructionsWithSkills('X', legacy).startsWith('X\n\nREFERENCE'));
+  const flagged = new llm.Settings({ model: 'claude-opus-5-5' }).webFetch;
+  globalThis.location = { search: '?web_fetch=1' };
+  const asked = new llm.Settings({ model: 'claude-opus-5-5' }).webFetch;
+  delete globalThis.location;
+  check('fetching a page is off, and ?web_fetch=1 on the page is how it is asked for',
+        flagged === false && asked === true);
+  await skills.loadSkills(
+    async (path) => JSON.parse(readFileSync(join(root, 'web', path), 'utf8')),
+    async (path) => readFileSync(join(root, 'web', path), 'utf8'));
+  check('and the playbooks are back once the switch is gone', skills.names().length >= 8);
+  check('the list in the prompt stays small (about 4 characters a token)',
+        skills.indexText().length <= 5300, `${skills.indexText().length} characters`);
+  check('and lists no reference: a playbook names the long form it came from',
+        !/-reference`/.test(skills.indexText().replace(/A playbook that is not enough[^\n]*/, ''))
+          && skills.names().some((n) => n.endsWith('-reference')));
+  check('a reference is never matched from a goal, however many of its words are in it',
+        skills.match(skills.names().join(' ')).every((n) => !n.endsWith('-reference')));
+
+  // `web/` is copied over in pieces: a page with this code and no skills/ is a
+  // page without playbooks, and must still start.
+  const none = await skills.loadSkills(async () => { throw new Error('404'); }, async () => '');
+  check('a deployment with no playbooks is a page with none, not an error', none.length === 0
+        || skills.names().length > 0);
+  skills.setLibrary([]);
+  check('and with none, nothing is added to the prompt', skills.indexText() === ''
+        && skills.instructionsWithSkills('X') === 'X');
+  await skills.loadSkills(
+    async (path) => JSON.parse(readFileSync(join(root, 'web', path), 'utf8')),
+    async (path) => readFileSync(join(root, 'web', path), 'utf8'));
 }
 
 section('the approval gate');
@@ -1211,6 +1653,39 @@ section('a scan that would mean nothing is refused');
         && backends.backends[1].why.includes('setup-rosetta'));
 }
 
+section('relax and energy cannot be run out here, and the page says so');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign);
+  const long = [...tools.TOOLS.values()].filter((t) => t.cost === 'long').map((t) => t.name);
+  check('the two tools are in the table as the long kind',
+        long.join(',') === 'relax_structure,structure_energy', long.join(', '));
+  check('and the long kind is not the money kind: the gate that asks about spending is not theirs',
+        !long.some((name) => [...tools.TOOLS.values()].find((t) => t.name === name).cost === 'gpu'));
+  for (const [name, args] of [
+    ['relax_structure', { file: 'ring.pdb' }],
+    ['structure_energy', { file: 'ring.pdb' }],
+    // The long form, with the approval already given: still not a thing a browser can run.
+    ['relax_structure', { file: 'ring.pdb', max_minutes: 30 }],
+  ]) {
+    context.approved = new Set([tools.approvalKey(name, args)]);
+    let refused = null;
+    try { await tools.runTool(context, name, args); } catch (error) { refused = error; }
+    check(`${name} is refused as unreachable from a browser, not asked about`,
+          refused instanceof tools.ToolError && !(refused instanceof tools.NeedsApproval)
+          && refused.message.includes('web browser'), refused && refused.message.slice(0, 50));
+    check(`${name}: and the refusal says nothing was relaxed or measured`,
+          refused && refused.message.includes('Nothing was relaxed and no energy was measured'));
+    check(`${name}: names the repository and the way out`,
+          refused && refused.message.includes('`simulations`')
+          && refused.message.includes('python3 -m proteincad'));
+    check(`${name}: and forbids standing a geometric number in its place`,
+          refused && refused.message.includes('do not put a geometric'));
+  }
+  check('the page does not ask for approval of a long run it cannot make',
+        tools.costOf(context, 'relax_structure', { file: 'ring.pdb', max_minutes: 30 }) === 'long');
+}
+
 section('the GPU cannot be driven by hand out here');
 {
   const campaign = await freshCampaign();
@@ -1398,6 +1873,78 @@ section('the expired thread is replayed, not lost');
         model.seen[1].items.length > 0 && model.seen[1].previousId === '');
 }
 
+section('Stop holds while the model is still answering');
+{
+  const until = async (done) => {
+    for (let i = 0; i < 300 && !done(); i += 1) await new Promise((r) => setTimeout(r, 10));
+    return done();
+  };
+  const usage = { input: 1, output: 1, total: 2, cached: 0, reasoning: 0 };
+
+  // A request that is aborted, the way the real transport does it.
+  {
+    const campaign = await freshCampaign('a model that never answers');
+    campaign.state.unsent = [llm.userMessage('go')];
+    await campaign.save();
+    const model = {
+      settings: new llm.Settings({}), configured: true, whyNot: () => '',
+      respond({ signal }) {
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new llm.LlmError('the campaign was stopped')));
+        });
+      },
+    };
+    const agent = new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS);
+    const running = agent.run();
+    check('the model call is in flight', await until(() => campaign.state.status === 'thinking'),
+          campaign.state.status);
+    agent.stop();
+    await campaign.cancel();
+    await running;
+    const types = (await campaign.events()).map((event) => event.type);
+    check('an aborted call leaves the campaign stopped, not failed',
+          campaign.state.status === 'cancelled' && !campaign.state.error
+          && !types.includes('failed'), `${campaign.state.status} ${types}`);
+    check('and what the turn took off the queue is back on it',
+          campaign.state.unsent.length === 1, JSON.stringify(campaign.state.unsent));
+  }
+
+  // A reply that arrives anyway, because the model did not look at the signal.
+  {
+    const campaign = await freshCampaign('a model that answers late');
+    campaign.state.unsent = [llm.userMessage('go')];
+    await campaign.save();
+    let release;
+    const late = new Promise((resolve) => { release = resolve; });
+    let asked = 0;
+    const model = {
+      settings: new llm.Settings({}), configured: true, whyNot: () => '',
+      async respond() {
+        asked += 1;
+        await late;
+        return { id: 'resp-late', text: '', searches: 0, usage, stored: true,
+                 status: 'completed', truncated: false, why_incomplete: '',
+                 calls: [{ call_id: 'c1', name: 'list_library', arguments: '{}' }] };
+      },
+    };
+    const agent = new loop.Agent(campaign, contextFor(campaign), model, INSTRUCTIONS);
+    const running = agent.run();
+    await until(() => asked === 1);
+    agent.stop();
+    await campaign.cancel();
+    release();
+    await running;
+    const types = (await campaign.events()).map((event) => event.type);
+    check('a late reply does not undo the stop',
+          campaign.state.status === 'cancelled' && campaign.cancelled, campaign.state.status);
+    check('its tool calls were not run, and it was not asked again',
+          !types.includes('call') && asked === 1 && !(campaign.state.batch || []).length,
+          `${types} asked ${asked}`);
+    check('the turn it spent is not counted', campaign.state.spent.turns === 0,
+          String(campaign.state.spent.turns));
+  }
+}
+
 section('two accounts on one browser do not see each other');
 {
   const mine = await store.Campaign.create('user-1', 'mine');
@@ -1500,12 +2047,12 @@ function fakeClaude(script) {
   return { fetch, seen };
 }
 
-async function withClaude(script, work) {
+async function withClaude(script, work, options = {}) {
   const fake = fakeClaude(script);
   const real = globalThis.fetch;
   globalThis.fetch = fake.fetch;
   try {
-    await work(fake, llm.buildModel({ model: 'claude-opus-5-5' }, 'sk-ant-test'));
+    await work(fake, llm.buildModel({ model: 'claude-opus-5-5', ...options }, 'sk-ant-test'));
   } finally {
     globalThis.fetch = real;
   }
@@ -1536,6 +2083,43 @@ await withClaude([{ content: [THOUGHT, SAID, { type: 'text', text: 'Starting.' }
   check('with the signatures kept for next time',
         reply.thread.messages[1].content.filter((b) => b.signature).length === 2);
 });
+
+section('the web tools, newer first, and what a refusal costs');
+await withClaude([{ content: [{ type: 'text', text: 'ok' }] }], async (fake, model) => {
+  await model.respond({ instructions: 'I', tools: tools.schemas(), items: [llm.userMessage('go')] });
+  const kinds = fake.seen[0].body.tools.map((t) => t.type).filter((t) => /^web_/.test(t));
+  check('search is asked for by its current type, and fetching is off unless asked for',
+        kinds.join() === llm.WEB_SEARCH, kinds.join());
+  check('a page costs its length in input tokens on every later turn, so the default is the cheap one',
+        new llm.Settings({}).webFetch === false);
+});
+await withClaude([{ content: [{ type: 'text', text: 'ok' }] }], async (fake, model) => {
+  await model.respond({ instructions: 'I', tools: tools.schemas(), items: [llm.userMessage('go')] });
+  const wanted = fake.seen[0].body.tools.filter((t) => /^web_/.test(t.type));
+  const fetch = wanted[wanted.length - 1];
+  check('asked for, fetch uses its current type',
+        wanted.map((t) => t.type).join() === [llm.WEB_SEARCH, llm.WEB_FETCH].join());
+  check('and is capped: fetches per request, and tokens of any one page',
+        fetch.max_uses === llm.WEB_FETCH_MAX_USES
+          && fetch.max_content_tokens === llm.WEB_FETCH_MAX_TOKENS
+          && fetch.max_content_tokens > 0 && fetch.max_content_tokens <= 8000, JSON.stringify(fetch));
+}, { webFetch: true });
+await withClaude([
+  { refuse: [400, "tools.58: Input tag 'web_search_20260318' found using 'type' does not match "
+                  + 'any of the expected tags'] },
+  { refuse: [400, 'tools.59.web_fetch_20260318: this tool is not available for this model'] },
+  { content: [{ type: 'text', text: 'ok' }] },
+], async (fake, model) => {
+  const reply = await model.respond({ instructions: 'I', tools: tools.schemas(),
+                                      items: [llm.userMessage('go')] });
+  const last = fake.seen[fake.seen.length - 1].body.tools
+    .map((t) => t.type).filter((t) => /^web_/.test(t));
+  check('a model that refuses the newer search is moved to the older, not left without',
+        reply.text === 'ok' && last.join() === llm.WEB_SEARCH_BASIC, last.join());
+  check('and one that refuses fetching loses only that',
+        model.settings.dropped.join() === 'web_search_dynamic,web_fetch',
+        model.settings.dropped.join());
+}, { webFetch: true });
 
 section('what goes wrong with claude');
 await withClaude([{ refuse: [400, 'messages.1: thinking blocks cannot be modified'] }],
@@ -2107,6 +2691,9 @@ section('campaigns follow the account to another laptop');
   await there.writeFile('bigger.pdb', 'ATOM  bigger');
   await B.flush(there);
   const sent = online.calls.find((c) => c[0] === 'tickets');
+  check('the index row says how the chat went',
+        online.index.get(made.id).outcome.turns === 0
+        && JSON.stringify(online.index.get(made.id).outcome).length < 1200);
   check('only what changed is sent: the record, the new events, the new file',
         sent && JSON.stringify(sent[2].slice().sort()) === JSON.stringify([
           'events/000000004-000000005.json', 'files/bigger.pdb', 'state.json']), String(sent && sent[2]));
@@ -2434,16 +3021,54 @@ section('a campaign can be deleted, and only that one');
   check('what is filed under it is there to begin with',
         before.events >= 2 && before.files >= 2 && before.artifacts === 1, JSON.stringify(before));
 
-  // -- while it is working, nothing is removed
-  agent.driver.running.set(goes.state.id, { agent: {}, promise: Promise.resolve() });
-  const refusal = await routes.post(`agent/${goes.state.id}/delete`, {});
-  const said = (await refusal.json()).error || '';
-  check('a campaign that is working is refused, with a way forward',
-        !refusal.ok && /stop it first/i.test(said), `${refusal.status} ${said}`);
-  const intact = await rows(goes.state.id);
-  check('and nothing was removed', intact.files === before.files && intact.events === before.events
+  // -- while it is working, it is stopped and then removed
+  const busy = await made('a campaign that is working');
+  await busy.writeFile('busy.pdb', RING);
+  let told = 0;
+  let loopEnds;
+  const ended = new Promise((resolve) => { loopEnds = resolve; });
+  agent.driver.running.set(busy.state.id,
+    { agent: { stop() { told += 1; loopEnds(); } }, promise: ended });
+  await agent.get(busy.state.id);
+  const workingAnswer = await routes.post(`agent/${busy.state.id}/delete`, {});
+  const workingBody = await workingAnswer.json();
+  check('a campaign that is working is stopped and deleted, not refused',
+        workingAnswer.ok && told === 1 && workingBody.deleted === busy.state.id,
+        `${workingAnswer.status} ${JSON.stringify(workingBody)}`);
+  const busyAfter = await rows(busy.state.id);
+  check('and nothing of it is left',
+        busyAfter.events === 0 && busyAfter.files === 0
+        && (await store.Campaign.load(owner, busy.state.id)) === null, JSON.stringify(busyAfter));
+  const untouched = await rows(goes.state.id);
+  check('the campaign beside it is untouched',
+        untouched.files === before.files && untouched.events === before.events
         && !!(await store.Campaign.load(owner, goes.state.id)));
-  agent.driver.running.delete(goes.state.id);
+
+  // -- one that is stalled: its loop never lets go
+  agent.patience = 30;
+  const stalled = await made('a campaign that is stalled');
+  await stalled.writeFile('stalled.pdb', RING);
+  agent.driver.running.set(stalled.state.id,
+    { agent: { stop() {} }, promise: new Promise(() => {}) });
+  // The loop holds the agent's own copy of the campaign, which is the one a
+  // delete marks -- not whatever else happens to have read the same rows.
+  const held = await agent.get(stalled.state.id);
+  const started = Date.now();
+  const stalledAnswer = await routes.post(`agent/${stalled.state.id}/delete`, {});
+  check('a loop that never lets go does not stop the delete',
+        stalledAnswer.ok && Date.now() - started < 2000, `${stalledAnswer.status}`);
+  check('and it is forgotten', !agent.driver.busy(stalled.state.id));
+  // The loop wakes up now, in the middle of the next step, and writes.
+  await held.append({ type: 'message', role: 'assistant', text: 'I am back' });
+  await held.save();
+  await held.saveThread({ items: [] });
+  let refused = false;
+  try { await held.writeFile('late.pdb', RING); } catch { refused = true; }
+  const stalledAfter = await rows(stalled.state.id);
+  check('what it writes when it wakes puts nothing back',
+        refused && stalledAfter.events === 0 && stalledAfter.files === 0
+        && (await store.Campaign.load(owner, stalled.state.id)) === null
+        && (await held.loadThread()) === null, JSON.stringify(stalledAfter));
 
   // -- when it is not
   const answer = await routes.post(`agent/${goes.state.id}/delete`, {});
@@ -2537,6 +3162,29 @@ section('a campaign is not planned beyond what the day allows');
   check('an owner keeps the full campaign budget',
         (roomy.gpu_jobs ?? store.BUDGET.gpu_jobs) === store.BUDGET.gpu_jobs,
         `gpu_jobs ${roomy.gpu_jobs ?? store.BUDGET.gpu_jobs}`);
+
+  agent.api.quota = async () => ({ daily: 0, used: 0, closed: true, tier: 'guest',
+                                    notice: 'Designing proteins on proteinCAD\'s own GPUs is not open to the public yet' });
+  const shut = await agent.fitBudget(null);
+  check('where the GPU is closed to the account the campaign plans for no GPU jobs at all',
+        shut.gpu_jobs === 0, `gpu_jobs ${shut.gpu_jobs}`);
+  check('and a person asking for five does not get five',
+        (await agent.fitBudget({ gpu_jobs: 5 })).gpu_jobs === 0);
+
+  // The owner has no daily limit: the server sends `daily: null`. `Number(null)`
+  // is 0 and 0 is finite, so a reader that only asked "is it a number" planned a
+  // campaign with no GPU jobs for the one account that is meant to have the most.
+  agent.api.quota = async () => ({ daily: null, concurrent: null, starts: null, used: 31,
+                                    unlimited: true, tier: 'owner', closed: false });
+  const free = await agent.fitBudget(null);
+  check('an account with no daily limit keeps the campaign budget, not zero',
+        free === null || (free.gpu_jobs ?? store.BUDGET.gpu_jobs) === store.BUDGET.gpu_jobs,
+        `gpu_jobs ${free && free.gpu_jobs}`);
+  check('and asking for a bigger one is not cut either',
+        (await agent.fitBudget({ gpu_jobs: 40 })).gpu_jobs === 40);
+  agent.api.quota = async () => ({ daily: null, used: 0 });
+  check('a null daily limit is no limit even when `unlimited` is missing',
+        (await agent.fitBudget({ gpu_jobs: 7 })).gpu_jobs === 7);
 
   agent.api.quota = async () => { throw new Error('offline'); };
   check('and not knowing the allowance does not stop a campaign starting',
@@ -2993,6 +3641,22 @@ section('a design around an ion goes through the browser agent');
   check('a site lists the atoms it has, which is what a condition is written in',
         seen.atom_names.A201.atoms.join() === 'CA' && seen.atom_names.A201.residue === 'CA',
         JSON.stringify(seen.atom_names));
+  // A site typed with spaces in a list, as a model types it, is the site it
+  // meant; one that is still wrong comes back naming the word and the whole
+  // expression, because the transcript is all anyone has afterwards.
+  const spaced = await tools.TOOLS.get('inspect_site').run(context, {
+    file: 'ion.pdb', site: '(chain A and resi 200, 201, 202)',
+  });
+  check('a list typed with spaces inside a bracket finds the same residue',
+        spaced.atom_names && spaced.atom_names.A201 && spaced.atom_names.A201.residue === 'CA',
+        JSON.stringify(spaced).slice(0, 200));
+  const bad = await (async () => {
+    try { await tools.TOOLS.get('inspect_site').run(context, { file: 'ion.pdb', site: '(resi 200 to 202)' }); return ''; }
+    catch (error) { return error.message; }
+  })();
+  check('a site that does not parse names the stray word, the way out and the expression',
+        /found "to"/.test(bad) && /resi 59-62/.test(bad) && /the expression was: \(resi 200 to 202\)/.test(bad),
+        bad);
   const manual = await tools.TOOLS.get('rfd3_guide').run(context, { topic: 'rotor' });
   check('the manual reads the same here as on a laptop',
         /not part of the symmetry/.test(manual.text) && manual.topics.includes('errors'));
@@ -3596,9 +4260,10 @@ section('a state can be weighted, and negatively');
 
   // The brief is the agent's only description of its own tool surface.
   const brief = readFileSync(join(root, 'web/agent-instructions.md'), 'utf8');
-  check('the brief describes the weight and says what all-positive weights are',
-        /weight/.test(brief) && /COMPATIBILITY/.test(brief)
-        && /DISFAVOUR|disfavour/.test(brief));
+  const reach = `${brief}\n${SKILL_TEXT['two-state-sequence-design']}`;
+  check('the playbook describes the weight and says what all-positive weights are',
+        /weight/.test(reach) && /COMPATIBILITY/.test(reach)
+        && /DISFAVOUR|disfavour/.test(reach));
 }
 
 /* the instrument for the thresholds the brief quotes: an ion's coordination shell */
@@ -3762,13 +4427,13 @@ section('an ion site is measured, and the side its donors come from is the verdi
   check('and its description leads with the across question',
         /across_split/.test(entry.description) && /cannot close a hinge/.test(entry.description));
   check('and names its own sources rather than asserting the numbers',
-        /Brese & O'Keeffe \(1991\)/.test(entry.description)
-        && /CheckMyMetal/.test(entry.description));
+        /Brese & O'Keeffe \(1991\)/.test(MANUAL(entry))
+        && /CheckMyMetal/.test(MANUAL(entry)));
   check('and says plainly that only calcium has a band here',
-        /WITHOUT a band/.test(entry.description)
-        && /not a fixed fraction of the formal\s+charge/.test(entry.description));
-  const guide = readFileSync(join(root, 'web/agent-instructions.md'), 'utf8');
-  check('the brief points at metal_site where it quotes CheckMyMetal',
+        /WITHOUT a band/.test(MANUAL(entry))
+        && /not a fixed fraction of the formal\s+charge/.test(MANUAL(entry)));
+  const guide = `${INSTRUCTIONS}\n${SKILL_TEXT['ion-site-tools']}`;
+  check('the playbook points at metal_site where it quotes CheckMyMetal',
         /metal_site/.test(guide) && /CheckMyMetal/.test(guide));
 }
 
@@ -4187,11 +4852,11 @@ section('an ion is placed, and the readers read the file it writes');
         && (entry.parameters.required || []).join(',') === 'file,ion',
         JSON.stringify(Object.keys(entry.parameters.properties || {})));
   check('and its description says to name the atoms rather than the residues',
-        /Name the coordinating ATOMS/.test(entry.description || '')
-        && /0\.38 A/.test(entry.description || ''), '');
-  check('the brief tells the agent the ion has to be in the file first',
-        /place_ion/.test(INSTRUCTIONS)
-        && /place_ion[\s\S]{0,900}metal_site/.test(INSTRUCTIONS));
+        /Name the coordinating ATOMS/.test(MANUAL(entry))
+        && /0\.38 A/.test(MANUAL(entry)), '');
+  check('the playbook tells the agent the ion has to be in the file first',
+        /place_ion/.test(SKILL_TEXT['ion-site-tools'])
+        && /PUT THE ION IN THE FILE FIRST/.test(SKILL_TEXT['ion-site-tools']));
 }
 
 /* the refusal that stops the documented failure: a second state that was typed */
@@ -4645,23 +5310,24 @@ section('coupling_plan: the tool both agents are handed');
           .join(',') === 'label_sites,cutoff,shell_clearance,buried_sasa,min_samples,limit',
         Object.keys(schema.properties).filter((key) => !schema.required.includes(key)).join(','));
   check('the description tells the model a dye pair by name is refused',
-        /dye pair BY NAME is refused/.test(entry.description));
+        /dye pair BY NAME is refused/.test(MANUAL(entry)));
   check('and that the reply is a checklist for a bench scientist, not a protocol',
-        /checklist for a\s+bench scientist/.test(entry.description)
-        && /not a validated\s+protocol/.test(entry.description));
+        /checklist for a\s+bench scientist/.test(MANUAL(entry))
+        && /not a validated\s+protocol/.test(MANUAL(entry)));
   check('and that nothing in it claims the mutant loses the site',
-        /PRE-REGISTERED PREDICTION/.test(entry.description));
+        /PRE-REGISTERED PREDICTION/.test(MANUAL(entry)));
   check('and that there are no populations in it',
-        /no populations in it/.test(entry.description));
-  check('the brief tells the model the tool exists and when to reach for it',
-        /coupling_plan/.test(INSTRUCTIONS)
-        && /COUPLED, NOT OBSERVED SEPARATELY/.test(INSTRUCTIONS));
-  check('and that the brief puts its section after the switch gate, and names it in '
-        + 'the build order before that',
-        INSTRUCTIONS.indexOf('WHETHER IT SWITCHED')
-          < INSTRUCTIONS.indexOf('COUPLED, NOT OBSERVED SEPARATELY')
-        && INSTRUCTIONS.indexOf('coupling_plan, before you write the report')
-          < INSTRUCTIONS.indexOf('WHETHER IT SWITCHED'));
+        /no populations in it/.test(MANUAL(entry)));
+  check('the playbook tells the model the tool exists and when to reach for it',
+        /coupling_plan/.test(SKILL_TEXT['reading-switch-evidence'])
+        && /COUPLING_PLAN/.test(SKILL_TEXT['reading-switch-evidence']));
+  const sw = SKILL_TEXT['reading-switch-evidence-reference'];
+  check('and that the long form puts its section after the switch gate, and the hinge '
+        + 'build order names it before that',
+        sw.indexOf('WHETHER IT SWITCHED')
+          < sw.indexOf('COUPLED, NOT OBSERVED SEPARATELY')
+        && /coupling_plan, before you write the report/.test(
+          SKILL_TEXT['ion-gated-hinge-two-state-reference']));
 }
 
 section('coupling_plan: the same request through both agents');
@@ -4853,17 +5519,17 @@ section('stereochemistry: the tool both agents are handed');
           'twist_limit', 'eclipsed_limit', 'limit', 'interface']
           .every((key) => key in entry.parameters.properties));
   check('the description refuses the three words before it says anything else',
-        /no clashscore, no Ramachandran outlier percentage/i.test(entry.description)
-        && /and those words are not used/.test(entry.description));
+        /NOT a clashscore and NOT an outlier\s+percentage/.test(MANUAL(entry))
+        && /those words are not used for them/.test(MANUAL(entry)));
   check('and warns that a backbone with no side chains cannot fail a side-chain test',
-        /NOTHING TO CHECK/.test(entry.description)
-        && /a reply full of zeros reads as a\s+pass/.test(entry.description));
+        /NOTHING TO CHECK/.test(MANUAL(entry))
+        && /a reply full of zeros reads as a\s+pass/.test(MANUAL(entry)));
   check('and says nothing is substituted while a backend is absent',
-        /Nothing is\s+substituted/.test(entry.description)
-        && /Neither has ever run in this project/.test(entry.description));
-  check('the brief tells the model the tool exists, and when it is worth running',
-        /stereochemistry/.test(INSTRUCTIONS)
-        && /STRAIN, CLASHES AND BURIED UNSATS/.test(INSTRUCTIONS));
+        /Nothing is\s+substituted/.test(MANUAL(entry))
+        && /PyRosetta[^.]*has never run in this project/.test(MANUAL(entry)));
+  check('the playbook tells the model the tool exists, and when it is worth running',
+        /stereochemistry/.test(SKILL_TEXT['reading-switch-evidence'])
+        && /STEREOCHEMISTRY/.test(SKILL_TEXT['reading-switch-evidence']));
 }
 
 section('stereochemistry: the same request through both agents');
@@ -4901,6 +5567,12 @@ section('stereochemistry: the same request through both agents');
     + '    print(json.dumps({"refused": str(error)}))\n';
   const throughPython = (sent) => JSON.parse(execFileSync(
     'python3', ['-c', driver], { cwd: root, encoding: 'utf8',
+      // These checks are about a server that has NO clashscore backend. Whether this
+      // machine has reduce and probe is not their business: name an empty directory,
+      // and the lookup does not fall back to PATH. The installed case is in
+      // check_agent.py and tools/check_molprobity.py.
+      env: { ...process.env, PROTEINCAD_MOLPROBITY_DIR: '/nonexistent-molprobity-dir',
+        PROTEINCAD_CCTBX: '/nonexistent-cctbx-dir' },
       input: JSON.stringify({ files: { 'cam.pdb': cam }, args: sent }),
       maxBuffer: 64 * 1024 * 1024 }));
   const python = throughPython(args);
@@ -4929,7 +5601,10 @@ section('stereochemistry: the same request through both agents');
         `${fromPage.map((r) => r.id)} / ${fromServer.map((r) => r.id)}`);
   check('the page says it cannot ask them; the server says what is missing from it',
         fromPage.every((row) => /not asked here/.test(row.why))
-        && /none of them is on PATH/.test(fromServer.find((row) => row.id === 'probe').why)
+        && /neither is installed.*python3 -m proteincad\.stereo setup/
+          .test(fromServer.find((row) => row.id === 'probe').why)
+        && /cctbx validator is not installed.*install\.sh/
+          .test(fromServer.find((row) => row.id === 'cctbx').why)
         && /PyRosetta is not installed/
           .test(fromServer.find((row) => row.id === 'rosetta').why),
         fromServer.map((row) => row.why.slice(0, 40)).join(' | '));
@@ -4942,6 +5617,843 @@ section('stereochemistry: the same request through both agents');
   check('both verdicts end on no canonical backend having answered',
         /No canonical backend answered/.test(pageVerdict)
         && /No canonical backend answered/.test(serverVerdict));
+}
+
+
+/* ----------------------------------------------------------------- point mutation
+
+   `mutate_residue`, the pair `predict_structure` sends with `mutate`, and `compare_mutant`: the
+   page's bodies, asked the same questions as the Python tool (tools/mutation_driver.py) and held
+   to the same numbers and the same words. No model runs. A "prediction" here is a fixture with
+   noise added -- what the comparison has to read -- so the numbers say what the code does with
+   such input, and nothing about what Boltz-1 does, because it has never been run on this.   */
+
+section('point mutation: the page and the server answer the same questions the same way');
+{
+  const { execFileSync } = await import('node:child_process');
+  const ubq = readFileSync(join(root, 'tools/fixtures/rcsb/1ubq.pdb'), 'utf8');
+  const entryOf = (name) => TABLE.tools.find((t) => t.name === name);
+
+  check('both tools are in the table, free, and have bodies on the page',
+        ['mutate_residue', 'compare_mutant'].every((n) => entryOf(n) && entryOf(n).cost === 'none'
+          && tools.TOOLS.has(n)));
+  check('and predict_structure gained `mutate`, `baseline` and `baseline_job`, nothing else new',
+        ['mutate', 'baseline', 'baseline_job'].every((k) => k in entryOf('predict_structure').parameters.properties)
+        && !['mutant', 'mutation', 'mutations', 'wild_type', 'group']
+          .some((k) => k in entryOf('predict_structure').parameters.properties));
+
+  // ------------------------------------------------------------ the stand-ins
+  const mulberry = (seed) => () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const jitter = (text, seed, sigma = 0.25) => {
+    const next = mulberry(seed);
+    const gauss = () => Math.sqrt(-2 * Math.log(next() || 1e-12)) * Math.cos(2 * Math.PI * next());
+    return text.split('\n').map((line) => {
+      if (!/^(ATOM  |HETATM)/.test(line)) return line;
+      const [dx, dy, dz] = [gauss() * sigma, gauss() * sigma, gauss() * sigma];
+      const f = (value, d) => (parseFloat(value) + d).toFixed(3).padStart(8);
+      return line.slice(0, 30) + f(line.slice(30, 38), dx) + f(line.slice(38, 46), dy)
+        + f(line.slice(46, 54), dz) + line.slice(54);
+    }).join('\n');
+  };
+  const commandOf = (seed, recycles = 3, steps = 200, samples = 2) =>
+    `python -m boltz.main predict /w/inputs --model boltz1 --recycling_steps ${recycles} `
+    + `--sampling_steps ${steps} --diffusion_samples ${samples} --step_scale 1.638 --seed ${seed} `
+    + '--num_workers 0';
+  const finished = (id, texts, source, o = {}) => {
+    const status = o.status || 'done';
+    const seed = o.seed ?? 11;
+    return {
+      state: {
+        id, status, model: o.model || 'ec2', kind: o.kind || 'predict', mode: 'structure',
+        source, progress: texts.length, stage: '', total: texts.length,
+        command: status === 'done' && o.command !== false
+          ? commandOf(seed, o.recycles ?? 3, o.steps ?? 200, texts.length) : '',
+        error: o.error || '',
+        designs: status === 'done' ? texts.map((_, i) => ({
+          name: `boltz_${String(i + 1).padStart(2, '0')}`, atoms: 1,
+          metrics: { seed, rank: i + 1, ...(o.placeholder ? { placeholder: true } : {}) } })) : [],
+      },
+      texts: status === 'done' ? texts : [],
+    };
+  };
+
+  // The mutated structure comes out of the page's own tool, so that a bug in it shows here.
+  const maker = await freshCampaign('make the mutant');
+  await maker.writeFile('1ubq.pdb', ubq);
+  const makerContext = contextFor(maker, fakeApi());
+  const made = await tools.runTool(makerContext, 'mutate_residue',
+                                   { file: '1ubq.pdb', changes: { 'A-45': 'TRP' } });
+  const mutantText = await maker.readFile(made.file);
+  const provenance = [{ chain: 'A', number: 45, insertion: '', id: 'A', index: 44,
+    from: 'PHE', to: 'TRP' }];
+  const makePair = (o = {}) => {
+    const n = o.samples ?? 2;
+    const wild = Array.from({ length: n }, (_, k) => jitter(ubq, 100 + k));
+    const mut = Array.from({ length: n }, (_, k) => jitter(mutantText, 200 + k,
+      o.mutantSigma ?? 0.25));
+    return {
+      wild: finished('2', wild, { file: o.file || '1ubq.pdb', group: 'g1' }, o.wild || {}),
+      mutant: finished('1', mut, { file: '1ubq.pdb', mutations: provenance, group: 'g1' },
+        o.mutant || {}),
+    };
+  };
+
+  /** The page's api over finished jobs, recording what it is asked to send. */
+  const mutantApi = (held = [], o = {}) => {
+    const by = new Map(held.map((j) => [String(j.state.id), j]));
+    const api = fakeApi();
+    api.cancelled = [];
+    let count = 0;
+    api.predict = async (payload) => {
+      count += 1;
+      api.sent.push(['predict', payload]);
+      if (o.failOn === count) throw new Error('the queue is closed');
+      const mutate = payload.settings.mutate;
+      return {
+        id: String(100 + count), status: 'queued', total: payload.settings.samples,
+        chains: [{ id: 'A', type: 'protein', length: 76, msa: false }],
+        source: o.oldServer ? { file: payload.name }
+          : { file: payload.name, group: payload.settings.group,
+            ...(mutate ? { mutations: provenance } : {}) },
+      };
+    };
+    api.job = async (id) => {
+      api.sent.push(['job', id]);
+      const found = by.get(String(id));
+      if (!found) throw new Error(`no job ${id}`);
+      return found.state;
+    };
+    api.designText = async (id, index) => by.get(String(id)).texts[index];
+    api.cancel = async (id) => { api.cancelled.push(String(id)); return { id, status: 'cancelled' }; };
+    return api;
+  };
+  const stateOf = (spent = 0, budget = 12) => ({ budget: { gpu_jobs: budget }, spent: { gpu_jobs: spent } });
+  const withCampaign = async (api, files = { '1ubq.pdb': ubq }, state = null) => {
+    const campaign = await freshCampaign('point mutation');
+    for (const [name, text] of Object.entries(files)) await campaign.writeFile(name, text);
+    if (state) {
+      campaign.state.budget = { ...campaign.state.budget, ...state.budget };
+      campaign.state.spent = { ...campaign.state.spent, ...state.spent };
+    }
+    return { campaign, context: contextFor(campaign, api) };
+  };
+  /** What the page says: a reply, a refusal, or the approval sentence it asks with. */
+  const inPage = async (context, tool, args, approve = false) => {
+    if (approve) context.approved.add(tools.approvalKey(tool, args));
+    try { return { reply: await tools.runTool(context, tool, args) }; }
+    catch (error) {
+      if (error instanceof tools.NeedsApproval) return { asks: error.why };
+      if (error instanceof tools.ToolError) return { refused: error.message };
+      throw error;
+    }
+  };
+  /** What the Python tool says to the same request. */
+  // The driver answers in about 0.2 s. On 22 Dec one call sat for five minutes with its stdin pipe
+  // open and empty (node inside execFileSync, python inside json.load): seen once here, twice by the
+  // agent that wrote it, never again in 330 calls. Not root-caused. An unbounded wait would freeze
+  // tools/push-adumbra.sh, so each call is bounded and tried once more, and a second stall fails
+  // the check by name instead of hanging it.
+  const inPython = (request) => {
+    const input = JSON.stringify(request);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return JSON.parse(execFileSync(
+          'python3', [join(root, 'tools/mutation_driver.py')],
+          { cwd: root, encoding: 'utf8', input, maxBuffer: 64 * 1024 * 1024,
+            timeout: 30000, killSignal: 'SIGKILL' }));
+      } catch (error) {
+        if (error.code !== 'ETIMEDOUT') throw error;
+        if (attempt === 2) throw new Error(`mutation_driver.py stalled twice for 30 s on ${request.tool}`);
+      }
+    }
+  };
+  const drift = [];
+  const compare = (a, b, path) => {
+    const left = a === undefined ? 'absent' : (a === null ? 'null' : typeof a);
+    const right = b === undefined ? 'absent' : (b === null ? 'null' : typeof b);
+    if (left !== right) { drift.push(`${path}: ${left} / ${right}`); return; }
+    if (Array.isArray(a) !== Array.isArray(b)) { drift.push(`${path}: array / not`); return; }
+    if (a && typeof a === 'object') {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        compare(a[key], b[key], `${path}.${key}`);
+      }
+      return;
+    }
+    if (a !== b) drift.push(`${path}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`);
+  };
+  const same = (page, server, label, skip = []) => {
+    drift.length = 0;
+    const strip = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => !skip.includes(k)));
+    compare(strip(page), strip(server), 'reply');
+    check(label, drift.length === 0, drift.slice(0, 4).join(' | '));
+  };
+
+  // -------------------------------------------------------------- mutate_residue
+  {
+    const { campaign, context } = await withCampaign(fakeApi());
+    const page = await inPage(context, 'mutate_residue',
+                              { file: '1ubq.pdb', changes: { 'A-45': 'TRP' } });
+    const server = inPython({ tool: 'mutate_residue', files: { '1ubq.pdb': ubq },
+      args: { file: '1ubq.pdb', changes: { 'A-45': 'TRP' } } });
+    check('a swap is written beside its source, named for what changed',
+          page.reply && page.reply.file === '1ubq-F45W.pdb'
+          && (await campaign.readFile('1ubq.pdb')) === ubq, page.refused || page.reply.file);
+    const seqOf = (text) => new Map(text.split('\n')
+      .filter((l) => l.startsWith('ATOM  ') && l.slice(12, 16) === ' CA ')
+      .map((l) => [`${l[21]}${l.slice(22, 26).trim()}`, l.slice(17, 20)]));
+    const [was, now] = [seqOf(ubq), seqOf(await campaign.readFile('1ubq-F45W.pdb'))];
+    const changed = [...was.keys()].filter((k) => was.get(k) !== now.get(k));
+    check('its sequence differs from the source at the changed residue only',
+          changed.join() === 'A45' && now.get('A45') === 'TRP' && now.size === was.size,
+          changed.join());
+    same(page.reply, server.reply, 'TWO AGENTS, ONE CONTRACT: a swap comes back identical from both');
+    check('and the server wrote the file of the same name', server.written.join() === '1ubq-F45W.pdb',
+          server.written.join());
+
+    const scanned = await inPage(context, 'mutate_residue', { file: '1ubq.pdb', scan: 'A-45' });
+    const serverScan = inPython({ tool: 'mutate_residue', files: { '1ubq.pdb': ubq },
+      args: { file: '1ubq.pdb', scan: 'A-45' } });
+    check('a scan ranks 19 alternatives and writes no file',
+          scanned.reply.alternatives.length === 19 && scanned.reply.written === null
+          && serverScan.written.length === 0
+          && (await campaign.listFiles()).map((f) => f.name).sort().join() === '1ubq-F45W.pdb,1ubq.pdb',
+          String(scanned.reply.alternatives.length));
+    same(scanned.reply, serverScan.reply, 'and the scan is identical from both');
+
+    // An mmCIF file, as the RCSB writes one, is read by both and comes out as PDB.
+    const cif = execFileSync('python3', ['-c',
+      'import sys; sys.path.insert(0,"tools"); from cif_text import pdb_to_cif; '
+      + 'print(pdb_to_cif(sys.stdin.read(), entry="1UBQ"), end="")'],
+    { cwd: root, encoding: 'utf8', input: ubq });
+    await campaign.writeFile('1ubq.cif', cif);
+    const fromCif = await inPage(context, 'mutate_residue', { file: '1ubq.cif', changes: 'A:F45W' });
+    const fromCifServer = inPython({ tool: 'mutate_residue', files: { '1ubq.cif': cif },
+      args: { file: '1ubq.cif', changes: 'A:F45W' } });
+    const cifNow = seqOf((await campaign.readFile(fromCif.reply?.file || 'missing')) || '');
+    check('an mmCIF file in the workspace works on the page: it comes out as PDB, one residue changed',
+          fromCif.reply && fromCif.reply.file === '1ubq-F45W.pdb'
+          && [...was.keys()].filter((k) => was.get(k) !== cifNow.get(k)).join() === 'A45',
+          fromCif.refused || fromCif.reply.file);
+    same(fromCif.reply, fromCifServer.reply, 'and the same answer comes from the server');
+
+    const none = await inPage(context, 'mutate_residue', { file: '1ubq.pdb', scan: 'A-10' });
+    const noneServer = inPython({ tool: 'mutate_residue', files: { '1ubq.pdb': ubq },
+      args: { file: '1ubq.pdb', scan: 'A-10' } });
+    check('a position where nothing fits (a glycine at positive phi) says so, from both',
+          none.reply.fits.length === 0 && /do not spend a prediction/.test(none.reply.verdict)
+          && none.reply.verdict === noneServer.reply.verdict, none.reply.verdict.slice(0, 70));
+
+    for (const [label, args] of [
+      ['a residue that is not one of the twenty', { changes: { 'A-45': 'HIE' } }],
+      ['the residue it already is', { changes: { 'A-45': 'PHE' } }],
+      ['a wrong wild type', { changes: 'A:L45W' }],
+      ['a chain that is not there', { changes: { 'Z-1': 'ALA' } }],
+      ['a residue that is not there', { changes: { 'A-999': 'ALA' } }],
+      ['a scan of a residue that is not there', { scan: 'A-999' }],
+      ['a scan it cannot read', { scan: 'forty-five' }],
+      ['changes and a scan together', { changes: { 'A-45': 'TRP' }, scan: 'A-45' }],
+      ['nothing to do', {}],
+      ['its own source name', { changes: { 'A-45': 'TRP' }, name: '1ubq.pdb' }],
+    ]) {
+      const ask = { file: '1ubq.pdb', ...args };
+      const p = await inPage(context, 'mutate_residue', ask);
+      const s = inPython({ tool: 'mutate_residue', files: { '1ubq.pdb': ubq }, args: ask });
+      check(`mutate_residue refuses ${label}, in the same words`,
+            typeof p.refused === 'string' && p.refused.length > 30 && p.refused === s.refused,
+            `${(p.refused || '').slice(0, 60)} / ${(s.refused || '').slice(0, 60)}`);
+    }
+    const open = await inPage(context, 'mutate_residue', { file: '1ubq.pdb', changes: { 'A-45': 'PRO' } });
+    const openServer = inPython({ tool: 'mutate_residue', files: { '1ubq.pdb': ubq },
+      args: { file: '1ubq.pdb', changes: { 'A-45': 'PRO' } } });
+    same(open.reply, openServer.reply, 'a proline (its ring may not close) comes back identical too');
+  }
+
+  // ------------------------------------------------------------ the pair, in the page
+  {
+    const api = mutantApi();
+    const { campaign, context } = await withCampaign(api, { '1ubq.pdb': ubq }, stateOf());
+    const args = { file: '1ubq.pdb', mutate: 'A:F45W' };
+    const asked = await inPage(context, 'predict_structure', args);
+    check('a pair stops for approval and nothing is sent before the person says yes',
+          asked.asks && !api.sent.some(([w]) => w === 'predict'), asked.refused || '');
+    check('the sentence says wild type and mutant, and two jobs',
+          /wild type and mutant/.test(asked.asks) && /2 jobs/.test(asked.asks), asked.asks);
+    const serverAsks = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+      state: stateOf(), args: { ...args, runner: 'ec2' } });
+    check('the server asks about the same pair, in the same words about what it is',
+          /wild type and mutant \(A:F45W\)/.test(serverAsks.asks)
+          && /wild type and mutant \(A:F45W\)/.test(asked.asks)
+          && /2 jobs of 2 structures each, with the same seed/.test(asked.asks)
+          && /2 jobs of 2 structures each, with the same seed/.test(serverAsks.asks),
+          serverAsks.asks);
+    const ran = await inPage(context, 'predict_structure', args, true);
+    const sent = api.sent.filter(([w]) => w === 'predict').map(([, p]) => p);
+    check('two predictions are sent: the mutant first, then the wild type',
+          sent.length === 2 && sent[0].settings.mutate && !sent[1].settings.mutate,
+          `${sent.length} sent`);
+    check('with one non-zero seed, one group, and the same samples',
+          sent[0].settings.seed > 0 && sent[0].settings.seed === sent[1].settings.seed
+          && sent[0].settings.group === sent[1].settings.group
+          && /^mut-[0-9a-f]{8}$/.test(sent[0].settings.group)
+          && sent[0].settings.samples === 2 && sent[1].settings.samples === 2,
+          JSON.stringify([sent[0].settings.seed, sent[1].settings.seed, sent[0].settings.group]));
+    check('the mutation is sent as the wanted residues, and the wild type carries none',
+          JSON.stringify(sent[0].settings.mutate) === '{"A-45":"TRP"}', JSON.stringify(sent[0].settings.mutate));
+    check('the reply carries both job ids, the seed and the group, and says how to read the pair',
+          ran.reply.jobs.length === 2 && ran.reply.mutant.job === '101' && ran.reply.baseline.job === '102'
+          && ran.reply.baseline.reused === false && ran.reply.seed === sent[0].settings.seed
+          && /compare_mutant/.test(ran.reply.how_to_read) && /not evidence of no effect/.test(ran.reply.how_to_read),
+          JSON.stringify(ran.reply.jobs));
+    const serverRan = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+      state: stateOf(), approved: true, args: { ...args, runner: 'ec2' } });
+    check('the server sends the same shape: two jobs, same seed and group, the mutant carrying it',
+          serverRan.sent.length === 2 && serverRan.sent[0].seed === serverRan.sent[1].seed
+          && serverRan.sent[0].seed > 0 && serverRan.sent[0].group === serverRan.sent[1].group
+          && serverRan.sent[0].mutated.join() === 'TRP' && serverRan.sent[1].mutated.length === 0
+          && serverRan.sent[0].samples === 2, JSON.stringify(serverRan.sent));
+    same(Object.fromEntries(Object.keys(ran.reply).map((k) => [k, typeof ran.reply[k]])),
+         Object.fromEntries(Object.keys(serverRan.reply).map((k) => [k, typeof serverRan.reply[k]])),
+         'and the reply has the same fields, of the same kinds, from both',
+         ['no_alignment', 'runner', 'chains', 'notes', 'thresholds']);
+    check('a pair is two GPU jobs, one call is one',
+          tools.gpuJobsIn('predict_structure', args) === 2
+          && tools.gpuJobsIn('predict_structure', { file: 'x' }) === 1
+          && tools.gpuJobsIn('predict_structure', { ...args, baseline_job: 5 }) === 1
+          && tools.gpuJobsIn('predict_structure', { ...args, baseline: false }) === 1
+          && tools.gpuJobsIn('fold_design', args) === 1);
+
+    // an ordinary call is untouched
+    const plainApi = mutantApi();
+    const plain = await withCampaign(plainApi);
+    await inPage(plain.context, 'predict_structure', { file: '1ubq.pdb' }, true);
+    const [, plainPayload] = plainApi.sent.find(([w]) => w === 'predict');
+    check('a call with no `mutate` sends one job, with no mutation and no group',
+          plainApi.sent.filter(([w]) => w === 'predict').length === 1
+          && !('mutate' in plainPayload.settings) && !('group' in plainPayload.settings),
+          Object.keys(plainPayload.settings).join());
+
+    // the budget, above the gate, in the server's words
+    for (const spent of [10, 11, 12]) {
+      const p = await withCampaign(mutantApi(), { '1ubq.pdb': ubq }, stateOf(spent));
+      const page = await inPage(p.context, 'predict_structure', args);
+      const server = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+        state: stateOf(spent), args: { ...args, runner: 'ec2' } });
+      check(`with ${12 - spent} GPU job(s) left the page and the server answer alike`,
+            spent === 10 ? Boolean(page.asks && server.asks)
+              : typeof page.refused === 'string' && page.refused === server.refused
+                && /takes 2/.test(page.refused),
+            (page.refused || page.asks || '').slice(0, 90));
+    }
+
+    // refused above the gate, with the server's words
+    for (const [label, bad] of [
+      ['a substitution that is not one', { mutate: 'A:F45HIE' }],
+      ['a wrong wild type', { mutate: 'A:L45W' }],
+      ['a job instead of a file', { file: undefined, job: 1, mutate: 'A:F45W' }],
+      ['`baseline_job` with nothing to mutate', { mutate: undefined, baseline_job: 2 }],
+      ['`baseline: false` with no seed', { baseline: false }],
+    ]) {
+      const ask = Object.fromEntries(Object.entries({ ...args, ...bad }).filter(([, v]) => v !== undefined));
+      const p = await withCampaign(mutantApi(), { '1ubq.pdb': ubq }, stateOf());
+      const page = await inPage(p.context, 'predict_structure', ask);
+      const server = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+        state: stateOf(), args: { ...ask, runner: 'ec2' } });
+      check(`${label} is refused before anyone is asked, in the same words`,
+            typeof page.refused === 'string' && page.refused === server.refused,
+            `${(page.refused || page.asks || '').slice(0, 50)} / ${(server.refused || server.asks || '').slice(0, 50)}`);
+    }
+
+    // a server that has not heard of mutations
+    const old = mutantApi([], { oldServer: true });
+    const oldRun = await withCampaign(old, { '1ubq.pdb': ubq }, stateOf());
+    const oldSaid = await inPage(oldRun.context, 'predict_structure', args, true);
+    check('a server that ignores `mutate` is caught: refused, cancelled, and no wild type sent',
+          /carries no mutations in `source`/.test(oldSaid.refused || '')
+          && old.cancelled.join() === '101'
+          && old.sent.filter(([w]) => w === 'predict').length === 1, oldSaid.refused || 'it ran');
+
+    // the wild type that could not be sent
+    const failing = mutantApi([], { failOn: 2 });
+    const failRun = await withCampaign(failing, { '1ubq.pdb': ubq }, stateOf());
+    const failSaid = await inPage(failRun.context, 'predict_structure', args, true);
+    const failServer = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+      state: stateOf(), approved: true, fail_on: 2, args: { ...args, runner: 'ec2' } });
+    check('when the wild type cannot be sent the queued mutant is cancelled, and the words match',
+          failing.cancelled.join() === '101' && failServer.cancelled.join() === '101'
+          && failSaid.refused === failServer.refused && /was not sent/.test(failSaid.refused || ''),
+          `${failSaid.refused} / ${failServer.refused}`);
+  }
+
+  // ----------------------------------------------------------------- baseline_job
+  {
+    const { wild, mutant } = makePair();
+    const wildNamed = (o) => makePair(o).wild;
+    const reuse = { file: '1ubq.pdb', mutate: 'A:L50A', baseline_job: 2 };
+    const api = mutantApi([wild, mutant]);
+    const { context } = await withCampaign(api, { '1ubq.pdb': ubq }, stateOf());
+    const ran = await inPage(context, 'predict_structure', reuse, true);
+    const sent = api.sent.filter(([w]) => w === 'predict').map(([, p]) => p);
+    check('`baseline_job` sends one job: the mutant, with the wild type\'s seed, samples and group',
+          sent.length === 1 && sent[0].settings.seed === 11 && sent[0].settings.samples === 2
+          && sent[0].settings.group === 'g1' && sent[0].settings.mutate['A-50'] === 'ALA',
+          JSON.stringify(sent.map((p) => p.settings)));
+    check('and the reply says the wild type was reused and gives both ids',
+          ran.reply.baseline.reused === true && ran.reply.baseline.job === '2'
+          && ran.reply.jobs.join() === '2,101', JSON.stringify(ran.reply.baseline));
+    const serverRan = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+      jobs: [wild, mutant], state: stateOf(), approved: true, args: { ...reuse, runner: 'ec2' } });
+    check('the server reuses it the same way: one job, seed 11, group g1',
+          serverRan.sent.length === 1 && serverRan.sent[0].seed === 11
+          && serverRan.sent[0].group === 'g1' && serverRan.reply.baseline.reused === true,
+          JSON.stringify(serverRan.sent));
+
+    const cases = [
+      ['other samples', [wild, mutant], { samples: 3 }],
+      ['another seed', [wild, mutant], { seed: 99 }],
+      ['other recycles', [wild, mutant], { recycles: 5 }],
+      ['a baseline that is itself a mutant', [wild, mutant], { baseline_job: 1 }],
+      ['a baseline still running',
+        [finished('2', [], { file: '1ubq.pdb' }, { status: 'running' }), mutant], {}],
+      ['a baseline made from another file', [wildNamed({ file: 'other.pdb' }), mutant], {}],
+      ['a baseline whose settings were not recorded',
+        [wildNamed({ wild: { command: false } }), mutant], {}],
+    ];
+    for (const [label, held, extra] of cases) {
+      const ask = { ...reuse, ...extra };
+      const p = await withCampaign(mutantApi(held), { '1ubq.pdb': ubq }, stateOf());
+      const page = await inPage(p.context, 'predict_structure', ask);
+      const server = inPython({ tool: 'predict_structure', files: { '1ubq.pdb': ubq },
+        jobs: held, state: stateOf(), args: { ...ask, runner: 'ec2' } });
+      check(`\`baseline_job\` is refused for ${label}, by name, in the server's words`,
+            typeof page.refused === 'string' && page.refused.length > 40
+            && page.refused === server.refused,
+            `${(page.refused || page.asks || '').slice(0, 70)} / ${(server.refused || '').slice(0, 50)}`);
+    }
+  }
+
+  // --------------------------------------------------------------- compare_mutant
+  {
+    const { wild, mutant } = makePair({ mutantSigma: 1.5 });
+    const { context } = await withCampaign(mutantApi([wild, mutant]));
+    const args = { baseline: 2, mutant: 1 };
+    const page = await inPage(context, 'compare_mutant', args);
+    const server = inPython({ tool: 'compare_mutant', jobs: [wild, mutant], args });
+    check('the page reads the mutated residue from the mutant job and uses every sample',
+          page.reply && page.reply.mutated[0].label === 'A45'
+          && page.reply.samples.baseline === 2 && page.reply.samples.mutant === 2
+          && page.reply.noise !== null, page.refused || '');
+    same(page.reply, server.reply,
+         'TWO AGENTS, ONE CONTRACT: the same jobs come back with the same numbers from both');
+    check('the limits come with the answer, and the verdict carries them',
+          page.reply.limits.length > 60 && page.reply.verdict.includes(page.reply.limits)
+          && /NOT evidence of no effect/.test(page.reply.how_to_read));
+    check('the moved residues are capped, and the rest are counted',
+          page.reply.moved.distal.length === 8 && page.reply.moved.distal_total > 8
+          && page.reply.moved.shown_each === 8, String(page.reply.moved.distal_total));
+    check('and it is a summary, not a per-residue table',
+          !('residues' in page.reply) && !('values' in page.reply)
+          && JSON.stringify(page.reply).length < 9000, String(JSON.stringify(page.reply).length));
+
+    const one = makePair({ samples: 1 });
+    const single = await inPage((await withCampaign(mutantApi([one.wild, one.mutant]))).context,
+                                'compare_mutant', args);
+    const singleServer = inPython({ tool: 'compare_mutant', jobs: [one.wild, one.mutant], args });
+    check('one wild-type sample has no noise floor, and the answer says so',
+          single.reply.noise === null && /sampling/i.test(single.reply.verdict), single.reply.verdict.slice(0, 80));
+    same(single.reply, singleServer.reply, 'and so it does from the server');
+
+    const bare = makePair({ wild: { command: false }, mutant: { command: false } });
+    const unlogged = await inPage((await withCampaign(mutantApi([bare.wild, bare.mutant]))).context,
+                                  'compare_mutant', args);
+    const unloggedServer = inPython({ tool: 'compare_mutant', jobs: [bare.wild, bare.mutant], args });
+    check('settings a job does not record are listed as not compared, and the same from both',
+          unlogged.reply.unchecked.slice().sort().join() === 'potentials,recycles,steps'
+          && /not compared/.test(unlogged.reply.unchecked_note) && page.reply.unchecked.length === 0,
+          unlogged.reply.unchecked.join());
+    same(unlogged.reply, unloggedServer.reply, 'and the whole answer is identical');
+
+    const base = makePair();
+    const refusals = [
+      ['a baseline still running', [finished('2', [], { file: '1ubq.pdb' }, { status: 'running' }), base.mutant], args],
+      ['a mutant that failed', [base.wild, finished('1', [], base.mutant.state.source,
+        { status: 'failed', error: 'out of memory' })], args],
+      ['a mutant that was cancelled', [base.wild, finished('1', [], base.mutant.state.source,
+        { status: 'cancelled' })], args],
+      ['a mutant with no mutations in its source',
+        [base.wild, finished('1', base.wild.texts, { file: '1ubq.pdb', group: 'g1' })], args],
+      ['a baseline that carries mutations',
+        [finished('2', base.wild.texts, base.mutant.state.source), base.mutant], args],
+      ['different seeds', [base.wild, finished('1', base.mutant.texts, base.mutant.state.source, { seed: 12 })], args],
+      ['different recycles', [base.wild, finished('1', base.mutant.texts, base.mutant.state.source, { recycles: 5 })], args],
+      ['different numbers of samples', [base.wild, finished('1', base.mutant.texts.slice(0, 1), base.mutant.state.source)], args],
+      ['different files', [base.wild, finished('1', base.mutant.texts, { ...base.mutant.state.source, file: 'other.pdb' })], args],
+      ['different models', [base.wild, finished('1', base.mutant.texts, base.mutant.state.source, { model: 'mock' })], args],
+      ['a job that is not a prediction', [base.wild, finished('1', base.mutant.texts, base.mutant.state.source, { kind: 'design' })], args],
+      ['placeholder structures', [base.wild, finished('1', base.mutant.texts, base.mutant.state.source, { placeholder: true })], args],
+      ['a job compared with itself', [base.wild, base.mutant], { baseline: 2, mutant: 2 }],
+      ['a missing job', [base.wild, base.mutant], { baseline: 2 }],
+      ['a site the structures do not have',
+        [base.wild, finished('1', base.mutant.texts, { ...base.mutant.state.source,
+          mutations: [{ chain: 'A', number: 999, insertion: '', from: 'PHE', to: 'TRP' }] })], args],
+    ];
+    for (const [label, held, ask] of refusals) {
+      const p = await inPage((await withCampaign(mutantApi(held))).context, 'compare_mutant', ask);
+      const s = inPython({ tool: 'compare_mutant', jobs: held, args: ask });
+      check(`compare_mutant refuses ${label}, in the same words`,
+            typeof p.refused === 'string' && p.refused.length > 30 && p.refused === s.refused,
+            `${(p.refused || 'it ran').slice(0, 70)} / ${(s.refused || 'it ran').slice(0, 50)}`);
+    }
+  }
+
+  // ------------------------------------------- counted as two, through the page's loop
+  {
+    const api = mutantApi();
+    const campaign = await freshCampaign('predict a point mutation', { autoApprove: true });
+    await campaign.writeFile('1ubq.pdb', ubq);
+    const model = fakeModel([
+      { calls: [{ call_id: 'p1', name: 'predict_structure',
+        arguments: JSON.stringify({ file: '1ubq.pdb', mutate: 'A:F45W' }) }] },
+      { text: 'both queued' },
+    ]);
+    await new loop.Agent(campaign, contextFor(campaign, api), model, INSTRUCTIONS).run();
+    check('through the loop, a pair spends two GPU jobs of the budget',
+          api.sent.filter(([w]) => w === 'predict').length === 2
+          && campaign.state.spent.gpu_jobs === 2,
+          `spent ${campaign.state.spent.gpu_jobs}`);
+  }
+
+  // The sentences that two files must say alike.
+  const py = readFileSync(join(root, 'proteincad/agent_tools.py'), 'utf8');
+  const js = readFileSync(join(root, 'web/src/agent/tools.js'), 'utf8');
+  const lifted = (text, start, quote) => {
+    const block = text.slice(text.indexOf(start));
+    const end = quote === '"' ? block.indexOf('")\n') + 1 : block.indexOf(';\n');
+    return [...block.slice(0, end).matchAll(quote === '"' ? /"((?:[^"\\]|\\.)*)"/g : /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g)]
+      .map((m) => (m[1] ?? m[2]).replace(/\\'/g, "'")).join('').replace(/\s+/g, ' ').trim();
+  };
+  for (const name of ['MUTATE_READING', 'MUTATE_NO_FIT', 'COMPARE_READING', 'MUTATE_NEEDS_FILE',
+    'MUTATE_STRAY', 'MUTATION_NOT_APPLIED', 'COMPARE_NO_MUTATIONS']) {
+    const fromPython = lifted(py, `${name} = (`, '"');
+    check(`${name} is one sentence in the agent and the browser`,
+          fromPython.length > 60 && fromPython === lifted(js, `const ${name} =`, "'"),
+          fromPython.slice(0, 70));
+  }
+}
+
+/* --------------------------------------------- known conformational shifts
+
+   `other_states` -> `conformational_shift` -> `shift_frame` -> a tool that
+   takes a structure, in the browser agent, on the pair the curated table
+   offers. The acceptance test is the CHAIN: each of the three worked alone
+   before the hand-off between them did.
+
+   The geometry asserted here is only what `tools/check_known_shifts.mjs`
+   already establishes for this pair (214 residues, three domains, a lid at
+   54.53 degrees, and the 7 A of hinge that 22.3 A of crystal packing would
+   otherwise be reported as). The path quality numbers are printed and not
+   asserted: they belong to `transition.js`, which is being fixed, and a test
+   that pins them would be a test of the defect.
+
+   `data/cache` is not in the repository, so without the two structures the half
+   of this that needs no coordinates still runs and the rest says what to
+   download -- the arrangement check_known_shifts.mjs has.                    */
+
+section('the other deposited state, and what moved');
+{
+  const campaign = await freshCampaign();
+  const context = contextFor(campaign, fakeApi());
+  await campaign.writeFile('1ubq.pdb', readFileSync(join(root, 'tools/fixtures/1ubq.pdb'), 'utf8'));
+
+  const refusalFor = async (tool, args) => {
+    try {
+      await tools.runTool(context, tool, args);
+      return '(it ran)';
+    } catch (error) {
+      return error instanceof tools.ToolError ? error.message : `(${error.name}: ${error.message})`;
+    }
+  };
+
+  // The sentences the two agents must say alike, lifted out of the PYTHON file
+  // and then required of the page. Comparing the two constants would only prove
+  // they match each other; requiring the page's refusals to be the server's
+  // text proves the thing that matters, which is that one request is refused in
+  // one set of words whichever agent got it.
+  const pyShift = readFileSync(join(root, 'proteincad/agent_tools.py'), 'utf8');
+  const jsShift = readFileSync(join(root, 'web/src/agent/tools.js'), 'utf8');
+  const lifted = (text, start, quote) => {
+    const block = text.slice(text.indexOf(start));
+    const end = quote === '"' ? block.indexOf('")\n') + 1 : block.indexOf(';\n');
+    return [...block.slice(0, end).matchAll(quote === '"' ? /"((?:[^"\\]|\\.)*)"/g : /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g)]
+      .map((m) => (m[1] ?? m[2]).replace(/\\'/g, "'")).join('').replace(/\s+/g, ' ').trim();
+  };
+  const SHIFT_NEEDS_TWO_STATES = lifted(pyShift, 'SHIFT_NEEDS_TWO_STATES = (', '"');
+  const SHIFT_STATE_UNKNOWN = lifted(pyShift, 'SHIFT_STATE_UNKNOWN = (', '"');
+  const SHIFT_FRACTION_RANGE = lifted(pyShift, 'SHIFT_FRACTION_RANGE = (', '"');
+  const OTHER_STATES_NEEDS_SUBJECT = lifted(pyShift, 'OTHER_STATES_NEEDS_SUBJECT = (', '"');
+
+  // ------------------------------------------- the search, in two languages
+  // `searchPartners` here and `_search_partners` in agent_tools.py are the ONE
+  // piece of this feature written twice -- the page has `fetch` and the server
+  // has urllib -- so they are the one piece that can drift. Both are fed the
+  // same recorded RCSB answer (tools/check_agent.py holds the same payload) and
+  // both have to make the same rows of it: one per ENTRY, best entity kept,
+  // ranked by identity, with the entry you asked about labelled rather than
+  // hidden, because "there is no other state" is an answer you cannot give if
+  // the search quietly drops things.
+  const RCSB_SEQUENCE_REPLY = {
+    result_set: [
+      { identifier: '1ANK_1', services: [{ nodes: [{ match_context: [
+        { sequence_identity: 1.0, evalue: 0.0, alignment_length: 214, mismatches: 0, gaps_opened: 0 }] }] }] },
+      { identifier: '4AKE_1', services: [{ nodes: [{ match_context: [
+        { sequence_identity: 1.0, evalue: 0.0, alignment_length: 214, mismatches: 0, gaps_opened: 0 }] }] }] },
+      // A second entity of an entry already seen: one row, both entity ids.
+      { identifier: '1ANK_2', services: [{ nodes: [{ match_context: [
+        { sequence_identity: 0.5, evalue: 0.001, alignment_length: 100, mismatches: 50 }] }] }] },
+      { identifier: '1AKE_1', services: [{ nodes: [{ match_context: [
+        { sequence_identity: 0.99, evalue: 0.0, alignment_length: 214, mismatches: 2 }] }] }] },
+      // No match_context at all: not a hit, and not a crash either.
+      { identifier: 'NOPE_1', services: [{ nodes: [{ match_context: [] }] }] },
+    ],
+  };
+  const RCSB_ENTRIES = {
+    '4AKE': { struct: { title: 'ADENYLATE KINASE' }, exptl: [{ method: 'X-RAY DIFFRACTION' }],
+      rcsb_entry_info: { resolution_combined: [2.2], nonpolymer_bound_components: [],
+        deposited_polymer_entity_instance_count: 2 },
+      rcsb_accession_info: { initial_release_date: '1996-11-08T00:00:00Z' } },
+    '1ANK': { struct: { title: 'THE CLOSED CONFORMATION' }, exptl: [{ method: 'X-RAY DIFFRACTION' }],
+      rcsb_entry_info: { resolution_combined: [1.85], nonpolymer_bound_components: ['AMP', 'ANP'],
+        deposited_polymer_entity_instance_count: 2 },
+      rcsb_accession_info: { initial_release_date: '1996-05-08T00:00:00Z' } },
+  };
+  const { searchPartners, PartnerSearchError } = await import('../web/src/io/partners.js');
+  const recorded = async (url, options = {}) => {
+    const body = (options.method === 'POST')
+      ? RCSB_SEQUENCE_REPLY
+      : RCSB_ENTRIES[url.replace(/\/$/, '').split('/').pop().toUpperCase()];
+    if (body === undefined) return { ok: false, status: 404, async text() { return ''; } };
+    return { ok: true, status: 200, async text() { return JSON.stringify(body); } };
+  };
+  const hits = await searchPartners('A'.repeat(214), { of: '4AKE', fetch: recorded });
+  check('the sequence search gives one row an entry, ranked by identity',
+        hits.map((h) => h.pdb_id).join(', ') === '1ANK, 4AKE, 1AKE',
+        hits.map((h) => `${h.pdb_id} ${h.identity}`).join(', '));
+  check('and keeps both matching entities of one entry on its one row',
+        JSON.stringify(hits[0].entity_ids) === '["1","2"]' && hits[0].identity === 1,
+        JSON.stringify(hits[0].entity_ids));
+  check('and labels the entry the sequence came from rather than dropping it',
+        hits[1].is_query === true && /not another state/.test(hits[1].note)
+        && hits[0].is_query === false, hits[1].note);
+  check('and an entry whose document the RCSB would not serve keeps its row',
+        hits[2].title === null && /would not serve/.test(hits[2].note),
+        `${hits[2].pdb_id}: ${hits[2].note}`);
+  check('and the rows it did serve carry the title, ligands and resolution',
+        hits[0].title === 'THE CLOSED CONFORMATION'
+        && JSON.stringify(hits[0].ligands) === '["AMP","ANP"]'
+        && hits[0].resolution === 1.85 && hits[0].released === '1996-05-08',
+        `${hits[0].title}, ${hits[0].ligands}, ${hits[0].resolution} A`);
+  let tooShort = null;
+  try {
+    await searchPartners('ACDEF', { fetch: recorded });
+  } catch (error) { tooShort = error; }
+  check('a sequence too short to search is refused before anything is sent',
+        tooShort instanceof PartnerSearchError && /too short/.test(tooShort.message),
+        tooShort && tooShort.message);
+
+  // And the whole answer composed out of it: the curated row and the search
+  // together, which is what both agents hand the model.
+  const both = core.ACTIONS.other_states({
+    id: '4AKE', known: JSON.parse(readFileSync(join(root, 'web/data/known-states.json'), 'utf8')),
+    searched: hits, search: 'done',
+  });
+  check('the curated row and the search are one answer, the table first',
+        both.answer.indexOf('curated table') < both.answer.indexOf('other entries')
+        && both.offered.includes('1AKE') && both.offered.includes('1ANK'),
+        both.answer.slice(-120));
+  check('and a same-sequence row is labelled as not yet known to be another state',
+        both.same_sequence.filter((row) => !row.is_query)
+          .every((row) => row.state === 'same sequence, state unknown until paired'),
+        JSON.stringify(both.same_sequence.map((row) => row.state).slice(0, 2)));
+
+  // --------------------------------------------------------- other_states
+  const found = await tools.runTool(context, 'other_states',
+                                    { pdb_id: '4AKE', search: false });
+  check('other_states finds the other deposited states of 4AKE in the curated table',
+        JSON.stringify(found.offered.slice(0, 2)) === '["1AKE","1ANK"]',
+        JSON.stringify(found.offered));
+  check('and says which state this is, which chain to compare, and what moves',
+        found.curated[0].this_state.label === 'open'
+        && found.curated[0].this_state.chain === 'A'
+        && /lids/.test(found.curated[0].mechanism),
+        `${found.curated[0].protein}: ${found.curated[0].this_state.label} -> `
+        + `${found.curated[0].partners.map((p) => `${p.pdb_id} ${p.label}`).join(', ')}`);
+  check('and carries the published number with the source it was read in',
+        /7 A/.test(found.curated[0].published.value)
+        && /Beckstein/.test(found.curated[0].published.source),
+        found.curated[0].published.value);
+
+  const none = await tools.runTool(context, 'other_states',
+                                   { pdb_id: '1UBQ', search: false });
+  check('a protein with no curated partner is told so in a sentence, not left empty',
+        none.offered.length === 0 && /not one of the 20 proteins/.test(none.answer)
+        && /Nothing to compare/.test(none.next), none.answer.slice(0, 72));
+  check('and not being in the table is not reported as a fact about the protein',
+        /not a statement about the protein/.test(none.answer));
+  check('other_states refuses with neither an id nor a file, in the agent\u2019s words',
+        await refusalFor('other_states', {}) === OTHER_STATES_NEEDS_SUBJECT);
+
+  // ------------------------------------------------------------- refusals
+  check('conformational_shift refuses one state without the other',
+        await refusalFor('conformational_shift', { from: '1ubq.pdb' })
+          === SHIFT_NEEDS_TWO_STATES);
+  const stray = await refusalFor('conformational_shift',
+                                 { from: '1ubq.pdb', to: 'not_a_structure' });
+  check('and refuses a state that is neither a file here nor a PDB id, naming it',
+        /'not_a_structure'/.test(stray) && stray.endsWith(SHIFT_STATE_UNKNOWN), stray.slice(0, 60));
+  for (const bad of [1.5, -0.2, 'halfway']) {
+    check(`shift_frame refuses fraction ${JSON.stringify(bad)}`,
+          await refusalFor('shift_frame',
+                           { from: '1ubq.pdb', to: '1ubq.pdb', fraction: bad })
+            === SHIFT_FRACTION_RANGE);
+  }
+
+  const one = await tools.runTool(context, 'conformational_shift',
+                                  { from: '1ubq.pdb', to: '1ubq.pdb' });
+  check('two copies of one state come back as one rigid part, said plainly',
+        one.motions.length === 0 && /rigid-body placement or by nothing/.test(one.verdict),
+        `${one.domains.length} domain(s), ${one.motions.length} motion(s)`);
+
+  // ---------------------------------------------- the round trip, one pair
+  const cached = (id) => join(root, 'data/cache', `${id.toLowerCase()}.cif`);
+  if (!existsSync(cached('4AKE')) || !existsSync(cached('1ANK'))) {
+    console.log('       4ake.cif/1ank.cif are not in data/cache, so the round trip is not run.');
+    console.log('       for id in 4AKE 1ANK; do curl -o data/cache/${id:l}.cif '
+      + 'https://files.rcsb.org/download/$id.cif; done');
+  } else {
+    for (const id of ['4AKE', '1ANK']) {
+      await campaign.writeFile(`${id.toLowerCase()}.cif`, readFileSync(cached(id), 'utf8'));
+    }
+
+    // Step two, on exactly what step one offered: the partner's id and the
+    // chain its row named.
+    const partner = found.curated[0].partners[1];
+    const shift = await tools.runTool(context, 'conformational_shift', {
+      from: '4ake.cif',
+      to: partner.pdb_id.toLowerCase(),
+      chains: { from: found.curated[0].this_state.chain, to: partner.chain },
+    });
+    check('the pair other_states offered pairs by sequence, at full identity',
+          shift.paired.residues === 214 && shift.paired.by === 'sequence'
+          && shift.paired.identity === 1,
+          `${shift.paired.residues} residues at ${shift.paired.identity} identity, by `
+          + `${shift.paired.by}`);
+    check('three rigid parts are FOUND, and the largest is held without being named',
+          shift.domains.length === 3 && shift.held_still.found_rather_than_named === true
+          && shift.held_still.residues === 130,
+          `${shift.domains.map((d) => d.size).join(', ')}; held `
+          + `${shift.held_still.residues} (${shift.held_still.what})`);
+    check('and the two lids come back at the angles check_known_shifts.mjs reports',
+          JSON.stringify(shift.motions.map((m) => m.rotation).sort((a, b) => a - b))
+            === '[49.68,54.53]',
+          shift.motions.map((m) => `${m.domain_name} ${m.rotation} deg, screw ${m.screw} A, `
+            + `closure ${m.closure} A`).join('; '));
+    check('the hinge residues are named rather than left to be inferred',
+          /^A117/.test(shift.hinges[0].label),
+          shift.hinges.map((h) => h.label).join('; '));
+    check('both paths are costed, so neither is merely claimed to be better',
+          typeof shift.path.screw.worst_ca === 'number'
+          && typeof shift.path.linear.worst_ca === 'number',
+          `screw ${shift.path.screw.worst_ca} A off a 3.8 A bond against the straight line's `
+          + `${shift.path.linear.worst_ca}; peptide ${shift.path.screw.worst_peptide} against `
+          + `${shift.path.linear.worst_peptide}`);
+    check('and the verdict refuses to read the angle as a mechanism',
+          /not a stroke, a step or a rate/.test(shift.verdict)
+          && /NOT a trajectory/.test(shift.not_a_trajectory),
+          shift.verdict.slice(-72));
+
+    // A chain that is not in the file used to fall through to the number path:
+    // 428 residues of both copies paired, the reason left in a warning, and an
+    // answer that looked like an answer. Naming a chain is asking by name.
+    const strayChain = await refusalFor('conformational_shift',
+      { from: '4ake.cif', to: '1ank.cif', chains: { from: 'Z', to: 'A' } });
+    check('a chain that is not in the file is refused, not quietly paired by number',
+          /has no chain Z to align/.test(strayChain)
+          && /refused rather than paired some other way/.test(strayChain),
+          strayChain.slice(0, 96));
+
+    // Without naming the chains, the crystallographic copies are collapsed and
+    // the answer is the same: both copies of both dimers superposed report
+    // 22.3 A of crystal packing as though it were the 7 A hinge.
+    const same = await tools.runTool(context, 'conformational_shift',
+                                     { from: '4ake.cif', to: '1ank.cif' });
+    check('with no chains named the copies are set aside, and the answer does not change',
+          JSON.stringify(same.paired.copies_set_aside) === '["B->B"]'
+          && same.paired.residues === shift.paired.residues
+          && same.rmsd_over_all === shift.rmsd_over_all,
+          `${same.paired.copies_set_aside.join(', ')} set aside; rmsd over everything paired `
+          + `${same.rmsd_over_all} A, where both copies would read 22.3`);
+    check('and the copy that rode along is named as what inflates the clash count',
+          same.warnings.some((w) => /upper bound/.test(w))
+          && !shift.warnings.some((w) => /upper bound/.test(w)),
+          `${same.warnings.length} warnings when no chain is named, ${shift.warnings.length} `
+          + 'when one is');
+
+    // Step three: one frame, as a file in the workspace.
+    const frame = await tools.runTool(context, 'shift_frame',
+                                      { from: '4ake.cif', to: '1ank.cif', fraction: 0.5 });
+    check('shift_frame writes the midpoint as a file named after the two endpoints',
+          frame.file === 'shift-4ake-1ank-050.pdb'
+          && (await campaign.readFile(frame.file)) !== null, String(frame.file));
+    const written = await campaign.readFile(frame.file);
+    check('the file is a structure with the caveat written into it as a REMARK',
+          written.split('\nATOM  ').length > 3000 && /REMARK 400/.test(written)
+          && /NOT a trajectory/.test(written) && /fraction 0\.5/.test(written),
+          `${written.split('\nATOM  ').length - 1} atom records, `
+          + `${written.split('REMARK 400').length - 1} REMARK lines`);
+    check('and says which chains are in it and how much of it merely rode along',
+          JSON.stringify(frame.chains_in_file) === '["A","B"]'
+          && frame.rode_along_rigidly > 200,
+          `chains ${frame.chains_in_file.join(', ')}; ${frame.rode_along_rigidly} residues `
+          + `carried, ${frame.blended_linker_residues} blended, `
+          + `${frame.interpolated_atom_by_atom} A interpolated atom by atom`);
+    check('and the reply says that measuring it measures the construction',
+          /not about the protein/.test(frame.how_to_read)
+          && /not an energy barrier/.test(frame.how_to_read));
+    const ends = await tools.runTool(context, 'shift_frame',
+                                     { from: '4ake.cif', to: '1ank.cif', fraction: 0 });
+    check('fraction 0 is the deposited geometry, so its strain is the crystal\u2019s own',
+          ends.quality_at_this_frame.worst_ca < frame.quality_at_this_frame.worst_ca / 4,
+          `${ends.quality_at_this_frame.worst_ca} A off 3.8 at fraction 0 against `
+          + `${frame.quality_at_this_frame.worst_ca} at the midpoint`);
+
+    // Step four: the frame goes into tools that were already here, by name.
+    // This is the whole point of writing a file rather than returning a picture.
+    const measured = await tools.runTool(context, 'measure_structure', { file: frame.file });
+    check('the frame goes straight into measure_structure, which is the chain working',
+          measured.atoms === frame.atoms && measured.chains.length >= 2,
+          `${measured.atoms} atoms, ${measured.chains.length} chains, radius of gyration `
+          + `${measured.geometry.radius_of_gyration} A`);
+    const strained = await tools.runTool(context, 'stereochemistry', { file: frame.file });
+    check('and into stereochemistry, the other tool its own reply names',
+          strained.overlaps !== undefined,
+          `${strained.overlaps.count} van der Waals overlaps, worst `
+          + `${(strained.overlaps.worst || [{}])[0].overlap} A at `
+          + `${((strained.overlaps.worst || [{}])[0].atoms || []).join(' / ')}`);
+  }
+
+  // And the constants themselves, so a page that stopped using one of them
+  // cannot pass by refusing with a sentence of its own that happens to match.
+  for (const label of ['SHIFT_NEEDS_TWO_STATES', 'SHIFT_STATE_UNKNOWN', 'SHIFT_FRACTION_RANGE',
+    'OTHER_STATES_NEEDS_SUBJECT']) {
+    const fromPython = lifted(pyShift, `${label} = (`, '"');
+    check(`${label} is one sentence in the agent and the browser`,
+          fromPython.length > 80 && fromPython === lifted(jsShift, `const ${label} =`, "'"),
+          fromPython.slice(0, 68));
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

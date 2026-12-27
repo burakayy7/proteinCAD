@@ -1035,6 +1035,7 @@ pre.job-error {
 /* Money is the one mark that should catch the eye in a wall of tool calls. */
 .agent-cost { flex: 0 0 10px; text-align: center; font-family: var(--mono); }
 .agent-cost.gpu { color: var(--warn); font-weight: 600; }
+.agent-cost.long { color: var(--warn); }
 .agent-cost.cpu { color: var(--accent); }
 .agent-cost.ok { color: var(--ok); }
 .agent-cost.bad { color: var(--bad); }
@@ -1248,6 +1249,7 @@ input.narrow { width: 52px; }
 .bob-did.bad { color: var(--bad); }
 .bob-cost { flex: 0 0 8px; text-align: center; }
 .bob-cost.gpu { color: var(--warn); font-weight: 600; }
+.bob-cost.long { color: var(--warn); }
 .bob-cost.cpu { color: var(--accent); }
 
 .bob-empty { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
@@ -1289,6 +1291,31 @@ input.narrow { width: 52px; }
    arguments to show, so the gap the gate gets from `.bob-gate-what` is set
    here instead -- without it the buttons sit against the sentence. */
 .bob-outof .bob-gate-why { margin-bottom: 6px; }
+
+/* ---- stop and delete */
+
+/* Always on screen while a conversation is open, because the moment somebody
+   needs Stop is the moment Bob has stopped answering. Quiet, like the links in
+   the header, except for Stop itself, which is outlined in the warning colour
+   and only there while there is something to stop. */
+.bob-controls {
+  flex: 0 0 auto;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+}
+.bob-stop {
+  padding: 2px 9px;
+  border: 1px solid var(--bad); border-radius: var(--radius);
+  background: none; color: var(--bad);
+  font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.bob-stop:hover { background: var(--bad); color: var(--panel); }
+.bob-wipe { margin-left: auto; }
+.bob-sure-row { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.bob-sure { flex: 1 1 100%; color: var(--text); line-height: 1.4; }
+.bob-sure-fail { flex: 1 1 100%; color: var(--bad); line-height: 1.4; }
 
 /* ---- the box you type in */
 
@@ -1349,3 +1376,185 @@ input.narrow { width: 52px; }
   .bob { left: 8px; bottom: calc(var(--bob-lift, 0px) + 8px); }
   .bob-sheet { width: calc(100vw - 32px); max-height: 46vh; }
 }
+
+/* ---- Mutate: pick an amino acid, see the model, ask for a prediction ----
+   Everything is under .mut / .mut-*; nothing above this line is touched. */
+.section.mut .hint { margin: 4px 0; overflow-wrap: anywhere; }
+.mut-site { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+.mut-residue { font-family: var(--mono); font-size: 13px; color: var(--text); }
+.mut-grid { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.mut-group { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+.mut-group-name {
+  flex: 0 0 100%;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.mut-tile {
+  appearance: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 62px;
+  padding: 3px 5px 3px 6px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line);   /* the residue's own colour is set inline */
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.mut-tile:hover:not(:disabled), .mut-tile:focus-visible { background: var(--raised); border-color: var(--accent-dim); }
+.mut-tile:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.mut-tile.on { border-color: var(--accent); color: var(--accent); background: var(--accent-wash); }
+.mut-tile.wt { opacity: 0.55; border-style: dashed; }
+.mut-tile:disabled { cursor: not-allowed; }
+.mut-one { font-family: var(--mono); font-weight: 600; }
+.mut-three { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+.mut-badge { margin-left: auto; font-family: var(--mono); font-size: 10px; min-width: 1.1em; text-align: right; }
+.mut-badge.clean { color: var(--ok); }
+.mut-badge.clash { color: var(--bad); }
+.mut-detail { min-height: 2.6em; }
+.mut-staged { margin: 6px 0; }
+.mut-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 3px 0;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.mut-name { font-family: var(--mono); color: var(--text); }
+.mut-good { color: var(--ok); }
+.mut-bad { color: var(--bad); }
+.mut-row .btn { margin-left: auto; }
+.mut-warn { color: var(--warn); }
+.mut-caveat { font-style: italic; }
+.mut-predict-box { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.mut-status { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.mut-status:empty { display: none; }
+.mut-status.bad { color: var(--bad); }
+.mut-cards { margin-top: 8px; }
+.mut-card { border-top: 1px solid var(--line); padding: 6px 0 4px; font-size: 11.5px; }
+.mut-job { align-items: baseline; }
+.mut-result { margin-top: 6px; }
+.mut-verdict { margin-bottom: 6px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+.mut-legend { margin: 6px 0; }
+.mut-ramp { position: relative; height: 8px; border-radius: 4px; border: 1px solid var(--line); }
+.mut-floor { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text); }
+.mut-scale { display: flex; justify-content: space-between; margin-top: 2px; font-family: var(--mono); font-size: 10px; }
+.mut-moved { display: flex; flex-direction: column; gap: 1px; margin: 4px 0; }
+.mut-moved-row {
+  appearance: none;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.mut-moved-row:hover { background: var(--raised); }
+/* ---- end Mutate ---- */
+
+/* ---- Conformational shift: the other state, the domains, the slider ----
+   Everything is under .shift-*; nothing above this line is touched. The panel
+   is ui/motion.js (Motion tab) and the one offer in ui/inspector.js. */
+.shift-candidates { margin: 4px 0; }
+.shift-known { margin: 6px 0 2px; font-size: 12px; }
+.shift-head {
+  margin: 10px 0 2px;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.shift-row { margin: 3px 0 5px; }
+.shift-candidate {
+  appearance: none;
+  display: block;
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent-dim);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.shift-candidate:hover:not(:disabled), .shift-candidate:focus-visible {
+  background: var(--raised);
+  border-color: var(--accent-dim);
+  border-left-color: var(--accent);
+}
+.shift-candidate:disabled { opacity: 0.5; cursor: default; }
+.shift-id { font-family: var(--mono); }
+
+/* The domain list is the part that explains the mechanism, so it is a table
+   and not a sentence: a swatch that matches the 3D, the residue ranges, and
+   what the part does. */
+.shift-domains { margin: 8px 0 4px; }
+.shift-domain {
+  display: grid;
+  grid-template-columns: 10px 72px 1fr;
+  gap: 2px 6px;
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.shift-swatch { width: 10px; height: 10px; border-radius: 2px; margin-top: 3px; }
+.shift-domain-name { color: var(--text); }
+.shift-ranges { font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+.shift-facts { grid-column: 2 / 4; color: var(--muted); font-size: 11px; }
+.shift-warn { color: var(--warn); margin: 4px 0; }
+
+/* The two paths, side by side with their numbers, because the comparison is
+   the evidence -- including where the straight line wins. */
+.shift-paths { margin: 8px 0 6px; }
+.shift-path {
+  appearance: none;
+  display: block;
+  width: 100%;
+  margin-bottom: 3px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.shift-path:hover:not(:disabled) { background: var(--raised); }
+.shift-path.on { border-color: var(--accent); color: var(--accent); background: var(--accent-wash); }
+.shift-path:disabled { opacity: 0.45; cursor: not-allowed; }
+.shift-path-name { display: inline-block; min-width: 92px; }
+.shift-path-numbers { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.shift-path.on .shift-path-numbers { color: var(--accent); }
+.shift-at { margin-left: auto; font-size: 11px; color: var(--muted); }
+.shift-legend { margin: 6px 0; }
+
+/* The angle on the hinge rod, in the viewport's label layer. */
+.label.hinge-label { border-width: 1px; font-size: 10.5px; }
+
+/* The one line in the inspector. Hidden unless the table has a row for what
+   is open, so it is never an empty section. */
+.shift-offer { font-size: 12px; line-height: 1.45; }
+.shift-offer .row { margin-top: 6px; }
+/* ---- end conformational shift ---- */

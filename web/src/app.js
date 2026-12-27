@@ -10,6 +10,7 @@ import { Viewer } from './render/viewer.js';
 import { StructureView } from './render/structureView.js';
 import { MapView } from './render/mapView.js';
 import { Markers } from './render/markers.js';
+import { MutationPreview } from './render/mutatePreview.js';
 import { Gizmo } from './render/gizmo.js';
 import { parseStructure } from './io/load.js';
 import { readCCP4Stream } from './io/ccp4.js';
@@ -28,7 +29,19 @@ import {
   maskForResidue,
 } from './core/selection.js';
 import { MorphError, morphInto, pairStructures, strain } from './core/morph.js';
-import { Kind } from './core/structure.js';
+// Two states of one protein out of the PDB: paired by sequence rather than by
+// residue number, split into the parts that move as rigid bodies, and carried
+// between the two along each part's own screw axis. See
+// docs/conformational-shift.md for why each of those three replaced what the
+// two-state slider did before.
+import { AlignError, matchChains, representativeChains } from './core/align.js';
+import { findDomains } from './core/domains.js';
+import { buildTransition, compareMethods, frameAt } from './core/transition.js';
+import {
+  KNOWN_STATES_URL, describeKnown, knownPartners, loadKnownStates, normalizeId,
+} from './core/knownstates.js';
+import { describePartners, searchPartners } from './io/partners.js';
+import { Kind, residueLetter } from './core/structure.js';
 import { ELEMENT_H } from './core/elements.js';
 import { DesignVolume } from './render/volume.js';
 import {
@@ -280,6 +293,11 @@ export class App {
     // The two-state morph: null until a pair is chosen. Holds the snapshot the
     // slider works from, so it is also what says a morph is in progress.
     this.morph = null;
+    // The animation handle, and the promise that the curated table of known
+    // state pairs has been fetched. Both are lazy: a visitor who never opens
+    // the Motion tab pays for neither.
+    this.morphTimer = null;
+    this.knownStatesReady = null;
     this.rotorBase = null;
 
     // The design agent. Everything here is a view of a campaign: what the
@@ -341,6 +359,10 @@ export class App {
     this.gizmo.onMove = () => { this.markers.refresh(); this.emit('gizmo-move'); };
     this.gizmo.onDrop = () => this.emit('transform');
     this.markers.onChange = () => this.emit('measure');
+
+    // The overlay a staged point mutation draws, and the colouring of a predicted
+    // shift. Nothing is drawn until the Mutate section asks.
+    this.mutationPreview = new MutationPreview(this);
 
     this.#bindPointer();
   }
@@ -624,6 +646,21 @@ export class App {
     const index = this.views.indexOf(view);
     if (index < 0) return;
     if (this.gizmo.object && isDescendant(this.gizmo.object, view.group)) this.gizmo.detach();
+    // Before anything is disposed. `clearMorph` writes the snapshot back into
+    // the structure it was dragging, so a morph left pointing at a view that
+    // has gone is a morph that can never be put back -- and if the view going
+    // is the one being dragged, there is nothing to put back and the pairing
+    // must simply be forgotten. Either way it cannot wait until after
+    // `view.dispose()`, which is where this check first sat.
+    if (this.morph && (this.morph.from === view || this.morph.to === view)) {
+      if (this.morph.from === view) {
+        this.playMorph(false);
+        this.morph = null;
+        this.emit('motion');
+      } else {
+        this.clearMorph();
+      }
+    }
     this.markers.removeForView(view);
     this.selection.delete(view);
     this.slots.delete(view.slot);
@@ -1557,6 +1594,20 @@ export class App {
     return this.#submitPrediction('predict', payload);
   }
 
+  /**
+   * Predict the structure of one view with settings the caller chose. The point
+   * mutation section sends two of these -- the original and the mutant -- with
+   * the same seed, which is why the settings are not read from the panel here.
+   */
+  async predictStructure(view, settings) {
+    return this.#submitPrediction('predict', {
+      settings,
+      pdb: writePDB([{ structure: view.structure, chainMatrices: view.chainMatrices() }],
+                    { title: view.structure.title || view.structure.name }),
+      name: view.structure.name || 'structure.pdb',
+    });
+  }
+
   async #submitPrediction(path, payload) {
     const response = await api.post(path, payload);
     if (!response.ok) {
@@ -1715,6 +1766,82 @@ export class App {
       const detail = await response.json().catch(() => ({}));
       if (response.status === 404 && /no route/i.test(detail.error || '')) {
         throw new Error('This server cannot design sequences yet — restart it: python3 -m proteincad');
+      }
+      throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
+    }
+    const job = await response.json();
+    this.jobs.unshift(job);
+    this.emit('design');
+    this.#pollJobs();
+    return job;
+  }
+
+  /**
+   * The residues selected on one structure, written the way `hold` is read:
+   * `A58,A87,A100-104`. Protein residues only -- a haem in the selection is
+   * context, not something with an identity to keep.
+   */
+  selectionAsHold(view) {
+    const mask = view && this.selection.get(view);
+    if (!mask) return '';
+    const structure = view.structure;
+    const labels = [];
+    for (const res of structure.residues) {
+      if (res.kind !== Kind.PROTEIN) continue;
+      for (let i = res.start; i <= res.end; i++) {
+        if (mask[i]) { labels.push([structure.chains[res.chainIndex].id, res.seq]); break; }
+      }
+    }
+    const runs = [];
+    for (const [chain, seq] of labels) {
+      const last = runs[runs.length - 1];
+      if (last && last.chain === chain && seq === last.to + 1) last.to = seq;
+      else runs.push({ chain, from: seq, to: seq });
+    }
+    return runs.map((r) => `${r.chain}${r.from}${r.to > r.from ? `-${r.to}` : ''}`).join(',');
+  }
+
+  /**
+   * Give a structure that is on screen a sequence: stage two for something no
+   * design job made -- a haem protein, a metal site, a ring built here.
+   *
+   * It is the page's own use of `POST /fold`, the route the agent's `fold_design
+   * file=...` takes, with the settings the Sequence and fold section holds. Until
+   * this existed the only way to LigandMPNN from the panel was a button on a
+   * finished backbone, so the case it was written for -- a real protein with a
+   * ligand bound -- could be reached by the agent and not by a person.
+   *
+   * `chains` are the ones designed (empty: every protein chain); everything else
+   * is held fixed and seen. `hold` is `A58,A87`; `tie` shares one sequence across
+   * the designed chains.
+   */
+  async foldStructure(view, { chains = '', hold = '', tie = false } = {}) {
+    if (!view) throw new Error('load a structure first, then choose it');
+    const structure = view.structure;
+    const designed = String(chains || '').split(/[\s,]+/).filter(Boolean);
+    const label = view.label || structure.name || 'structure';
+    const response = await api.post('fold', {
+      pdb: writePDB([{ structure, chainMatrices: view.chainMatrices() }],
+                    { title: structure.title || structure.name }),
+      name: /\.(pdb|cif|ent)$/i.test(label) ? label.replace(/\.(cif|ent)$/i, '.pdb') : `${label}.pdb`,
+      ...(designed.length ? { chains: designed } : {}),
+      settings: {
+        model: sequenceModel(this.design, this.runners, this.runnerAbilities),
+        numDesigns: this.design.numSeqs,
+        foldTop: this.design.foldTop,
+        samplingTemp: this.design.samplingTemp,
+        seed: this.design.seed,
+        ...(String(hold || '').trim() ? { hold: String(hold).trim() } : {}),
+        ...(tie ? { tied: true } : {}),
+        ...this.foldCheck(),
+        ...this.foldScoring(),
+      },
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      if (response.status === 404 && /no route/i.test(detail.error || '')) {
+        throw new Error('This server cannot sequence a loaded structure yet — restart it: '
+          + 'python3 -m proteincad');
       }
       throw new Error(await this.#explain(detail.error || `server returned ${response.status}`));
     }
@@ -1908,6 +2035,13 @@ export class App {
    * protocol that grows a dependency does not need this edited.
    */
   runBlockers(kind = 'binder') {
+    // The GPU is not this account's to use. Before everything else, and on its
+    // own, because every other sentence this returns is a step the person could
+    // take, and there is nothing they can do about this one. The server is what
+    // refuses; this is the page being told in advance, in the server's words.
+    if (this.quota && this.quota.closed) {
+      return [{ kind: 'closed', message: this.quota.notice || 'The GPU is not open to this account.' }];
+    }
     // Whether we can currently see the machine comes first, and applies even
     // when there is a stale copy of it to hand: a list of weights read five
     // minutes ago is not a reason to say the run is ready to go. Returning []
@@ -2885,6 +3019,28 @@ export class App {
     if (this.landscapeKindPinned) return;
     const view = this.activeView || this.views[0];
     if (!view || !view.structure) return;
+
+    // Two states of one protein beat everything else. Somebody who has just
+    // opened 4AKE next to 1ANK is looking at a conformational shift, and
+    // offering them an unfolding scan of one of the two would be answering a
+    // question nobody asked. Checked by sequence rather than by name, so it is
+    // also true of two files called `design-closed.pdb` and `design-open.pdb`.
+    // A lone structure that the curated table knows is also a conformational
+    // shift waiting to happen: somebody who has opened 4AKE wants the closed
+    // form offered, not an unfolding scan of the open one. The table is fetched
+    // lazily, so this is true only once it has arrived -- which is why the
+    // Inspect tab carries the same offer and does not depend on this.
+    const pair = this.#twoStatePair() || this.#curatedState(view);
+    if (pair) {
+      this.landscapeKindWhy = pair.why;
+      if (this.landscapeKind !== 'twostate') {
+        this.landscapeKind = 'twostate';
+        this.#clearOpeningColors();
+      }
+      this.emit('motion');
+      return;
+    }
+
     const probe = this.#probeLandscapeKind(view);
     this.landscapeKindWhy = probe.why;
     if (probe.kind === this.landscapeKind) { this.emit('motion'); return; }
@@ -2917,6 +3073,72 @@ export class App {
     const answer = this.#measureRotationalCase(view);
     this.landscapeKindProbe.set(view, answer);
     return answer;
+  }
+
+  /**
+   * Two open structures that are the same protein, or null.
+   *
+   * The answer is cached per pair of views, because it costs a sequence
+   * alignment and the question is asked every time anything is loaded. A pair
+   * that is already being morphed counts without being re-measured.
+   */
+  #twoStatePair() {
+    if (this.morph) {
+      return { from: this.morph.from, to: this.morph.to, why: 'two states are paired' };
+    }
+    if (this.views.length < 2) return null;
+    const active = this.activeView || this.views[0];
+    for (const other of this.views) {
+      if (other === active) continue;
+      const key = `${Math.min(active.structure.id, other.structure.id)}:`
+        + `${Math.max(active.structure.id, other.structure.id)}`;
+      if (!this.twoStateProbe) this.twoStateProbe = new Map();
+      let answer = this.twoStateProbe.get(key);
+      if (answer === undefined) {
+        answer = null;
+        try {
+          const matched = matchChains(active.structure, other.structure);
+          if (matched.identity >= 0.9 && matched.pairs.length >= 30) {
+            answer = {
+              identity: matched.identity,
+              why: `${active.label} and ${other.label} are the same protein `
+                + `(${Math.round(matched.identity * 100)}% identical over `
+                + `${matched.aligned} residues), so they are two states of it`,
+            };
+          }
+        } catch (error) {
+          // Not two states of one protein, which is the ordinary case.
+          if (!(error instanceof AlignError)) throw error;
+        }
+        this.twoStateProbe.set(key, answer);
+      }
+      if (answer) return { from: active, to: other, ...answer };
+    }
+    return null;
+  }
+
+  /**
+   * Is the open structure one the curated table has another state for?
+   *
+   * Cheap and synchronous: a lookup in a table of twenty, or nothing at all
+   * until `loadKnownStates` has resolved.
+   */
+  #curatedState(view) {
+    const id = this.pdbIdOf(view);
+    if (!id) return null;
+    let rows = [];
+    try {
+      rows = knownPartners(id);
+    } catch {
+      return null;
+    }
+    const row = rows.find((entry) => entry.partners && entry.partners.length);
+    if (!row) return null;
+    const other = row.partners[0];
+    return {
+      why: `${id} is the ${row.state.label} state of ${row.entry.protein}, and `
+        + `${normalizeId(other.pdb_id)} is the ${other.label} one`,
+    };
   }
 
   #measureRotationalCase(view) {
@@ -3200,61 +3422,176 @@ export class App {
   /* ------------------------------------------------------------- morphing */
 
   /**
-   * Pair two open structures, so the slider has something to drag along.
+   * Pair two open structures, work out what moved, and give the slider a path.
    *
-   * `holdStill` is a selection expression for the part that is supposed not to
-   * move -- for a switch, the core. It is the argument that decides whether
-   * what you then watch is the latch opening or the whole molecule drifting,
-   * because a designed open state comes back in the model's own frame and that
-   * offset is normally much larger than the conformational change.
+   * Three decisions are made here, and each of them used to be the user's to
+   * get wrong.
    *
-   * Nothing is drawn here. The pairing is the expensive half and it is done
-   * once; dragging is then arithmetic over a buffer that is allocated once too.
+   *   **How the residues are paired.** By sequence alignment where the two
+   *   states allow it, by chain and residue number otherwise. Two entries of
+   *   one protein out of the PDB rarely agree on numbering -- a construct
+   *   offset, a missing loop, a tag -- and pairing those by number pairs almost
+   *   nothing and reports a tiny motion, which reads as "it barely moves"
+   *   rather than as "these were never compared".
+   *
+   *   **What holds still.** `options.holdStill` is a selection expression for
+   *   the part that is not meant to move, and it is still honoured. Without one
+   *   the rigid parts are *found* (`findDomains`) and the largest is held,
+   *   because asking somebody looking at 4AKE to type `resi 1-29+68-117+161-214`
+   *   is asking them for the answer.
+   *
+   *   **The path.** Each rigid domain moves along its own screw axis, which is
+   *   the motion a hinge makes; a straight line takes every atom through a
+   *   chord instead of an arc and compresses the bonds in the middle. Both are
+   *   built, so the difference is a measured number (`quality`) rather than a
+   *   claim, and `setMorphMethod` switches between them.
+   *
+   * Nothing is drawn here. The pairing and the decomposition are the expensive
+   * half and they are done once; dragging is then arithmetic over buffers that
+   * are allocated once too.
    */
-  setMorph(fromView, toView, holdStill = '') {
+  setMorph(fromView, toView, options = {}) {
+    // The old signature was (from, to, holdStillExpression) and the agent, the
+    // tests and anything saved still use it.
+    const opts = typeof options === 'string' ? { holdStill: options } : (options || {});
     this.clearMorph();
+    // `only` names the chains to compare, as {from: 'F', to: 'E'}. Two states
+    // are sometimes two chains of ONE deposit -- the three catalytic subunits
+    // of F1-ATPase are chains D, E and F of 1BMF -- and without this the
+    // matching pairs each chain with itself and reports that nothing moves.
     if (!fromView || !toView || fromView === toView) {
       throw new MorphError('a morph needs two different structures');
     }
+    const fromS = fromView.structure;
+    const toS = toView.structure;
 
-    let on = null;
-    const text = String(holdStill || '').trim();
-    if (text) {
-      const mask = compileSelection(text)(fromView.structure);
-      const residues = [];
-      const whole = expandToResidues(fromView.structure, mask);
-      fromView.structure.residues.forEach((res, index) => {
-        for (let i = res.start; i <= res.end; i++) {
-          if (whole[i]) { residues.push(index); return; }
+    // 1. Which residue goes with which.
+    const want = opts.pairBy || 'auto';
+    let chains = null;
+    let pairs = null;
+    let pairingProblem = '';
+    if (want !== 'number') {
+      try {
+        const matched = opts.only
+          ? matchChains(fromS, toS, { only: opts.only })
+          // Two deposits of one protein usually hold several crystallographic
+          // copies. Comparing all of them superposes one whole asymmetric unit
+          // on another and reports how two copies sit in two crystals as though
+          // it were the hinge: 22.3 A across both copies of the adenylate
+          // kinase dimers against 7.2 for one of them.
+          : representativeChains(fromS, matchChains(fromS, toS));
+        if (matched && matched.pairs && matched.pairs.length) {
+          chains = matched;
+          pairs = matched.pairs;
+        } else {
+          pairingProblem = (matched && matched.note) || 'no chain pair could be aligned';
         }
-      });
-      if (!residues.length) {
-        throw new MorphError(`"${text}" matches nothing in ${fromView.label}, so there is `
-          + 'nothing to hold still. Leave it empty to superpose on everything.');
+      } catch (error) {
+        pairingProblem = error.message;
       }
-      on = residues;
+      // `pairBy: 'sequence'` was asked for explicitly, so a failure is an answer
+      // rather than something to work around quietly.
+      if (!pairs && want === 'sequence') throw new MorphError(pairingProblem);
     }
 
-    const pairing = pairStructures(fromView.structure, toView.structure, { on });
+    // 2. What holds still: what was named, or the largest rigid part found.
+    const named = this.#heldResidues(fromView, opts.holdStill);
+    let pairing = pairStructures(fromS, toS, { pairs });
+    let decomposition = null;
+    let decompositionProblem = '';
+    try {
+      decomposition = findDomains(fromS, toS, pairing, opts.domains || {});
+    } catch (error) {
+      decompositionProblem = error.message;
+    }
+    let on = named;
+    let heldAutomatically = false;
+    if (!on && decomposition && decomposition.domains.length) {
+      const reference = decomposition.domains.find((d) => d.id === decomposition.reference)
+        || decomposition.domains[0];
+      if (reference && reference.residues.length >= 3) {
+        on = reference.residues;
+        heldAutomatically = true;
+      }
+    }
+    // Superposed again on what holds still, because every displacement below is
+    // measured in that frame. The decomposition itself is not recomputed: it
+    // reads internal distances, which no superposition changes.
+    if (on) pairing = pairStructures(fromS, toS, { pairs, on });
+
+    // 3. The path.
+    const method = opts.method === 'linear' ? 'linear' : 'screw';
+    let transition = null;
+    let quality = null;
+    let pathProblem = '';
+    if (decomposition) {
+      try {
+        transition = buildTransition(fromS, toS, pairing, decomposition, { method });
+        quality = compareMethods(fromS, toS, pairing, decomposition);
+      } catch (error) {
+        transition = null;
+        quality = null;
+        pathProblem = error.message;
+      }
+    }
+
     this.morph = {
       from: fromView,
       to: toView,
       pairing,
-      holdStill: text,
+      chains,
+      decomposition,
+      transition,
+      quality,
+      // 'screw' only when there is one to follow. A failed decomposition leaves
+      // the straight line, which is what this panel has always done, rather
+      // than nothing at all.
+      method: transition ? method : 'linear',
+      holdStill: named ? String(opts.holdStill || '').trim() : '',
+      heldAutomatically,
+      problems: [pairingProblem, decompositionProblem, pathProblem].filter(Boolean),
       fraction: 0,
+      playing: false,
+      speed: Number(opts.speed) > 0 ? Number(opts.speed) : 1,
+      known: opts.known || null,
       // The coordinates as loaded. Snapshotted once and never written over, so
       // dragging is non-destructive and `clearMorph` really does put the
       // structure back -- the same discipline the rotor scrubber follows.
       base: {
-        x: Float32Array.from(fromView.structure.x),
-        y: Float32Array.from(fromView.structure.y),
-        z: Float32Array.from(fromView.structure.z),
+        x: Float32Array.from(fromS.x),
+        y: Float32Array.from(fromS.y),
+        z: Float32Array.from(fromS.z),
       },
       frame: null,
-      strain: strain(fromView.structure, toView.structure, pairing, 0.5),
+      strain: strain(fromS, toS, pairing, 0.5),
     };
     this.emit('motion');
     return this.morph;
+  }
+
+  /**
+   * The residues a `holdStill` expression names, or null for "not named".
+   *
+   * Pulled out of `setMorph` because the automatic answer and the typed one
+   * have to arrive at the same kind of thing: a list of residue indices into
+   * the from structure.
+   */
+  #heldResidues(view, expression) {
+    const text = String(expression || '').trim();
+    if (!text) return null;
+    const mask = compileSelection(text)(view.structure);
+    const residues = [];
+    const whole = expandToResidues(view.structure, mask);
+    view.structure.residues.forEach((res, index) => {
+      for (let i = res.start; i <= res.end; i++) {
+        if (whole[i]) { residues.push(index); return; }
+      }
+    });
+    if (!residues.length) {
+      throw new MorphError(`"${text}" matches nothing in ${view.label}, so there is `
+        + 'nothing to hold still. Leave it empty and the rigid parts are found instead.');
+    }
+    return residues;
   }
 
   /**
@@ -3271,8 +3608,9 @@ export class App {
     structure.x.set(morph.base.x);
     structure.y.set(morph.base.y);
     structure.z.set(morph.base.z);
-    morph.frame = morphInto(structure, morph.to.structure, morph.pairing, fraction,
-      morph.frame);
+    morph.frame = morph.transition && morph.method === 'screw'
+      ? frameAt(morph.transition, fraction, morph.frame)
+      : morphInto(structure, morph.to.structure, morph.pairing, fraction, morph.frame);
     structure.x.set(morph.frame.x);
     structure.y.set(morph.frame.y);
     structure.z.set(morph.frame.z);
@@ -3282,10 +3620,114 @@ export class App {
     this.emit('morph', morph.fraction);
   }
 
+  /**
+   * Follow the screw axes or the straight line.
+   *
+   * Both are kept because the comparison is the evidence: "the worst Cα bond is
+   * 0.3 Å off at the midpoint, and 2.1 Å off on the straight line" is a
+   * statement about the picture that a person can check, and switching between
+   * them is how they check it.
+   */
+  setMorphMethod(method) {
+    const morph = this.morph;
+    if (!morph) return;
+    const wanted = method === 'linear' ? 'linear' : 'screw';
+    if (wanted === morph.method) return;
+    if (wanted === 'screw' && !morph.transition) return;
+    morph.method = wanted;
+    if (morph.transition) {
+      // From the snapshot, never from where the slider left things. `frameAt`
+      // writes into the structure, so a path built while the lid was half shut
+      // would take that half-shut lid as its own starting state -- and then
+      // fraction 0 is no longer the deposited open state, with nothing on
+      // screen looking wrong. Found by `tools/check_shift_ui.mjs`: pair, drag
+      // to 50%, switch path, and the lid sat 18 A from where it was deposited.
+      const structure = morph.from.structure;
+      structure.x.set(morph.base.x);
+      structure.y.set(morph.base.y);
+      structure.z.set(morph.base.z);
+      try {
+        morph.transition = buildTransition(structure, morph.to.structure,
+          morph.pairing, morph.decomposition, { method: wanted });
+      } catch { /* keep the one that works */ }
+    }
+    morph.frame = null;
+    this.setMorphFraction(morph.fraction);
+    this.emit('motion');
+  }
+
+  /**
+   * Run the slider back and forth on its own.
+   *
+   * A shift is easier to read moving than as two poses, and nobody wants to
+   * drag a slider to see it. Ping-pong rather than a sawtooth: a jump from the
+   * open state back to the closed one reads as a second, instant motion in the
+   * other direction, which is exactly the thing this feature exists not to
+   * imply. Driven off the clock rather than off a frame count so the speed is
+   * the same on a 60 Hz laptop and a 120 Hz one.
+   */
+  playMorph(on = true, options = {}) {
+    const morph = this.morph;
+    if (!morph) return;
+    if (options.speed) morph.speed = Math.max(0.1, Math.min(4, Number(options.speed) || 1));
+    if (!on) {
+      morph.playing = false;
+      this.#stopTicking();
+      this.emit('motion');
+      return;
+    }
+    if (morph.playing) return;
+    morph.playing = true;
+    this.emit('motion');
+
+    // Two seconds end to end at speed 1.
+    const period = 2000;
+    let last = performance.now();
+    let direction = morph.fraction >= 1 ? -1 : 1;
+    const step = () => {
+      const current = this.morph;
+      if (!current || !current.playing) return;
+      const time = performance.now();
+      const advance = ((time - last) / period) * current.speed * direction;
+      last = time;
+      let next = current.fraction + advance;
+      if (next >= 1) { next = 1; direction = -1; }
+      if (next <= 0) { next = 0; direction = 1; }
+      this.setMorphFraction(next);
+      this.#tick(step);
+    };
+    this.#tick(step);
+  }
+
+  /**
+   * One animation frame, wherever this is running.
+   *
+   * The headless UI checks build the real App on a fake DOM that has no
+   * `requestAnimationFrame`, and a play loop that only exists in a browser is a
+   * play loop no test can press. The fallback is a timer at roughly 60 Hz.
+   */
+  #tick(step) {
+    this.morphTimer = typeof requestAnimationFrame === 'function'
+      ? { kind: 'frame', id: requestAnimationFrame(step) }
+      : { kind: 'timer', id: setTimeout(step, 16) };
+  }
+
+  #stopTicking() {
+    const handle = this.morphTimer;
+    this.morphTimer = null;
+    if (!handle) return;
+    if (handle.kind === 'frame' && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(handle.id);
+    } else if (handle.kind === 'timer') {
+      clearTimeout(handle.id);
+    }
+  }
+
   /** Put the structure back where it was loaded. */
   clearMorph() {
     const morph = this.morph;
     if (!morph) return;
+    this.playMorph(false);
     const structure = morph.from.structure;
     structure.x.set(morph.base.x);
     structure.y.set(morph.base.y);
@@ -3294,6 +3736,159 @@ export class App {
     this.morph = null;
     this.viewer.requestRender();
     this.emit('motion');
+  }
+
+  /* ------------------------------------------------------- the other state
+
+     Half of this feature is arithmetic and the other half is the question
+     "where is the other state?". A person who opens 4AKE knows they are
+     looking at adenylate kinase; they do not know that the closed form was
+     deposited in 1992 as 1ANK. Two answers, in this order:
+
+       **The curated table** (`web/data/known-states.json`): twenty proteins
+       whose two states are textbook, each checked against the deposited titles
+       and the primary literature, with what moves said in one sentence. When
+       the open structure is one of these, the answer is a fact rather than a
+       search result, and it comes with the chain to compare and the published
+       number where there is one.
+
+       **The PDB, by sequence**, for everything else. Every entry of the same
+       sequence, ranked; the caller fetches and superposes to find which of
+       them is in a *different* state. "There is no other state deposited" is
+       one of the answers, and it is said rather than left as an empty list. */
+
+  /** Fetch the curated table once. Failure is quiet: the search still works. */
+  async loadKnownStates() {
+    if (!this.knownStatesReady) {
+      this.knownStatesReady = loadKnownStates(async (url) => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+        return response.json();
+      }, KNOWN_STATES_URL).catch(() => null);
+    }
+    return this.knownStatesReady;
+  }
+
+  /** The PDB id a view came from, or '' -- `4ake.cif`, `4AKE`, `1ank` all count. */
+  pdbIdOf(view) {
+    if (!view) return '';
+    const stem = String(view.label || view.structure?.name || '')
+      .replace(/\.(cif|pdb|ent|mmcif|gz)$/i, '')
+      .trim();
+    return normalizeId(stem);
+  }
+
+  /** The one-letter sequence of a view's longest protein chain. */
+  sequenceOf(view) {
+    const structure = view && view.structure;
+    if (!structure) return '';
+    let best = '';
+    for (const chain of structure.chains) {
+      if (chain.kind !== Kind.PROTEIN) continue;
+      let sequence = '';
+      for (let r = chain.residueStart; r <= chain.residueEnd; r++) {
+        const res = structure.residues[r];
+        if (res.kind === Kind.PROTEIN) sequence += residueLetter(res.name);
+      }
+      if (sequence.length > best.length) best = sequence;
+    }
+    return best;
+  }
+
+  /**
+   * What else this protein has been caught in.
+   *
+   * `curated` is the table's answer and is trustworthy. `search` is the PDB's,
+   * and is a list of entries of the same sequence rather than of states: which
+   * of them is a different *state* is not known until one is opened and paired,
+   * which is why they are offered rather than chosen between. `note` is the
+   * sentence to show when either list is empty.
+   */
+  async otherStates(view = null, options = {}) {
+    const target = view || this.activeView || this.views[0];
+    if (!target || !target.structure) throw new MorphError('nothing is open to find a state of');
+    await this.loadKnownStates();
+
+    const id = this.pdbIdOf(target);
+    const curated = [];
+    for (const row of (id ? knownPartners(id) : [])) {
+      for (const partner of row.partners) {
+        curated.push({
+          pdb_id: normalizeId(partner.pdb_id),
+          label: partner.label,
+          chain: partner.chain || '',
+          ligand: partner.ligand || '',
+          note: partner.note || '',
+          from_chain: row.state.chain || '',
+          entry: row.entry,
+          mechanism: row.entry.mechanism,
+          hold_still: row.entry.hold_still || '',
+          published: row.entry.published || null,
+          description: describeKnown(row.entry),
+          source: 'the curated table',
+        });
+      }
+    }
+
+    let search = [];
+    let searched = false;
+    let why = '';
+    if (options.search !== false && (!curated.length || options.search === true)) {
+      const sequence = this.sequenceOf(target);
+      if (sequence.length >= 20) {
+        try {
+          search = await searchPartners(sequence, {
+            of: id, limit: Number(options.limit) || 10, metadata: options.metadata !== false,
+          });
+          searched = true;
+        } catch (error) {
+          why = error.message;
+        }
+      } else {
+        why = 'this structure has no protein chain long enough to search the PDB with';
+      }
+    }
+
+    return {
+      of: id || target.label,
+      curated,
+      search: search.filter((hit) => !hit.is_query),
+      note: curated.length
+        ? describeKnown(curated[0].entry)
+        : (searched ? describePartners(search, { of: id }) : why),
+      searched,
+    };
+  }
+
+  /**
+   * Open a candidate and pair it with what is already on screen.
+   *
+   * One press: fetch, load, pair by sequence, find the rigid parts, build the
+   * path, and point the Motion tab at it. The state already open is the one the
+   * slider starts from, so dragging right goes towards whatever was just
+   * fetched -- which is what somebody who pressed "show me the closed state"
+   * means by the word "towards".
+   */
+  async openOtherState(candidate, options = {}) {
+    const from = options.from || this.activeView || this.views[0];
+    if (!from) throw new MorphError('nothing is open to compare against');
+    const id = normalizeId(typeof candidate === 'string' ? candidate : candidate.pdb_id);
+    if (!id) throw new MorphError('that candidate has no PDB id');
+
+    const already = this.views.find((view) => view !== from && this.pdbIdOf(view) === id);
+    const to = already || await this.fetchStructure(id);
+    if (!to) throw new MorphError(`${id} could not be opened`);
+
+    const entry = (candidate && candidate.entry) || null;
+    const only = candidate && (candidate.from_chain || candidate.chain)
+      ? { from: candidate.from_chain || null, to: candidate.chain || null }
+      : null;
+    return this.setMorph(from, to, {
+      holdStill: options.holdStill ?? (candidate && candidate.hold_still) ?? '',
+      known: entry,
+      only,
+      method: options.method || 'screw',
+    });
   }
 
   /**
@@ -3696,14 +4291,25 @@ export class App {
    * Delete one campaign for good: transcript, notes, workspace and results.
    *
    * Any campaign, not only the open one -- the Earlier list and Bob both offer
-   * it on rows nobody has opened. The agent refuses while the campaign is
-   * working, and that refusal is left to surface as `agent.error` with the open
-   * campaign untouched, so a person who pressed it by mistake loses nothing but
-   * a moment. When the one deleted is the one on screen, the panel lets go of it
+   * it on rows nobody has opened -- and at any moment. One that is working, or
+   * only says it is, is stopped by the agent and then removed; it used to be
+   * refused, and a stalled campaign could never be deleted. If it cannot be
+   * deleted the refusal surfaces as `agent.error` with the open campaign
+   * untouched. When the one deleted is the one on screen, the panel lets go of it
    * the way "New" does, rather than polling a campaign that is no longer there.
    */
   async deleteCampaign(id) {
-    const gone = await this.#agentPost(`agent/${id}/delete`, {});
+    const open = Boolean(this.agent.campaign && this.agent.campaign.id === id);
+    // Stopping a working campaign takes a moment, and a poll that asked after it
+    // in that moment would meet the 404 of its own delete.
+    if (open) clearInterval(this.agentTimer);
+    let gone;
+    try {
+      gone = await this.#agentPost(`agent/${id}/delete`, {});
+    } catch (error) {
+      if (open) this.#pollAgent();
+      throw error;
+    }
     if (this.agent.campaign && this.agent.campaign.id === id) {
       this.detachCampaign();
     } else {
