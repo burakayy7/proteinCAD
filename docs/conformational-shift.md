@@ -463,8 +463,29 @@ a cosine of 1.000000, and a point on its axis to 0.0058 Å.
 
 ### What has not been done
 
-* No frame has been through MolProbity or a force field; "no new clashes" is a
-  2.2 Å heavy-atom criterion, not a validation.
+* **Side chains are interpolated in Cartesian space, and at the midpoint some
+  of them collapse.** Measured 26 Dec on 4AKE->1ANK with the repository's own
+  `reduce` + `probe` backend. The design note above says the atom-by-atom
+  remainder is "small" where it is faded in; for the backbone it is (mean
+  1.22 Å over 856 atoms), but for side chains it is not (mean 1.92 Å over 800,
+  288 of them over 2 Å, worst 8.19 Å), because a side chain that changes
+  rotamer between the two deposits has two placements that do not average to
+  anything real. 179 of the 2919 covalent bonds that are a bond at BOTH
+  deposits are more than 20 % wrong at t = 0.5; the worst is A36 ARG CZ-NH1,
+  1.33 Å shrunk to 0.17 Å. MolProbity clashscore for chain A alone: **15.6 at
+  t = 0, 134.9 at t = 0.5, 14.4 at t = 1** (deposited 4AKE scores 15.3, 1ANK
+  27.1 as deposited with their second copies and ligands). The endpoints are
+  exact and the backbone is sound at every frame -- worst Cα 0.51 Å, worst
+  peptide C-N 0.41 Å -- so a **cartoon or trace** animation is honest. A
+  **sticks, ball-and-stick or space-fill** animation shows the distortion, and
+  no intermediate frame should be used as a structural model. The 446 "new
+  clashes" the panel reports at the worst frame were this all along, and were
+  read as ordinary morph noise until somebody scored a frame.
+  The fix is to stop interpolating side chains as free atoms: carry each
+  residue's side chain on its own rigid screw, which preserves its internal
+  geometry at every frame by construction. Not done.
+* No frame has been through a force field; "no new clashes" is a 2.2 Å
+  heavy-atom criterion, not a validation.
 * The curated table is 20 proteins, each checked against the deposited titles
   and the primary literature. Nine carry a published number; eleven deliberately
   carry none, because none could be verified from a source that could be read.
