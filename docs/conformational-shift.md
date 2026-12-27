@@ -25,6 +25,43 @@ a pair out of the PDB:
 So: pair by sequence, find the domains instead of being told them, and move each
 domain along its own screw axis, which is the motion a hinge actually makes.
 
+## How to see one
+
+In the browser, at `https://adumbra.burakayy.com/proteincad/`:
+
+1. Type a PDB id into the **PDB / EMDB ID** box at the top and press **Fetch**.
+   `4AKE` is the worked example; any of the 20 ids in
+   `web/data/known-states.json` works, and so does anything else.
+2. Look at the **Inspect** tab on the right. If the entry is in the table it
+   already says what state it is in and offers the others —
+   *Show the shift to 1ANK (closed) →*. Press that and skip to step 5.
+3. Not in the table? Open the **Motion** tab and press **Find the other state**.
+   The curated table answers at once; otherwise it asks the RCSB for entries of
+   the same sequence and says plainly that sequence identity cannot tell you
+   which of them is a different conformation.
+4. Already have both files open — a deposit and a prediction, two designs —
+   then the Motion tab shows **two states you have open** and a **Pair them**
+   button. Leave *hold still* empty unless you know better than the
+   decomposition.
+5. Read **What moved** before touching the slider: how many residues paired,
+   which part held still and how well, which residue moves furthest, and one
+   row per rigid domain with its rotation, its closure and its own fit.
+6. Drag the **slider**, or press **Play**. The 3D viewer animates: the viewer's
+   own Style menu still applies, so cartoon, sticks, space-fill and surface all
+   follow the path. The hinge axis is drawn through the molecule with its angle
+   on it, and the colour menu switches to rigid domains — change it to
+   *distance moved* to see the same thing as a heat map.
+7. **Reset** puts the coordinates back exactly as loaded. Nothing the panel does
+   is destructive.
+
+Under **Animate**, "rigid domains" and "straight line" are both offered with
+their worst Cα bond, worst peptide C–N and new-clash count beside them. That is
+there to be checked, not admired: switch between them and watch the numbers.
+
+For an agent, the same three steps are `other_states` (what else is deposited),
+`conformational_shift` (pair, decompose, measure) and `shift_frame` (write one
+frame of the path as a file). See "Agent surface" below.
+
 ## What this is and is not
 
 It **is** an interpolation between two measured endpoints, with the rigid parts
