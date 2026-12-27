@@ -1204,8 +1204,11 @@ list and press a design's number in its <b>sequence</b> row.</p>
 
 <p><b>check with</b> picks what folds it. <b>ESMFold</b> folds one chain.
 <b>Boltz-1</b> folds every designed chain together, so it is the one for a ring or
-a binder of several chains. <b>whichever is there</b> uses Boltz-1 when the machine
-has it, which on this website it does. The two models' numbers are not comparable.
+a binder of several chains. <b>Boltz-2</b> is the same program's newer checkpoint,
+and the only one that can be given a structure to aim at; it has not been run
+here, and its weights are not on this website yet. <b>whichever is there</b> uses
+Boltz-1 when the machine has it, which on this website it does. No two of these
+give comparable numbers — each design says which one checked it.
 <b>against the target</b> predicts the design with what it was designed for.</p>
 
 <p><b>sequence with</b> picks what chooses the amino acids. <b>ProteinMPNN</b> sees
@@ -1253,6 +1256,13 @@ it isn't a binder yet.</p>
 <p>Boltz-1 predicts a structure from sequences — protein, DNA, RNA and small
 molecules together — with a confidence for every interface. It is the only check
 here that looks at whether two things go together.</p>
+
+<p>The <b>model</b> row picks the checkpoint. Boltz-1 is what has run here.
+<b>Boltz-2</b> is the same program's newer one: it is the only one that can be
+given a structure to aim at, and the only one with a small-molecule binding
+affinity. It has not been run here and its weights are not on this website yet,
+so asking for it says what is missing rather than quietly using the other one.
+Its numbers would not be comparable with Boltz-1's.</p>
 
 <p>The usual way in is the <b>predict</b> row under a finished job: it predicts that
 design with the target it was made for. The <b>Predict a complex</b> section does
@@ -1655,6 +1665,7 @@ GPU, and you should know which before you spend a job on it. As of 29 November
   <tr><td><b>LigandMPNN</b></td><td>Works on a Mac, with no GPU, where it chooses a sequence for a haem-bound protein, for a ring of copies, with residues held and in a bilayer. Added 30 November; it is not on this website yet. Its weights have to be published and the machine rebuilt first.</td></tr>
   <tr><td><b>RPXDock</b></td><td>Works on a Mac, every kind of assembly in the list. On this website it has not been tried yet. The tables it has here see helices only.</td></tr>
   <tr><td><b>Boltz-1</b></td><td>Works. It has predicted proteins and a protein with a metal ion; it has not yet been given two proteins.</td></tr>
+  <tr><td><b>Boltz-2</b></td><td>Has never run, on any machine. It is the same program as Boltz-1 with a second checkpoint, so nothing has to be rebuilt — but its weights (6.2 GB) have not been published, and until they are, asking for it says so instead. What it would add: a structure can be given as a template to aim at, and a binding affinity for one small molecule. That affinity is not an interface affinity, and there is still no number anywhere here for how tightly two proteins hold each other.</td></tr>
   <tr><td><b>PLACER</b></td><td>Not working here yet. Its first job failed for libraries missing from the machine; the fix runs on a Mac and has not been tried here.</td></tr>
   <tr><td><b>RFdiffusionAA</b></td><td>Has not produced a design yet. The fault that stopped it has been fixed and not retried.</td></tr>
   <tr><td><b>Proteina-Complexa</b></td><td>Has not produced a design yet. The same. Only its protein-target protocol is installed.</td></tr>

@@ -45,7 +45,8 @@ import { Kind, residueLetter } from './core/structure.js';
 import { ELEMENT_H } from './core/elements.js';
 import { DesignVolume } from './render/volume.js';
 import {
-  buildEsm3Spec, buildJobSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec, ligandsIn,
+  buildEsm3Spec, buildJobSpec, buildProditSpec, buildProteinaSpec, buildRfaaSpec, buildRfd3Spec,
+  ligandsIn,
   ESM3_MODE_NEEDS, MODE_NEEDS, PROTEINA_MODE_NEEDS, dockArchitecture, foldNeeds, parseEntities,
   sequenceModel, sequencerSettings } from './design/spec.js';
 import { throttle } from './ui/dom.js';
@@ -125,7 +126,7 @@ export class App {
       // a reset.
       lastMode: {
         rfdiffusion: 'binder', esm3: 'generate', proteina: 'binder',
-        rfdiffusion_aa: 'ligand', rfdiffusion3: 'binder',
+        rfdiffusion_aa: 'ligand', rfdiffusion3: 'binder', prodit: 'codesign',
       },
       cropRadius: 12,
       lengthMin: 60,
@@ -169,6 +170,10 @@ export class App {
       // than flags: the selections in here are text, resolved on the other side
       // against the file that is sent.
       rfd3: {},
+      // And for ProDiT, whose settings are keys in the config file the server
+      // writes from upstream's own. Empty means the protocol's defaults, which
+      // are upstream's numbers for upstream's configs.
+      prodit: {},
       // Which molecule an all-atom design is around, as the residue name the
       // model matches on. Empty means "work it out from the file", which is
       // right whenever there is one candidate; the builder refuses to guess
@@ -206,6 +211,9 @@ export class App {
       predictSamples: 1,
       predictRecycles: 3,
       predictPotentials: false,
+      // Which Boltz checkpoint. `boltz1` is what has run; `boltz2` is the only
+      // one that takes a template or answers an affinity, and it has not.
+      predictor: 'boltz1',
       // Alignments by chain, read from files. Text, so it can go in a request.
       predictMsa: {},
       // Docking. One entry per component, in the architecture's order: which
@@ -1184,6 +1192,7 @@ export class App {
       proteina: this.design.proteina,
       rfdiffusion_aa: this.design.rfaa,
       rfdiffusion3: this.design.rfd3,
+      prodit: this.design.prodit,
     };
     return bags[engine || this.design.engine] || this.design.rf;
   }
@@ -1361,6 +1370,21 @@ export class App {
   /** Build the job spec from the current scene, without sending it. */
   buildSpec() {
     const view = this.designTarget();
+    if (this.design.engine === 'prodit') {
+      // Before the structure check, and before RFdiffusion3's: not one of its
+      // protocols reads the scene, so requiring a structure would be asking for
+      // a file nothing opens.
+      return buildProditSpec({
+        label: view ? view.label : 'de novo',
+        mode: this.design.mode,
+        options: this.design.prodit,
+        lengthMin: this.design.lengthMin,
+        lengthMax: this.design.lengthMax,
+        numDesigns: this.design.numDesigns,
+        seed: this.design.seed,
+        model: this.design.model,
+      });
+    }
     if (this.design.engine === 'rfdiffusion3') {
       // Before the check below, because three of its protocols need nothing
       // loaded at all, and the builder is what knows which.
@@ -1555,6 +1579,10 @@ export class App {
     const out = { model: d.model, samples: Number(d.predictSamples) || 1,
                   recycles: Number(d.predictRecycles), seed: d.seed };
     if (d.predictPotentials) out.potentials = true;
+    // Only when it is not the default, so a prediction asked for the way it
+    // always was is byte for byte the job it always was -- and an older server
+    // that has never heard of a second checkpoint still answers it.
+    if (d.predictor && d.predictor !== 'boltz1') out.predictor = String(d.predictor);
     if (String(d.predictCyclic).trim()) out.cyclic = String(d.predictCyclic).trim();
     const pocket = String(d.predictPocket).trim();
     if (pocket) out.pocket = { contacts: pocket };

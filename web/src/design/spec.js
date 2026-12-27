@@ -943,6 +943,90 @@ export const RFD3_MODE_NEEDS = {
 };
 
 /**
+ * ProDiT's protocols, and every one of them needs nothing from the scene.
+ *
+ * That is the whole table and it is not an oversight: this engine conditions on
+ * a length and, for one protocol, a Gene Ontology term. There is no target, no
+ * patch to aim at and no ligand -- the published checkpoints have no ligand
+ * head at all -- so a structure on screen is never read.
+ */
+export const PRODIT_MODE_NEEDS = {
+  codesign: { target: 'none', hotspots: 'ignored', ligand: 'none', site: 'none' },
+  function: { target: 'none', hotspots: 'ignored', ligand: 'none', site: 'none' },
+  multistate: { target: 'none', hotspots: 'ignored', ligand: 'none', site: 'none' },
+};
+
+/**
+ * The job spec for a ProDiT design.
+ *
+ * Much the shortest builder here, because there is nothing to resolve: no crop,
+ * no contig, no ligand, no selection. The server works the whole job out from
+ * the length and the settings (`prodit_plan`), so what this does is put them in
+ * the envelope and refuse the two things that would otherwise be refused a
+ * round trip later.
+ *
+ * `target` is still present and still empty, because every reader downstream --
+ * the preview, the job list, `summariseSpec` -- expects the shape.
+ */
+export function buildProditSpec(input) {
+  const {
+    label = 'de novo', lengthMin = 100, lengthMax = 100, numDesigns = 4, seed = 0,
+    model = 'mock', mode = 'codesign', options = {},
+  } = input;
+
+  const needs = PRODIT_MODE_NEEDS[mode];
+  if (!needs) {
+    throw new Error(`ProDiT has no protocol called ${mode}: `
+      + Object.keys(PRODIT_MODE_NEEDS).join(', '));
+  }
+  if (mode === 'multistate') {
+    // Refused here as well as on the server, in the same words, so the panel
+    // does not spend a round trip on a protocol that is not wired up.
+    throw new Error('the two-state protocol is not wired up: upstream take the starting '
+      + 'protein as a .npz in their own packing plus a .npy mask, and ship two examples and '
+      + 'no way to make either from a PDB. Two states of one protein is RFdiffusion3 plus '
+      + 'switch_evidence');
+  }
+  const run = { numDesigns, seed, ...options };
+  if (mode !== 'function' && run.goTerms && String(run.goTerms).length) {
+    throw new Error(`GO terms are the function protocol's: ${mode} does not take them, and `
+      + 'sending them to it would condition on nothing');
+  }
+  if (mode === 'function' && !(run.goTerms && String(run.goTerms).length)) {
+    throw new Error('the GO protocol needs at least one term, as an id: GO:0004089');
+  }
+  // One exact number, not a range. The top of the range is what is used, and
+  // the server says so in a note rather than this file choosing quietly.
+  const length = Number(run.length) || Number(lengthMax) || Number(lengthMin) || 0;
+  if (!(length >= 16)) throw new Error('ProDiT needs a length, and 16 residues is the floor');
+
+  return {
+    version: 1,
+    kind: 'binder',
+    engine: 'prodit',
+    mode,
+    model,
+    target: {
+      name: label,
+      picked: [],
+      hotspots: [],
+      ligand: '',
+      ligands: [],
+      ligandDropped: [],
+      ligandMap: {},
+      chainMap: {},
+      spans: [],
+      residues: 0,
+      atoms: 0,
+      pdb: '',
+    },
+    binder: { lengthMin: length, lengthMax: length, contigs: '', autoContigs: '' },
+    volume: null,
+    run,
+  };
+}
+
+/**
  * Which molecules an RFdiffusion3 job is about.
  *
  * More than one is ordinary here -- a substrate and a cofactor, a pair of zincs
@@ -1411,6 +1495,10 @@ export const LIGANDMPNN_NOISE = [0.05, 0.1, 0.2, 0.3];
 /** The models the folding check needs, by which model folds. */
 export const FOLDER_NEEDS = {
   boltz1: ['proteinmpnn', 'boltz1'],
+  // The same program over a second checkpoint, so there is no image in this and
+  // only weights. Never what `auto` settles on -- the server decides that, and
+  // Boltz-2's numbers are not Boltz-1's.
+  boltz2: ['proteinmpnn', 'boltz2'],
   esmfold: ['proteinmpnn', 'esmfold'],
 };
 
@@ -1422,8 +1510,20 @@ export const FOLDER_NEEDS = {
  * has, and a panel that guessed would grey out Run for weights nobody needs.
  */
 export function foldNeeds(design, machine = null) {
-  const folder = design.foldWith === 'complex' ? 'boltz1' : design.folder;
+  // Folding against the target asks for a model that can, which is either Boltz:
+  // the one that was named if one was, and Boltz-1 otherwise.
+  const folder = design.foldWith === 'complex'
+    ? (design.folder === 'boltz2' ? 'boltz2' : 'boltz1')
+    : design.folder;
   const wanted = FOLDER_NEEDS[folder] || (machine && machine.fold_needs) || [];
+  // The same substitution for DynamicMPNN, which the panel cannot select but a
+  // restored campaign's design settings can carry. ProteinMPNN stays in the list
+  // beside it: a DynamicMPNN design has no score, so the only thing that can
+  // judge one is ProteinMPNN scored against each state.
+  if (design.sequencer === 'dynamicmpnn') {
+    const swapped = wanted.map((id) => (id === 'proteinmpnn' ? 'dynamicmpnn' : id));
+    return swapped.includes('proteinmpnn') ? swapped : swapped.concat('proteinmpnn');
+  }
   return design.sequencer === 'ligandmpnn'
     ? wanted.map((id) => (id === 'proteinmpnn' ? 'ligandmpnn' : id))
     : wanted.slice();
@@ -1448,6 +1548,12 @@ export function sequencerSettings(design) {
       ? NaN : Number(design.noise);
     if (Number.isFinite(noise)) out.noise = noise;
     if (design.sideChains) out.sideChains = true;
+  }
+  // DynamicMPNN's own, on the same terms: sent only when it is the one named, so
+  // a checkpoint left over from a restored campaign cannot reach a job that no
+  // longer shows the control. The server refuses it beside the other two.
+  if (asked === 'dynamicmpnn' && design.checkpoint) {
+    out.checkpoint = String(design.checkpoint).trim().toLowerCase();
   }
   return out;
 }

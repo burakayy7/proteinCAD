@@ -65,7 +65,8 @@ export function createMotion(app, container, strip) {
     openingPanel(app),
     rotationPanel(app),
     readoutSection(app),
-    openingReadout(app)
+    openingReadout(app),
+    ensembleSection(app)
   );
   createStrip(app, strip);
   // One fetch for the scoring backends, so Rosetta can be offered greyed out
@@ -75,6 +76,50 @@ export function createMotion(app, container, strip) {
 
 function section(title, ...children) {
   return el('div.section', null, el('h3', null, title), ...children);
+}
+
+/* ------------------------------------------------------------ sampled ensemble */
+
+// A file with several models in it is a pile of samples -- from BioEmu, or an
+// NMR deposit -- and the viewer shows the FIRST of them and nothing else, which
+// is the one thing somebody looking at it needs to be told. So this section
+// appears only when the structure on screen came from such a file, says how
+// many models it holds, says which one is drawn, and points at the tool that
+// reads the pile. It does not cluster anything here: the reader
+// (`web/src/core/ensemble.js`) needs every model's coordinates and the viewer
+// kept only the first, so a panel that drew numbers would be drawing them for
+// one sample. `ensemble_check` in either agent reads the file itself.
+//
+// Hidden whenever there is nothing to say, so a page that never meets an
+// ensemble never shows it. See docs/bioemu2.md.
+function ensembleSection(app) {
+  const body = el('div');
+  const node = section('Sampled ensemble', body);
+
+  const draw = () => {
+    const view = app.activeView || app.views[0];
+    const structure = view && view.structure;
+    const models = structure && Number(structure.modelCount || 0);
+    node.hidden = !(models > 1);
+    if (node.hidden) return;
+    clear(body);
+    body.append(
+      el('div', null, `${structure.name} holds ${models} models. `
+        + 'The viewer draws the first one; the others are in the file.'),
+      el('div.muted', null, 'Ask the agent: '),
+      el('code', null, `ensemble_check(samples="${structure.name}", reference=…, control=…)`),
+      el('div.hint', null, 'A sampled ensemble is draws from a model, not a simulation: no '
+        + 'time, no order of events, and the populations are not Boltzmann weights. The same '
+        + 'model run on a scrambled sequence of the same length also gives a spread, so a '
+        + 'control is needed before anything follows from these samples.')
+    );
+  };
+
+  app.on('structures', draw);
+  app.on('selection', draw);
+  app.on('motion', draw);
+  draw();
+  return node;
 }
 
 /** A section that is only in the document when its landscape is the chosen one. */

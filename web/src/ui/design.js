@@ -528,10 +528,12 @@ function runSection(app) {
             preview.hidden = !preview.hidden;
             if (preview.hidden) return;
             preview.textContent = JSON.stringify(summariseSpec(app.buildSpec()), null, 1);
-            if (app.design.engine !== 'rfdiffusion3') return;
-            // This engine's job is worked out from the file on the server, so
-            // what is above is the question and not yet the answer. Ask for the
-            // document the model would read, and for whatever is wrong with it.
+            if (!['rfdiffusion3', 'prodit'].includes(app.design.engine)) return;
+            // These engines' jobs are worked out on the server -- RFdiffusion3's
+            // from the file, ProDiT's as a config file written from upstream's
+            // own -- so what is above is the question and not yet the answer.
+            // Ask for the document the model would read, and for whatever is
+            // wrong with it.
             const checked = await app.checkDesign();
             if (checked && !preview.hidden) {
               preview.textContent = `${JSON.stringify(checked, null, 1)}\n\n${preview.textContent}`;
@@ -943,9 +945,10 @@ function advancedSection(app) {
     }
     status.textContent = '';
     allButton.classList.toggle('on', showAll);
-    // RFdiffusion3's job is a document checked field by field, so there is
-    // nothing for a free-form override to be.
-    extraRow.hidden = app.design.engine === 'rfdiffusion3';
+    // RFdiffusion3's job is a document checked field by field, and ProDiT's is
+    // a config file whose keys are fixed, so for both there is nothing for a
+    // free-form override to be.
+    extraRow.hidden = ['rfdiffusion3', 'prodit'].includes(app.design.engine);
     extra.hidden = extraRow.hidden;
 
     const mode = (catalogue.modes || []).find((m) => m.id === app.design.mode);
@@ -2087,11 +2090,14 @@ function foldSection(app) {
 
   const folder = el('select.rep-select', {
     title: 'ESMFold folds one chain. Boltz-1 folds an assembly, so it is the one for a ring '
-      + 'or a binder of several chains. Left to itself, Boltz-1 is used where the machine has '
-      + 'it. The two models\' numbers are not comparable.',
+      + 'or a binder of several chains. Boltz-2 is the same program\'s newer checkpoint, and '
+      + 'the only one that can be given a structure to aim at; it has not been run here yet. '
+      + 'Left to itself, Boltz-1 is used where the machine has it. No two of these give '
+      + 'comparable numbers.',
     onchange: (event) => app.updateDesign({ folder: event.target.value }),
   }, el('option', { value: 'auto' }, 'whichever is there'),
      el('option', { value: 'boltz1' }, 'Boltz-1'),
+     el('option', { value: 'boltz2' }, 'Boltz-2'),
      el('option', { value: 'esmfold' }, 'ESMFold'));
   const againstBox = el('input', {
     type: 'checkbox',
@@ -2106,11 +2112,23 @@ function foldSection(app) {
       + 'haem, an ion or a strand of DNA is sequenced as though it were empty. LigandMPNN also '
       + 'sees the ligands, ions and nucleic acid in the structure and chooses the residues '
       + 'around them with them in view. Left to itself, LigandMPNN is used where there is '
-      + 'something for it to see and the machine has it.',
+      + 'something for it to see and the machine has it. DynamicMPNN is the third, and it '
+      + 'needs two conformations of one protein, which this panel has no way to give it: '
+      + 'it is reachable from the agent, with `states`.',
     onchange: (event) => app.updateDesign({ sequencer: event.target.value }),
   }, el('option', { value: 'auto' }, 'whichever fits'),
      el('option', { value: 'proteinmpnn' }, 'ProteinMPNN'),
-     el('option', { value: 'ligandmpnn' }, 'LigandMPNN'));
+     el('option', { value: 'ligandmpnn' }, 'LigandMPNN'),
+     // Listed and not selectable. A panel job is one structure and DynamicMPNN
+     // takes two, so choosing it here could only ever produce a refusal -- but
+     // leaving it out entirely is how a model nobody knows about stays unused.
+     el('option', {
+       value: 'dynamicmpnn',
+       disabled: true,
+       title: 'Two conformations of one protein, one sequence for both. This panel sequences '
+         + 'one structure, so DynamicMPNN is asked for from the agent: `fold_design` with '
+         + '`states` and `sequencer: "dynamicmpnn"`. NOT RUN on any hardware.',
+     }, 'DynamicMPNN — needs two states, from the agent'));
   // The checkpoints are the coordinate noise they were trained with. 0.1 is the
   // default and is sent as nothing at all.
   const noise = el('select.rep-select', {
@@ -2258,7 +2276,12 @@ function foldSection(app) {
       ? '' : String(app.design.noise);
     sideBox.checked = Boolean(app.design.sideChains);
     againstBox.checked = app.design.foldWith === 'complex';
-    folder.value = againstBox.checked ? 'boltz1' : (app.design.folder || 'auto');
+    // Against the target it has to be a Boltz, and the one that was asked for if
+    // that was one of them -- otherwise ticking the box would silently undo a
+    // Boltz-2 that was chosen on purpose.
+    folder.value = againstBox.checked
+      ? (app.design.folder === 'boltz2' ? 'boltz2' : 'boltz1')
+      : (app.design.folder || 'auto');
     folder.disabled = againstBox.checked;
     scoreBox.checked = Boolean(app.design.scoreSite);
     scoreBox.disabled = Boolean(siteBlocked(app));
@@ -2608,11 +2631,23 @@ function predictSection(app) {
     },
   }, 'Predict');
 
+  // Which checkpoint. Boltz-1 unless somebody chooses otherwise: Boltz-2 has not
+  // been run here, and the two give numbers that must not be compared.
+  const predictor = el('select.rep-select', {
+    title: 'Boltz-1 is what has been run here. Boltz-2 is the same program\'s newer '
+      + 'checkpoint: it is the only one that can be given a structure to aim at, and the only '
+      + 'one with a small-molecule affinity. It has not been run on a card here, and its '
+      + 'numbers are not comparable with Boltz-1\'s.',
+    onchange: (event) => app.updateDesign({ predictor: event.target.value }),
+  }, el('option', { value: 'boltz1' }, 'Boltz-1'),
+     el('option', { value: 'boltz2' }, 'Boltz-2 (not run here)'));
+
   const node = section('Predict a complex',
     el('div.hint', null,
       'Boltz-1: protein, DNA, RNA and small molecules, from their sequences, with a '
       + 'confidence for every interface. The only check here that looks at whether two '
       + 'things go together. A finished design has its own button in Jobs.'),
+    el('div.row.tight', null, el('span.muted', null, 'model'), predictor),
     el('div.row.tight', null, scene, el('span.muted', null, 'the structure on screen')),
     el('div.row.tight', null, el('span.muted', null, 'chains'), chains),
     el('div.row.tight', null, el('span.muted', null, 'binder'), binder),
@@ -2638,6 +2673,7 @@ function predictSection(app) {
     sync();
     scene.checked = Boolean(app.design.predictScene);
     potentials.checked = Boolean(app.design.predictPotentials);
+    predictor.value = app.design.predictor || 'boltz1';
     chains.disabled = !scene.checked;
     for (const [node2, key] of [[chains, 'predictChains'], [binder, 'predictBinder'],
                                 [pocket, 'predictPocket'], [cyclic, 'predictCyclic'],
@@ -2739,6 +2775,23 @@ function foldVerdict(designs) {
  */
 function sequencerVerdict(designs) {
   const all = designs.map((d) => d.metrics || {});
+  // DynamicMPNN first, because what there is to say about one of its designs is
+  // which numbers are NOT here. A line with no figures on it, on purpose: a
+  // confidence read off a model that reported none is the thing this is for.
+  const dynamic = all.filter((m) => m.sequencer === 'dynamicmpnn');
+  if (dynamic.length) {
+    const first = dynamic[0];
+    const states = first.states || (first.state_chains || []).length;
+    return el('div.hint', {
+      title: 'DynamicMPNN was shown each conformation as its own structure and returned one '
+        + 'sequence for all of them. Its sampler reports no likelihood, so there is no score '
+        + 'and no confidence on these designs and they are in the order they were sampled, '
+        + 'not best first. Every number beside them came from another model: the preference '
+        + 'figures are ProteinMPNN against each state, with the shuffled control. There is no '
+        + 'seed argument either, so the same job run again gives different sequences.',
+    }, `· DynamicMPNN · ${states} conformations, one sequence · no score of its own`
+       + (first.checkpoint ? ` · ${first.checkpoint}` : ''));
+  }
   const ran = all.filter((m) => m.sequencer === 'ligandmpnn');
   if (!ran.length) {
     // ProteinMPNN ran where LigandMPNN was wanted: said, because the sequence was
