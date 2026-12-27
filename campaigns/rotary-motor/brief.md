@@ -37,12 +37,12 @@ Goal: A de novo protein rotary motor: a rotor, an axle, and eventually a stator
   pairs another sequence and reads as closing (25.6 -> 24.4 A); the matched pairs open
   (20.65 -> 24.38, 21.14 -> 23.14). **Not corrected; the owner decides.**
 - **Two deposited states of one protein (24 Dec; `conformational_shift`, `other_states`,
-  `shift_frame`, Motion tab; `docs/conformational-shift.md` has the numbers).** Pair by
-  SEQUENCE and **collapse the crystallographic copies first** (4AKE vs 1ANK: 22.3 A over both
-  copies, 7.2 over one, and only the second is the hinge). Rigid parts FOUND, not typed; four
-  angles match the literature on the same entries within 1-3 degrees. **A rigid-domain path
-  tears the linker unless it is relaxed** onto the deposits' own bond lengths with the domains
-  as anchors (9.26 -> 0.33 A). **Nothing seen in a browser.**
+  `shift_frame`, Motion tab; numbers in `docs/conformational-shift.md`).** Pair by SEQUENCE and
+  **collapse the crystallographic copies first** (4AKE vs 1ANK: 22.3 A over both copies, 7.2
+  over one). Rigid parts FOUND, not typed; four angles match the literature within 1-3 deg. **A rigid-domain path tears the linker unless relaxed** onto
+  the deposits' own bond lengths, domains as anchors (9.26 -> 0.33 A). **Render the page before
+  calling a panel done:** two defects on the flagship pair survived every suite, both keyed on
+  `chains.copies`, which the chain-restricted path never writes.
 
 ## What failed and why
 
@@ -56,14 +56,15 @@ Goal: A de novo protein rotary motor: a rotor, an axle, and eventually a stator
 
 ## Open questions
 
-- **Nothing here is live.** Site files go with `tools/push-adumbra.sh`; the lone-ion refusal,
+- **Only the shift panel is live** (26 Dec). Site files go with
+  `tools/push-adumbra.sh`; the lone-ion refusal,
   `ligandmpnn_status` and `published` need `cdk deploy` and a new machine.
 - No RFdiffusion run has used `group_distance` or `group_rotation`.
 - Does holo-closed/apo-open unweighted LigandMPNN give a preference? `preference` uses
   ProteinMPNN, blind to the ion.
 - The weight sweep used a TYPED second state; never run on a sampled pair.
 - Will Bob reach for the gates -- `hinge`, `coupling_plan`, `stereochemistry` -- and report
-  "coupling unmeasured" rather than "it switches"? Never tried; `web/` is unpushed. `hinge`'s
+  "coupling unmeasured" rather than "it switches"? Never tried. `hinge`'s
   thresholds were set after looking at calmodulin and ubiquitin. `check_campaign.py` fails on
   six older lessons (lines 44-49); do not edit them.
 - Does the section 7 prompt in `docs/prompting-bob.md` beat the 2 Dec one at fixed effort?
@@ -71,6 +72,6 @@ Goal: A de novo protein rotary motor: a rotor, an axle, and eventually a stator
   Count `skills` events, `load_skill` calls and nudges next campaign. Watch for a two-state or
   ion goal that preloads no playbook (a trigger phrase is the fix, not more prompt).
 - **Measure a two-state claim against a deposit the path was not built from**
-  (`tools/validate_shifts.mjs`): maltose-binding protein beats the nearer-endpoint control for
-  13 of 17, adenylate kinase is **inconclusive** (23 of 25 sit at an end). Does Bob report an
-  angle "between these two deposits" rather than "this is how it opens"? Unread by any model.
+  (`tools/validate_shifts.mjs`): MBP beats the nearer-endpoint control 13 of 17, adenylate
+  kinase **inconclusive** (23 of 25 sit at an end). Does Bob call an angle one "between these
+  two deposits" rather than "this is how it opens"? Unread by any model.
